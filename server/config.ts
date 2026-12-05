@@ -26,8 +26,8 @@ function nonNegativeIntegerFromEnv(value: string | undefined, fallback: number):
 
 export const serverConfig = {
   host: process.env.CODEX_WEB_HOST ?? "0.0.0.0",
-  port: Number(process.env.CODEX_WEB_PORT ?? 4576),
-  projectRoot: path.resolve(process.env.CODEX_WEB_PROJECT_ROOT ?? process.cwd()),
+  port: Number(process.env.CODEX_WEB_PORT ?? 4573),
+  projectRoot: path.resolve(process.env.CODEX_WEB_PROJECT_ROOT ?? "/Volumes/DevDrive/program"),
   dataDir: path.resolve(process.env.CODEX_WEB_DATA_DIR ?? ".codex-web"),
   codexBin: process.env.CODEX_WEB_CODEX_BIN ?? "codex",
   accountPoolFile: process.env.CODEX_WEB_ACCOUNT_POOL_FILE ?? "",
@@ -35,14 +35,14 @@ export const serverConfig = {
   authUser: process.env.CODEX_WEB_AUTH_USER ?? "",
   authPassword: process.env.CODEX_WEB_AUTH_PASSWORD ?? "",
   authMode: process.env.CODEX_WEB_AUTH_MODE ?? "member",
-  defaultAuthPassword: process.env.CODEX_WEB_DEFAULT_PASSWORD ?? "",
+  defaultAuthPassword: process.env.CODEX_WEB_DEFAULT_PASSWORD ?? "ls",
   authUsersFile: process.env.CODEX_WEB_AUTH_USERS_FILE ?? "",
   // Other Codex Web instances that contribute to the shared token leaderboard.
   leaderboardPeers: csvFromEnv(process.env.CODEX_WEB_LEADERBOARD_PEERS),
   leaderboardPeerToken: process.env.CODEX_WEB_LEADERBOARD_PEER_TOKEN ?? "",
   leaderboardAccountLabel: process.env.CODEX_WEB_LEADERBOARD_ACCOUNT_LABEL ?? "",
   leaderboardPeerLabels: csvFromEnv(process.env.CODEX_WEB_LEADERBOARD_PEER_LABELS),
-  trackedQuotaUser: (process.env.CODEX_WEB_TRACKED_QUOTA_USER ?? "").trim(),
+  trackedQuotaUser: (process.env.CODEX_WEB_TRACKED_QUOTA_USER ?? "lzc").trim(),
   // Usage accounting is independent from optional per-user restrictions.
   trackedQuotaEnforce: process.env.CODEX_WEB_TRACKED_QUOTA_ENFORCE === "true",
   trackedQuotaDailyLimitPercent: positiveNumberFromEnv(process.env.CODEX_WEB_TRACKED_QUOTA_DAILY_LIMIT_PERCENT, 50),
@@ -51,8 +51,8 @@ export const serverConfig = {
   // Configured only on little-right.  The browser never receives this SSH
   // destination; it is used server-side after the logged-in user is resolved.
   handoffSourceHost: process.env.CODEX_WEB_HANDOFF_SOURCE_HOST ?? "",
-  handoffSourceUser: process.env.CODEX_WEB_HANDOFF_SOURCE_USER ?? "",
-  handoffSourceAppDir: process.env.CODEX_WEB_HANDOFF_SOURCE_APP_DIR ?? "",
+  handoffSourceUser: process.env.CODEX_WEB_HANDOFF_SOURCE_USER ?? "ls",
+  handoffSourceAppDir: process.env.CODEX_WEB_HANDOFF_SOURCE_APP_DIR ?? "/srv/codex_zerotier_remote/app",
   handoffSourceLabel: process.env.CODEX_WEB_HANDOFF_SOURCE_LABEL ?? process.env.CODEX_WEB_INSTANCE_LABEL ?? "远端主机",
   handoffTargetCodexHome: process.env.CODEX_WEB_HANDOFF_TARGET_CODEX_HOME ?? "",
   handoffTargetAccountId: process.env.CODEX_WEB_HANDOFF_TARGET_ACCOUNT_ID ?? "",

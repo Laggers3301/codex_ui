@@ -2,24 +2,25 @@ import { chromium, webkit } from "@playwright/test";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import { createHmac } from "node:crypto";
-const origin = process.env.QA_ORIGIN ?? "http://127.0.0.1:5216";
+const origin = process.env.QA_ORIGIN ?? process.env.QA_TEST_ORIGIN ?? "http://127.0.0.1:5216";
+if (process.env.QA_TEST_ORIGIN) assert.equal(origin, "http://127.0.0.1:5217", "fixture preview is loopback only");
 let productionCookie = null;
 if (process.env.QA_ORIGIN) {
   assert.equal(origin, "http://127.0.0.1:4574", "production build QA is loopback only");
   const secret = (await fs.readFile(new URL("../data/auth/session-secret", import.meta.url), "utf8")).trim();
-  const payload = Buffer.from(JSON.stringify({ u: "qa-user", exp: Date.now() + 180000 })).toString("base64url");
+  const payload = Buffer.from(JSON.stringify({ u: "gyj", exp: Date.now() + 180000 })).toString("base64url");
   productionCookie = payload + "." + createHmac("sha256", secret).update(payload).digest("base64url");
 }
-const evidence = process.env.QA_EVIDENCE ?? "./output/qa/tool-motion-app-20261024";
+const evidence = process.env.QA_EVIDENCE ?? "../data/backend/tool-motion-app-20261024";
 await fs.mkdir(evidence, { recursive: true });
-const project = { id: "motion-project", name: "工具动效验收", rootPath: "/test", userId: "sample-user", defaultModel: "gpt-6.1-sol", defaultReasoningEffort: "medium", defaultSandbox: "danger-full-access", defaultApprovalPolicy: "never" };
+const project = { id: "motion-project", name: "工具动效验收", rootPath: "/test", userId: "lzc", defaultModel: "gpt-6.1-sol", defaultReasoningEffort: "medium", defaultSandbox: "danger-full-access", defaultApprovalPolicy: "never" };
 const thread = { id: "motion-thread", name: "完整会话工具动效", cwd: "/test", updatedAt: 1, createdAt: 1, status: "active", turns: [{ id: "motion-turn", status: "running", items: [{ id: "user", type: "userMessage", text: "验证延迟到达的工具调用和数字基线" }] }] };
 const errors = [], results = [];
 const quota = { account: { type: "chatgpt" }, rateLimits: { primary: { usedPercent: 1, windowDurationMins: 10080, resetsAt: "2026-10-31T00:00:00Z" } }, resetCredits: null, usage: null, errors: [], updatedAt: "2026-10-24T01:00:00Z" };
 for (const [engine, type] of [["chromium", chromium], ["webkit", webkit]]) {
   let browser;
   try { browser = await type.launch({ headless: true }); }
-  catch (error) { if (engine === "webkit" && /Executable doesn't exist|libavif\.so\.13/.test(error.message)) { results.push({ engine, unavailable: true, reason: "Local WebKit runtime missing its executable or libavif.so.13; not tested on iOS Safari" }); continue; } throw error; }
+  catch (error) { if (engine === "webkit" && /Executable doesn't exist|libavif(?:\.so\.13|13)/.test(error.message)) { results.push({ engine, unavailable: true, reason: "Local WebKit runtime missing its executable or libavif.so.13; not tested on iOS Safari" }); continue; } throw error; }
   try {
     for (const theme of ["dark", "light"]) for (const mobile of [true, false]) {
       if(process.env.QA_DEVICE && process.env.QA_DEVICE!==(mobile?'mobile':'desktop'))continue;
@@ -29,9 +30,9 @@ for (const [engine, type] of [["chromium", chromium], ["webkit", webkit]]) {
       page.on("pageerror", error => errors.push(error.message));
       await page.addInitScript(() => {
         localStorage.setItem("codex-web-composer-height", "520");
-        localStorage.setItem("codex-web-user-id", "sample-user");
-        localStorage.setItem("codex-v2-project-sample-user", "motion-project");
-        localStorage.setItem("codex-v2-expanded-projects-sample-user", '["motion-project"]');
+        localStorage.setItem("codex-web-user-id", "lzc");
+        localStorage.setItem("codex-v2-project-lzc", "motion-project");
+        localStorage.setItem("codex-v2-expanded-projects-lzc", '["motion-project"]');
         class Socket extends EventTarget {
           static OPEN = 1; static CONNECTING = 0; static CLOSED = 3; readyState = 0;
           constructor() { super(); window.motionSocket = this; this.tools = []; this.reason = JSON.parse(sessionStorage.getItem('qa-reasoning-snapshot') ?? 'null'); setTimeout(() => { this.readyState = 1; this.dispatchEvent(new Event("open")); this.emit({ type: "hello", data: { liveState: this.snapshot(), turnProgress: [], pendingServerRequests: [] } }); }, 30); }
@@ -50,7 +51,7 @@ for (const [engine, type] of [["chromium", chromium], ["webkit", webkit]]) {
         const path = new URL(route.request().url()).pathname;
         let json = { data: [] };
         if (path === "/api/projects") json = { data: [project], projectRoot: "/test" };
-        else if (path === "/api/users") json = { data: [{ id: "sample-user", name: "sample-user" }], defaultUserId: "sample-user" };
+        else if (path === "/api/users") json = { data: [{ id: "lzc", name: "lzc" }], defaultUserId: "lzc" };
         else if (path === "/api/pets") json = { pets: [], activePetId: null, visible: false, position: null };
         else if (path === "/api/projects/motion-project/threads") json = { data: [thread] };
         else if (path === "/api/threads/motion-thread") json = { thread: includeReasoningHistory ? { ...thread, turns: [{ ...thread.turns[0], items: [...thread.turns[0].items, { id: "reason-first", type: "reasoning", summary: ["先到"], timelineAt: "2020-01-01T00:00:00Z" }, { id: "history-answer", type: "agentMessage", text: "历史正文", timelineAt: "2020-01-01T00:00:02Z" }] }] } : thread, history: { totalItems: 1, returnedItems: 1, before: 0, hasOlder: false } };
@@ -58,7 +59,7 @@ for (const [engine, type] of [["chromium", chromium], ["webkit", webkit]]) {
         else if (path.endsWith("/context")) json = { data: null };
         else if (path.endsWith("/side-chat")) json = { data: null };
         else if (path.endsWith("/subagents")) json = { data: [], page: { total: 0, activeCount: 0, historyCount: 0, hasMore: false } };
-        else if (path === "/api/codex/account-pool") json = { data: { accounts: ["100004", "100001", "100002", "100003"].map(id => ({ id, label: id, health: "ready", quota })), currentThreadAccountId: "100001" } };
+        else if (path === "/api/codex/account-pool") json = { data: { accounts: ["260707", "260803", "260831", "260901"].map(id => ({ id, label: id, health: "ready", quota })), currentThreadAccountId: "260803" } };
         else if (path === "/api/codex/provider-quotas") json = { data: { loading: false, items: [
           { id: "ark", name: "Ark", status: "ready", periods: [{ label: "session", usedPercent: 17.88, resetsAt: "2026-10-24T13:01:14+08:00" }, { label: "weekly", usedPercent: 80.79, resetsAt: "2026-10-26T00:00:00+08:00" }], updatedAt: "2026-10-24T01:00:00Z", stale: false, message: null },
           { id: "mimo", name: "MiMo", status: "auth_required", periods: [], updatedAt: null, stale: false, message: "MiMo 需要控制台登录授权，当前不可查询。" }
@@ -69,6 +70,34 @@ for (const [engine, type] of [["chromium", chromium], ["webkit", webkit]]) {
       });
       await page.goto(origin + "/?project=motion-project&thread=motion-thread");
       await page.getByText("验证延迟到达的工具调用和数字基线", { exact: true }).waitFor();
+      if (process.env.QA_PROFILE_MOTION) {
+        if (process.env.QA_NO_PLUS_BACKDROP) await page.addStyleTag({content:'.v2PlusMenu { backdrop-filter:none !important; -webkit-backdrop-filter:none !important; }'});
+        const cdp = engine === 'chromium' ? await page.context().newCDPSession(page) : null;
+        if (cdp) { await cdp.send('Performance.enable'); await cdp.send('Profiler.enable'); }
+        const measure = async (label, selector) => {
+          const target = page.locator(selector).first();
+          if (!await target.isVisible().catch(() => false)) { results.push({engine, mobile, label, unavailable:true}); return; }
+          const before = cdp ? await cdp.send('Performance.getMetrics') : null;
+          if (cdp) await cdp.send('Profiler.start');
+          await page.evaluate(() => { window.__motionFrames = []; window.__motionLong = []; window.__motionObserver = new PerformanceObserver(list => window.__motionLong.push(...list.getEntries().map(e=>Math.round(e.duration)))); window.__motionObserver.observe({type:'longtask',buffered:false}); window.__motionStart = performance.now(); const tick = t => { window.__motionFrames.push(t); if (t - window.__motionStart < 900) requestAnimationFrame(tick); }; requestAnimationFrame(tick); });
+          const start = Date.now(); await target.click(); const clickMs = Date.now()-start;
+          await page.waitForTimeout(1000);
+          const frames = await page.evaluate(() => window.__motionFrames.slice(1).map((t,i) => t-window.__motionFrames[i]));
+          const longTasks = await page.evaluate(() => { window.__motionObserver.disconnect(); return window.__motionLong; });
+          const after = cdp ? await cdp.send('Performance.getMetrics') : null;
+          const profile = cdp ? (await cdp.send('Profiler.stop')).profile : null;
+          const counters = {};
+          for (const key of ['LayoutCount','RecalcStyleCount','LayoutDuration','RecalcStyleDuration','ScriptDuration','TaskDuration']) if (before && after) counters[key] = Number(((after.metrics.find(m=>m.name===key)?.value??0)-(before.metrics.find(m=>m.name===key)?.value??0)).toFixed(4));
+          const hot = profile?.nodes.filter(n=>n.hitCount>1).sort((a,b)=>b.hitCount-a.hitCount).slice(0,8).map(n=>({name:n.callFrame.functionName||'(anonymous)',url:n.callFrame.url.split('/').pop(),hits:n.hitCount}));
+          results.push({engine,mobile,label,clickMs,frames:frames.length,over33ms:frames.filter(t=>t>33.4).length,maxFrameMs:Math.round(Math.max(0,...frames)),longTasks,counters,hot});
+        };
+        if (mobile) await measure('header', '.mobileHeaderTitle');
+        await measure('composer', '.conversation>.composer [contenteditable="true"]');
+        await measure('add', '.conversation > .composer .v2ComposerPlus');
+        const geometry = await page.evaluate(() => { const menu=document.querySelector('#v2PlusMenu'); if (!menu || menu.hidden) return null; const m=menu.getBoundingClientRect(), a=document.querySelector('.v2ComposerPlus').getBoundingClientRect(); return {left:m.left,right:m.right,top:m.top,bottom:m.bottom,anchorTop:a.top,width:innerWidth,height:innerHeight,blur:getComputedStyle(menu).backdropFilter}; });
+        if (geometry) { assert.ok(geometry.left >= 0 && geometry.right <= geometry.width + 1 && geometry.top >= 0 && geometry.bottom <= geometry.height + 1); assert.ok(geometry.bottom <= geometry.anchorTop + 1); assert.match(geometry.blur,/blur/); }
+        continue;
+      }
       await page.evaluate(theme => document.documentElement.dataset.theme = theme, theme);
       await page.evaluate(() => window.motionSocket.summary("先到的思考摘要"));
       await page.getByText("先到的思考摘要", { exact: true }).waitFor({ state: "visible", timeout: 2000 });

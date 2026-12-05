@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { X, RefreshCcw as RefreshCw, Link as ExternalLink } from "./PanelIcons";
 import "./FeishuOffice.css";
+import { useConfirmDialog } from "./ConfirmDialog";
 
 type Status = { configured: boolean; connected: boolean; identity?: string; scopes: string; requestedScopes?: string; needsAuthorization?: boolean; needsAdditionalAuthorization?: boolean; capabilities?: string[]; pendingVerificationCapabilities?: string[]; unavailable: { name: string; reason: string }[] };
 type Proposal = { id: string; operation: string; args: Record<string, unknown>; summary: string; threadId: string; status: string; actor?: string };
@@ -49,6 +50,7 @@ export function FeishuOffice({ userId, threadId, inline = false, visible = true,
   const [status, setStatus] = useState<Status>(), [proposals, setProposals] = useState<Proposal[]>([]);
   const [error, setError] = useState(""), [busy, setBusy] = useState(false);
   const [confirmationNotice, setConfirmationNotice] = useState("");
+  const [askConfirmation, confirmationDialog] = useConfirmDialog();
   const priorFocus = useRef<HTMLElement | null>(null), dialog = useRef<HTMLElement>(null), pending = useRef(new Set<AbortController>());
   const refreshSequence = useRef(0), lastAuthNotice = useRef("");
   const refresh = async (signal?: AbortSignal) => {
@@ -129,7 +131,7 @@ export function FeishuOffice({ userId, threadId, inline = false, visible = true,
             const popup = window.open("about:blank", "_blank"); if (popup) popup.opener = null;
             void execute(async signal => { try { const data = await request<{ url: string }>("authorize", "POST", {}, signal); if (popup) popup.location.href = data.url; else window.location.assign(data.url); } catch (e) { popup?.close(); throw e; } });
           }}><ExternalLink size={14} />{status?.connected ? "重新授权" : "连接飞书"}</button>
-          {status?.connected ? <button disabled={busy} onClick={() => { if (window.confirm("断开本人飞书连接并取消待确认操作？不会删除飞书中的文件。")) void execute(signal => request("connection", "DELETE", undefined, signal)); }}>断开连接</button> : null}
+          {status?.connected ? <button disabled={busy} onClick={() => void askConfirmation({ title: "断开本人飞书连接？", message: "同时取消待确认操作，不会删除飞书中的文件。", confirmLabel: "断开连接", danger: true }).then(ok => { if (ok) void execute(signal => request("connection", "DELETE", undefined, signal)); })}>断开连接</button> : null}
         </div>
         {error ? <p className="feishuError" role="alert">{error}</p> : null}
         {confirmationNotice ? <p className="feishuHint" role="status">{confirmationNotice}</p> : null}
@@ -157,5 +159,5 @@ export function FeishuOffice({ userId, threadId, inline = false, visible = true,
         <FeishuDisclosure title="功能边界"><p>请假通过企业现有审批流程提交，不直接改写考勤。原生日报暂不支持直接提交，可生成草稿，经确认写入文档或发到群聊。</p></FeishuDisclosure>
       </div>
     </section>;
-  return inline ? content : createPortal(<div className={`feishuScrim${open ? "" : " closing"}`} aria-hidden={!open} inert={!open} onMouseDown={e => { if (e.target === e.currentTarget) close(); }}>{content}</div>, document.body);
+  return <>{inline ? content : createPortal(<div className={`feishuScrim${open ? "" : " closing"}`} aria-hidden={!open} inert={!open} onMouseDown={e => { if (e.target === e.currentTarget) close(); }}>{content}</div>, document.body)}{confirmationDialog}</>;
 }

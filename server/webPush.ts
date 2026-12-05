@@ -32,7 +32,7 @@ export function pushPublicKey(): string {
 export async function sendUserPush(
   store: ProjectStore,
   userId: string,
-  payload: { type: "completed" | "approval" | "question" | "test"; threadId: string; projectId?: string; title: string; body: string; preview?: string }
+  payload: { type: "completed" | "approval" | "question" | "failed" | "test"; threadId: string; projectId?: string; title: string; body: string; preview?: string }
 ): Promise<{ subscriptions: number; accepted: number; failed: number }> {
   const subscriptions = store.listPushSubscriptions(userId);
   if (!subscriptions.length) return { subscriptions: 0, accepted: 0, failed: 0 };
@@ -42,7 +42,8 @@ export async function sendUserPush(
       const { preview, ...message } = payload;
       if (subscription.includePreview !== false) {
         const name = pushPreviewText(store.getThreadOwner(payload.threadId)?.displayName || "Codex 对话", 48);
-        message.title = `${name} · ${payload.type === "question" ? "等待回答" : payload.type === "completed" ? "回答完成" : payload.type === "approval" ? "等待批准" : "通知测试"}`;
+        // A failure title already names the cause ("上游容量不足，已自动中断"), so it is kept as the label.
+        message.title = `${name} · ${payload.type === "question" ? "等待回答" : payload.type === "completed" ? "回答完成" : payload.type === "approval" ? "等待批准" : payload.type === "failed" ? payload.title : "通知测试"}`;
         message.body = pushPreviewText(preview || payload.body);
       }
       await webpush.sendNotification(subscription, JSON.stringify(message), { TTL: 3600, timeout: 10_000, urgency: payload.type === "completed" ? "normal" : "high" });

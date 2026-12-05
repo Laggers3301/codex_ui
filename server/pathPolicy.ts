@@ -183,7 +183,14 @@ function resolveByLegacyUploadRoots(
   missingAbsolutePath: string,
   legacyRoots: string[] = []
 ): string | null {
-  const normalizedLegacyRoots = normalizeLegacyUploadRoots(legacyRoots);
+  const normalizedLegacyRoots = normalizeLegacyUploadRoots(normalizeLegacyUploadRoots(legacyRoots).flatMap((root) => {
+    const relative = path.relative(root, path.resolve(missingAbsolutePath));
+    if (relative.startsWith("..") || path.isAbsolute(relative)) return [];
+    const [owner, ...rest] = relative.split(path.sep).filter(Boolean);
+    // Uploads are stored as root/user/timestamp/file. Recovery may search one
+    // owner's old folders, but must never substitute another user's file.
+    return owner && rest.length >= 2 ? [path.join(root, owner)] : [];
+  }));
   if (!normalizedLegacyRoots.length) {
     return null;
   }

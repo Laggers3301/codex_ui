@@ -58,7 +58,15 @@ export class ClaudeSessionStorage {
     `);
     const columns=this.db.prepare("PRAGMA table_info(creations)").all() as Array<{name:string}>;
     if(!columns.some(column=>column.name==="runtime"))this.db.exec("ALTER TABLE creations ADD COLUMN runtime TEXT NOT NULL DEFAULT 'claude-code'");
+    // Ids of turns whose stored status is inProgress, maintained by saveTurn. Lets the restart
+    // repair touch only those rows instead of json_extract over every body (4.7 GB file:
+    // 1.4 s warm, 4.8 s in slow-sql, far more on a cold page cache).
+    this.inProgressTracked = !!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='turns_in_progress'").get();
+    this.db.exec("CREATE TABLE IF NOT EXISTS turns_in_progress (id TEXT PRIMARY KEY)");
   }
+  private inProgressTracked: boolean;
+  private inProgressMark?: ReturnType<DatabaseSync["prepare"]>;
+  private inProgressClear?: ReturnType<DatabaseSync["prepare"]>;
   close() { this.db.close(); }
   quota() {
     const now = this.now();
@@ -151,17 +159,31 @@ export class ClaudeSessionStorage {
   }
   saveTurn(threadId: string, turn: Record<string, unknown>, serializedBody?:string) {
     this.turnWriter??=this.db.prepare("INSERT INTO turns VALUES (?,?,?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body");
-    this.turnWriter.run(threadId, String(turn.id), this.now(), serializedBody??JSON.stringify(turn));
+    this.inProgressMark??=this.db.prepare("INSERT OR IGNORE INTO turns_in_progress(id) VALUES (?)");
+    this.inProgressClear??=this.db.prepare("DELETE FROM turns_in_progress WHERE id=?");
+    const id = String(turn.id);
+    this.transaction(() => {
+      this.turnWriter!.run(threadId, id, this.now(), serializedBody??JSON.stringify(turn));
+      (turn.status === "inProgress" ? this.inProgressMark! : this.inProgressClear!).run(id);
+    });
     this.turnCounts.delete(threadId);
   }
   interruptUnfinishedTurns() {
     // Repair restart metadata in SQLite without loading possibly huge bodies into JS.
-    this.db.prepare("UPDATE turns SET body=json_set(body, '$.status', 'interrupted', '$.error', json(?)) WHERE json_extract(body, '$.status')='inProgress'")
-      .run(JSON.stringify({ message: "服务重启，本轮结果尚未确认。请检查记录后继续。" }));
+    const error = JSON.stringify({ message: "服务重启，本轮结果尚未确认。请检查记录后继续。" });
+    this.transaction(() => {
+      // First start with the tracker: one last full scan, after which the tracker is complete.
+      if (!this.inProgressTracked) this.db.prepare("UPDATE turns SET body=json_set(body, '$.status', 'interrupted', '$.error', json(?)) WHERE json_extract(body, '$.status')='inProgress'").run(error);
+      else this.db.prepare("UPDATE turns SET body=json_set(body, '$.status', 'interrupted', '$.error', json(?)) WHERE id IN (SELECT id FROM turns_in_progress) AND json_extract(body, '$.status')='inProgress'").run(error);
+      this.db.exec("DELETE FROM turns_in_progress");
+    });
+    this.inProgressTracked = true;
   }
   turns(threadId: string, limit = 50, before = 0, maxBytes = MAX_FULL_HISTORY_BYTES, afterRowid = 0): Record<string, unknown>[] {
     // Size metadata first: never fetch all bodies and truncate after parsing.
-    const rows = this.db.prepare("SELECT id, length(CAST(body AS BLOB)) AS bytes FROM turns WHERE thread_id=? AND rowid>? ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?")
+    // octet_length() reads the size from the record header; length(CAST(body AS BLOB)) loaded every
+    // body including overflow pages (100 turns: 71-83 ms -> 0.1 ms on the 91k-turn thread).
+    const rows = this.db.prepare("SELECT id, octet_length(body) AS bytes FROM turns WHERE thread_id=? AND rowid>? ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?")
       .all(threadId, afterRowid, Math.min(100, Math.max(1, limit)), Math.max(0, before)) as Array<{ id: string; bytes: number }>;
     const selected: string[] = [];
     let bytes = 0;
@@ -211,7 +233,7 @@ export class ClaudeSessionStorage {
     return {items:result.reverse().map(r=>r.item),nextIndex:oldest!==undefined&&oldest>0?oldest:null};
   }
   turn(id: string): Record<string, unknown> | null {
-    const size = this.db.prepare("SELECT length(CAST(body AS BLOB)) AS bytes FROM turns WHERE id=?").get(id) as { bytes: number } | undefined;
+    const size = this.db.prepare("SELECT octet_length(body) AS bytes FROM turns WHERE id=?").get(id) as { bytes: number } | undefined;
     if (!size) return null;
     if (size.bytes > MAX_FULL_HISTORY_BYTES) throw new HistoryMemoryLimitError();
     const row = this.db.prepare("SELECT body FROM turns WHERE id=?").get(id) as {body: string} | undefined;

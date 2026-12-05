@@ -51,6 +51,19 @@ describe("durable tool timeline", () => {
     expect((result.turns as { items: { description?: string }[] }[])[0].items[0].description).toBe("检查配置");
   });
 
+  it("preserves agent answer phases in durable journal records", () => {
+    const live = new LiveStateStore();
+    live.recordNotification({ method: "turn/started", params: { threadId: "thread", turnId: "turn" } });
+    const final = live.recordNotification({ method: "item/completed", params: {
+      threadId: "thread", turnId: "turn", item: { id: "final", type: "agentMessage", text: "已完成", phase: "final_answer" }
+    } });
+    const handoff = live.recordNotification({ method: "item/completed", params: {
+      threadId: "thread", turnId: "turn", item: { id: "handoff", type: "agentMessage", text: "# 交接摘要\n\n## 当前任务" }
+    } });
+    expect(journalItem(final!).phase).toBe("final_answer");
+    expect(journalItem(handoff!).phase).toBe("commentary");
+  });
+
   it("restores a turn diff on a historical page without duplicating a native file-change item", () => {
     const diff = { id: "turn-diff:turn", type: "fileChange", source: "turnDiff", changes: [{ path: "a.ts", diff: "+new" }], timelineAt: new Date(1700000009000).toISOString() };
     const history = { turns: [{ id: "turn", items: [{ id: "message", type: "agentMessage", timelineAt: new Date(1700000001000).toISOString() }] }] };
@@ -59,6 +72,17 @@ describe("durable tool timeline", () => {
     const native = { id: "native", type: "fileChange", changes: [{ path: "a.ts", diff: "+new" }] };
     const deduplicated = overlayJournal({ turns: [{ id: "turn", items: [native] }] }, () => [diff], false);
     expect((deduplicated.turns as { items: { id: string }[] }[])[0].items).toHaveLength(1);
+  });
+
+  it("withholds undecided handoff fragments when reloading a running turn", () => {
+    const timelineAt = "2026-11-25T07:06:06.000Z";
+    const entries = [
+      { id: "fragment", type: "agentMessage", streamState: "streaming", timelineAt, text: "## 当前任务\n\n正在核对。" },
+      { id: "normal", type: "agentMessage", streamState: "streaming", timelineAt, text: "我先读取配置。" },
+      { id: "completed", type: "agentMessage", streamState: "completed", timelineAt, text: "## 当前任务\n\n正常答复。" }
+    ];
+    const result = overlayJournal({ turns: [{ id: "turn", items: [] }] }, () => entries, true);
+    expect((result.turns as { items: { id: string }[] }[])[0].items.map(item => item.id)).toEqual(["normal", "completed"]);
   });
 
   it("keeps context compaction out of the client timeline overlay", () => {

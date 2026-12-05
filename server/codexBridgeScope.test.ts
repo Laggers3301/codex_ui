@@ -13,14 +13,14 @@ describe("Codex process isolation", () => {
     expect(codexProcessCommand({
       command: "/bin/codex", args: ["app-server", "--listen", "stdio://"],
       scope: {
-        unitPrefix: "codex-agent-100002", slice: "codex-workers.slice",
+        unitPrefix: "codex-agent-260831", slice: "codex-workers.slice",
         memoryHigh: "3G", memoryMax: "4G", memorySwapMax: "256M"
       }
     }, "test1234")).toEqual({
       command: "/usr/bin/systemd-run",
       args: [
         "--user", "--scope", "--collect", "--quiet", "--slice=codex-workers.slice",
-        "--unit=codex-agent-100002-test1234", "-p", "MemoryHigh=3G",
+        "--unit=codex-agent-260831-test1234", "-p", "MemoryHigh=3G",
         "-p", "MemoryMax=4G", "-p", "MemorySwapMax=256M",
         "--", "/bin/codex", "app-server", "--listen", "stdio://"
       ]

@@ -14,5 +14,5 @@ const stream = query({ prompt, options: {
   persistSession: false, settingSources: [], tools: [], abortController: controller
 } });
 const timeout = setTimeout(() => controller.abort(), 25_000);
-try { process.stdout.write(JSON.stringify(await stream.supportedModels()) + "\n"); }
+try { process.stdout.write(JSON.stringify(process.argv.includes('--commands')?await stream.supportedCommands():await stream.supportedModels()) + "\n"); }
 finally { clearTimeout(timeout); release(); controller.abort(); await stream.return(undefined).catch(() => {}); }

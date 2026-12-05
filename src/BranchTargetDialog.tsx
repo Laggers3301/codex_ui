@@ -20,8 +20,16 @@ export function branchProgressLabel(progress:BranchProgress):string{
   if(progress.stage==='display')return progress.displayItems?`整理对话与工具记录，已处理 ${count(progress.displayItems)} 条记录`:`整理对话与工具记录，共 ${count(progress.totalMessages)} 条历史`;
   return progress.totalMessages?`读取源历史，已解析 ${count(progress.totalMessages)} 条`:'正在读取源历史，原会话保持不变…';
 }
-export function BranchTargetDialog(props:{sourceModel:string;sourceEffort?:ReasoningEffort;pool:CodexAccountPool|null;profiles:ModelProfile[];usageStatus?:ReclaudeUsageStatus|null;onClose():void;onConfirm(target:BranchTarget):Promise<boolean>}){
-  const [destination,setDestination]=useState("auto"),[model,setModel]=useState(props.sourceModel),[pending,setPending]=useState(false),[error,setError]=useState(""),[closing,setClosing]=useState(false);
+/** Model offered first for a destination: the source model when the destination runs it, else its first available model. */
+function destinationModel(profiles:ModelProfile[],sourceModel:string,value:string):string{
+  if(value==="auto")return sourceModel;
+  const available=profiles.filter(p=>modelIsAvailable(p)&&(value==="claude"?isReclaudeModel(p.model):p.model.startsWith("gpt-")));
+  return available.find(p=>p.model===sourceModel)?.model??available[0]?.model??"";
+}
+export function BranchTargetDialog(props:{sourceModel:string;sourceEffort?:ReasoningEffort;pool:CodexAccountPool|null;profiles:ModelProfile[];usageStatus?:ReclaudeUsageStatus|null;
+  /** Preselected destination (an account id or "claude"); defaults to automatic routing. */
+  initialDestination?:string;title?:string;note?:string;onClose():void;onConfirm(target:BranchTarget):Promise<boolean>}){
+  const [destination,setDestination]=useState(props.initialDestination??"auto"),[model,setModel]=useState(()=>destinationModel(props.profiles,props.sourceModel,props.initialDestination??"auto")),[pending,setPending]=useState(false),[error,setError]=useState(""),[closing,setClosing]=useState(false);
   const operation=useRef(crypto.randomUUID());
   const [progress,setProgress]=useState<BranchProgress|null>(null);
   const [effort,setEffort]=useState(props.sourceEffort??"medium");
@@ -34,15 +42,16 @@ export function BranchTargetDialog(props:{sourceModel:string;sourceEffort?:Reaso
   const selectedEffort=efforts.includes(effort)?effort:efforts[0];
   const showEffort=!claude||props.profiles.some(p=>p.model===model&&p.supportedEffortLevels?.length);
   function close(){if(pending||closing)return;setClosing(true);timer.current=setTimeout(props.onClose,220);}
-  function choose(value:string){setDestination(value);setError("");operation.current=crypto.randomUUID();const available=props.profiles.filter(p=>modelIsAvailable(p)&&(value==="claude"?isReclaudeModel(p.model):p.model.startsWith("gpt-")));setModel(available.find(p=>p.model===props.sourceModel)?.model??available[0]?.model??"");}
+  function choose(value:string){setDestination(value);setError("");operation.current=crypto.randomUUID();setModel(destinationModel(props.profiles,props.sourceModel,value));}
   async function submit(){if(pending)return;setPending(true);setProgress(null);setError("");try{const level=showEffort&&selectedEffort?{reasoningEffort:selectedEffort}:{};const ok=await props.onConfirm(destination==="auto"?level:{...(claude?{}:{targetAccountId:destination}),model,operationId:operation.current,onProgress:setProgress,...level});if(ok){setClosing(true);timer.current=setTimeout(props.onClose,220);}else setError("分支未完成，请查看会话中的错误提示后重试。");}catch(caught){setError(caught instanceof Error?caught.message:String(caught));}finally{setPending(false);}}
   const content=<div className={`taskNotificationScrim branchTargetScrim${closing?" uiClosing":""}`} onMouseDown={e=>{if(e.target===e.currentTarget)close();}} onKeyDown={e=>{if(e.key==="Escape"){e.preventDefault();e.stopPropagation();close();}}}>
     <section className="taskNotificationDialog branchTargetDialog" role="dialog" aria-modal="true" aria-label="选择分支目标">
-      <header><h2>创建分支</h2><button type="button" className="taskNotificationIcon" aria-label="关闭" disabled={pending} onClick={close}><X size={16}/></button></header>
+      <header><h2>{props.title??"创建分支"}</h2><button type="button" className="taskNotificationIcon" aria-label="关闭" disabled={pending} onClick={close}><X size={16}/></button></header>
       <div className="branchTargetBody">
+        {props.note?<p className="branchTargetNote">{props.note}</p>:null}
         <BranchChoice label="目标账号" value={destination} disabled={pending} onChange={value=>{choose(value);if(value==="auto")setModel(props.sourceModel);}} options={[
           {value:"auto",label:"自动选择（保留原模型）"},
-          ...(props.pool?.accounts??[]).filter(a=>a.kind!=="api-provider").sort((a,b)=>a.id.localeCompare(b.id,"en",{numeric:true})).map(a=>({value:a.id,label:a.label})),
+          ...(props.pool?.accounts??[]).filter(a=>a.kind!=="api-provider"&&!a.routingBlocked).sort((a,b)=>a.id.localeCompare(b.id,"en",{numeric:true})).map(a=>({value:a.id,label:a.label})),
           {value:"claude",label:"ReClaude",disabled:!props.profiles.some(p=>isReclaudeModel(p.model)&&modelIsAvailable(p))}
         ]}/>
         {destination!=="auto"?<BranchChoice label="目标模型" value={model} disabled={pending} onChange={value=>{setModel(value);operation.current=crypto.randomUUID();}} options={models.map(p=>({value:p.model,label:runtimeModelLabel(p).replace(/\s+(?:low|medium|high|xhigh|max|ultra)$/,""),disabled:!modelIsAvailable(p)}))}/>:null}

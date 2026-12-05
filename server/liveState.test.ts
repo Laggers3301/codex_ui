@@ -2,12 +2,54 @@ import { describe, expect, it } from "vitest";
 import { LiveStateStore } from "./liveState.js";
 
 describe("LiveStateStore reconnect bounds", () => {
+  it("streams commentary as reasoning without creating an agent message", () => {
+    const state = new LiveStateStore();
+    state.recordNotification({ method: "turn/started", params: { threadId: "thread", turnId: "turn" } });
+    const started = state.recordNotification({ method: "item/started", params: { threadId: "thread", turnId: "turn", item: { id: "progress", type: "agentMessage", phase: "commentary", text: "" } } });
+    expect(started).toMatchObject({ kind: "reasoning", item: { itemId: "progress", text: "", completed: false } });
+    const delta = state.recordNotification({ method: "item/agentMessage/delta", params: { threadId: "thread", turnId: "turn", itemId: "progress", delta: "正在检查" } });
+    expect(delta).toMatchObject({ kind: "reasoning", item: { text: "正在检查" } });
+    const completed = state.recordNotification({ method: "item/completed", params: { threadId: "thread", turnId: "turn", item: { id: "progress", type: "agentMessage", phase: "commentary", text: "正在检查实现" } } });
+    expect(completed).toMatchObject({ kind: "reasoning", item: { text: "正在检查实现", completed: true } });
+    expect(state.snapshot().agentMessages).toEqual([]);
+    expect(state.snapshot().reasoningMessages).toEqual([
+      expect.objectContaining({ itemId: "progress", text: "正在检查实现", completed: true })
+    ]);
+
+    state.recordNotification({ method: "item/agentMessage/delta", params: { threadId: "thread", turnId: "turn", itemId: "answer", delta: "最终结果" } });
+    expect(state.snapshot().agentMessages).toEqual([
+      expect.objectContaining({ itemId: "answer", text: "最终结果" })
+    ]);
+  });
+
   it("preserves explicit tool descriptions across updates", () => {
     const state = new LiveStateStore();
     state.recordNotification({ method: "turn/started", params: { threadId: "t", turnId: "u" } });
     state.recordNotification({ method: "item/started", params: { threadId: "t", turnId: "u", item: { id: "i", type: "commandExecution", command: "pwd", description: "检查目录" } } });
     state.recordNotification({ method: "item/completed", params: { threadId: "t", turnId: "u", item: { id: "i", type: "commandExecution", command: "pwd" } } });
     expect(state.snapshot().toolItems[0]).toMatchObject({ description: "检查目录", input: "pwd", completed: true });
+  });
+  it("promotes an agent item to final answer when completion supplies the phase", () => {
+    const state = new LiveStateStore();
+    state.recordNotification({ method: "turn/started", params: { threadId: "thread", turnId: "turn" } });
+    state.recordNotification({ method: "item/agentMessage/delta", params: { threadId: "thread", turnId: "turn", itemId: "answer", delta: "正文" } });
+    expect(state.snapshot().agentMessages[0].phase).toBeUndefined();
+    state.recordNotification({ method: "item/completed", params: { threadId: "thread", turnId: "turn", item: { id: "answer", type: "agentMessage", phase: "final_answer", text: "正文" } } });
+    expect(state.snapshot().agentMessages[0]).toMatchObject({ phase: "final_answer", completed: true });
+  });
+  it("keeps labeled handoff messages internal even if upstream marks them final", () => {
+    const state = new LiveStateStore();
+    state.recordNotification({ method: "turn/started", params: { threadId: "thread", turnId: "turn" } });
+    const completed = state.recordNotification({
+      method: "item/completed",
+      params: {
+        threadId: "thread",
+        turnId: "turn",
+        item: { id: "handoff", type: "agentMessage", phase: "final_answer", text: "**交接摘要**\n最新目标" }
+      }
+    });
+    expect(completed?.kind).toBe("reasoning");
+    expect(state.snapshot().agentMessages).toEqual([]);
   });
   it("preserves typed async agent questions as tools for reconnect and answer delivery", () => {
     const state = new LiveStateStore();

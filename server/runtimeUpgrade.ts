@@ -43,7 +43,10 @@ export async function runtimeIsIdle(bridge: CodexBridge, onBusy: (reason: Runtim
   for (const threadId of loaded.data) {
     if (typeof threadId !== "string") return busy("invalid_thread_id");
     const read = await bridge.request("thread/read", { threadId, includeTurns: false }, 10_000) as any;
-    if (read?.thread?.status?.type !== "idle") return busy(`thread_status_${read?.thread?.status?.type ?? "unknown"}`, threadId);
+    // "systemError" means the thread failed earlier and has no running turn; a runtime
+    // restart interrupts nothing. Treating it as busy blocked upgrades indefinitely.
+    const status = read?.thread?.status?.type;
+    if (status !== "idle" && status !== "systemError") return busy(`thread_status_${status ?? "unknown"}`, threadId);
     let goal: any;
     try {
       goal = await bridge.request("thread/goal/get", { threadId }, 10_000);

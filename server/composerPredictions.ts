@@ -35,7 +35,7 @@ export class ComposerPredictions {
       if(typeof token!=="string"||typeof account!=="string"||/[\r\n]/.test(account))throw new Error("auth unavailable");
       const response=await this.fetcher("https://chatgpt.com/backend-api/wham/predictions/config",{
         headers:{authorization:`Bearer ${token}`,"chatgpt-account-id":account,"user-agent":"Codex-Web-Console/ComposerPredictions"},
-        redirect:"error",signal:AbortSignal.timeout(12000),
+        redirect:"error",signal:AbortSignal.timeout(4000),
       });
       if(response.ok)value=remoteConfig.parse(await response.json());
     }catch { /* Never rotate credentials or fall back to another account. */ }
@@ -85,7 +85,7 @@ export class ComposerPredictions {
     for(const name of Object.keys(settings.config?.mcp_servers??{}))overrides[`mcp_servers.${name}.enabled`]=false;
     let predictionId:string|null=null,turnId:string|null=null,text="",detach=()=>{};
     const interrupt=()=>{if(predictionId&&turnId)void rpc("turn/interrupt",{threadId:predictionId,turnId}).catch(()=>{});};
-    const timeout=setTimeout(()=>abort.abort(),30000);
+    const timeout=setTimeout(()=>abort.abort(),8000);
     const parentListener=(event:any)=>{if(event.method==="turn/started"&&event.params?.threadId===source)abort.abort();};
     this.pool.on("notification",parentListener);
     abort.signal.addEventListener("abort",interrupt);

@@ -20,4 +20,12 @@ describe('quota polling retry policy', () => {
   it('accepts a named limit when the primary window is absent', () => {
     expect(accountPoolNeedsQuotaRetry(pool([{ quota: { rateLimits: null, rateLimitsByLimitId: { other: { primary: { usedPercent: 25 } } } } }]))).toBe(false);
   });
+  it('retries lost limit reads even with old numbers, but not profile-only errors or denied access', () => {
+    const row = gpt(73);
+    const check = (...errors: string[]) => accountPoolNeedsQuotaRetry(pool([{...row,quota:{...row.quota,errors}}]));
+    expect(check('rateLimits: error sending request for url')).toBe(true);
+    expect(check('usage: error sending request for url')).toBe(false);
+    expect(check('account: refresh_token_reused','rateLimits: error sending request for url')).toBe(false);
+    expect(check('rateLimits: HTTP 429')).toBe(false);
+  });
 });

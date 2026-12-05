@@ -1,10 +1,6 @@
-import path from "node:path";
-import { describe, expect, it, vi } from "vitest";
-import { serverConfig } from "./config.js";
+import { describe, expect, it } from "vitest";
 import { apiLeaderboardCycleWindow, applyAccruedTrackedQuota, estimateLifetimeTokenQuota, mergeAccountLeaderboards, presentLeaderboard, usageInLeaderboardCycle, userIdFromSessionCwd } from "./routes.js";
 import { memberRealName } from "../shared/memberDirectory.js";
-
-vi.mock('../shared/memberDirectory.js', () => { const names: Record<string, string> = { bob: '乙同学', dave: '丁同学', carol: '丙同学', erin: '戊同学', 'qa-user': '甲同学', heidi: '庚同学', grace: '己同学' }; return { memberDirectory: names, memberRealName: (id: string) => Object.hasOwn(names, id) ? names[id] : null }; });
 
 const tokens = (totalTokens: number) => ({
   inputTokens: totalTokens,
@@ -17,19 +13,19 @@ const tokens = (totalTokens: number) => ({
 
 describe("API-provider leaderboard usage", () => {
   it("uses roster names without guessing unmatched IDs or changing login IDs", () => {
-    expect(memberRealName("bob")).toBe("乙同学");
-    expect(memberRealName("dave")).toBe("丁同学");
-    expect(memberRealName("carol")).toBe("丙同学");
-    expect(memberRealName("erin")).toBe("戊同学");
+    expect(memberRealName("wxr")).toBe("王旭然");
+    expect(memberRealName("wqm")).toBe("吴启蒙");
+    expect(memberRealName("llq")).toBe("罗鹭青");
+    expect(memberRealName("lgy")).toBe("陆冠宇");
     expect(memberRealName("jpy1")).toBeNull();
-    expect(memberRealName("frank")).toBeNull();
+    expect(memberRealName("ljt")).toBeNull();
   });
 
-  it("normalizes people and per-model quota against the complete GPT pool, excluding independent API tokens", () => {
+  it("normalizes quota against the GPT pool without charging Plus or API usage to it", () => {
     const scope = (quota: number | null, models: Array<{ model: string; amount: number }>) => ({
       totalTokens: models.reduce((sum, model) => sum + model.amount, 0), resetAt: 1_000_000,
       resetWindowMins: 60, startAt: 996_400, quotaUsedPercent: quota,
-      users: [{ userId: "bob", sharePercent: 100, quotaPercent: quota, sessionCount: 1,
+      users: [{ userId: "wxr", sharePercent: 100, quotaPercent: quota, sessionCount: 1,
         models: models.map(model => ({ model: model.model, effort: null, sessionCount: 1, ...tokens(model.amount) })),
         ...tokens(models.reduce((sum, model) => sum + model.amount, 0)) }]
     });
@@ -37,19 +33,24 @@ describe("API-provider leaderboard usage", () => {
       currentCycle: scope(quota, models), lifetime: scope(null, models), updatedAt: "", errors: []
     });
     const boards = [board(40, [{ model: "gpt-6.1-sol", amount: 75 }, { model: "gpt-6-astra", amount: 25 }]),
-      board(10, [{ model: "gpt-6.1-sol", amount: 100 }]), board(null, [{ model: "doubao", amount: 500 }])];
-    const sources = ["codex-account", "codex-account", "api-provider"].map((kind, index) => ({
-      id: String(index), label: String(index), kind, sessionsRoot: "/tmp/unused", quota: {}
+      board(10, [{ model: "gpt-6.1-sol", amount: 100 }]), board(90, [{ model: "gpt-6.2-sol", amount: 300 }]),
+      board(null, [{ model: "doubao", amount: 500 }])];
+    const sources = ["codex-account", "codex-account", "codex-account", "api-provider"].map((kind, index) => ({
+      id: String(index), label: String(index), kind, sessionsRoot: "/tmp/unused",
+      quota: index === 2 ? { rateLimits: { planType: "plus" } } : {}
     }));
     const result = presentLeaderboard(mergeAccountLeaderboards(boards, sources as never));
     const user = result.currentCycle.users[0];
     expect(result.quotaAccountCount).toBe(2);
-    expect(user.displayName).toBe("乙同学");
-    expect(user.userId).toBe("bob");
+    expect(result.currentCycle.totalTokens).toBe(1000);
+    expect(result.currentCycle.quotaUsedPercent).toBe(50);
+    expect(user.displayName).toBe("王旭然");
+    expect(user.userId).toBe("wxr");
     expect(user.poolQuotaPercent).toBe(25);
     expect(user.models.find(model => model.model === "gpt-6.1-sol")?.poolQuotaPercent).toBe(20);
     expect(user.models.find(model => model.model === "gpt-6-astra")?.poolQuotaPercent).toBe(5);
     expect(user.models.find(model => model.model === "doubao")?.poolQuotaPercent).toBeNull();
+    expect(user.models.find(model => model.model === "gpt-6.2-sol")?.poolQuotaPercent).toBeNull();
     expect(result.lifetime.users[0].poolQuotaPercent).toBe(25);
   });
 
@@ -63,7 +64,7 @@ describe("API-provider leaderboard usage", () => {
   it("calibrates lifetime quota per GPT account, using the pool average only when an account has no current sample", () => {
     const scope = (amount: number, quota: number | null, model = "gpt-6.1-sol") => ({ totalTokens: amount,
       resetAt: null, resetWindowMins: null, startAt: null, quotaUsedPercent: quota,
-      users: amount ? [{ userId: "bob", ...tokens(amount), sharePercent: 100, quotaPercent: quota, sessionCount: 1,
+      users: amount ? [{ userId: "wxr", ...tokens(amount), sharePercent: 100, quotaPercent: quota, sessionCount: 1,
         models: [{ model, effort: null, sessionCount: 1, ...tokens(amount) }] }] : [] });
     const boards = [
       { currentCycle: scope(100, 20), lifetime: scope(2000, null), updatedAt: "", errors: [] },
@@ -83,10 +84,14 @@ describe("API-provider leaderboard usage", () => {
   });
 
   it("shows accrued tracked quota rather than diluting it with token share", () => {
-    const board = { currentCycle: { users: [{ userId: "sample-user", quotaPercent: 29.7 }, { userId: "other", quotaPercent: 10 }] } } as never;
-    const sources = [{ id: "0003", kind: "codex-account", quota: { rateLimits: { primary: { resetsAt: 1000000 } } } }] as never;
-    const ledger = { "0003": { resetAt: 1000002, userCycleQuotaPercent: 78 } } as never;
-    const result = applyAccruedTrackedQuota(board, sources, ledger, "sample-user");
+    const board = { currentCycle: { users: [{ userId: "lzc", quotaPercent: 29.7 }, { userId: "other", quotaPercent: 10 }] } } as never;
+    const sources = [
+      { id: "0901", kind: "codex-account", quota: { rateLimits: { primary: { resetsAt: 1000000 } } } },
+      { id: "0831", kind: "codex-account", quota: { rateLimits: { planType: "plus", primary: { resetsAt: 1000000 } } } }
+    ] as never;
+    const ledger = { "0901": { resetAt: 1000002, userCycleQuotaPercent: 78 },
+      "0831": { resetAt: 1000002, userCycleQuotaPercent: 90 } } as never;
+    const result = applyAccruedTrackedQuota(board, sources, ledger, "lzc");
     expect(result.currentCycle.users[0].quotaPercent).toBe(78);
     expect(result.currentCycle.users[1].quotaPercent).toBe(10);
   });
@@ -111,12 +116,10 @@ describe("API-provider leaderboard usage", () => {
   });
 
   it("recognizes a registered user's legacy home directory without guessing arbitrary folders", () => {
-    const isKnown = (id: string) => id === "registered-user";
-    const managed = path.resolve(process.env.CODEX_WEB_USER_WORKSPACE_ROOT ?? path.join(serverConfig.dataDir, "users"));
-    const legacy = path.dirname(path.dirname(managed));
-    expect(userIdFromSessionCwd(path.join(legacy,"registered-user/project"), isKnown)).toBe("registered-user");
-    expect(userIdFromSessionCwd(path.join(legacy,"unknown/project"), isKnown)).toBeNull();
-    expect(userIdFromSessionCwd(path.join(managed,"qa-user/project"), isKnown)).toBe("qa-user");
+    const isKnown = (id: string) => id === "zyr";
+    expect(userIdFromSessionCwd("/srv/zyr/forgeloop", isKnown)).toBe("zyr");
+    expect(userIdFromSessionCwd("/srv/unknown/project", isKnown)).toBeNull();
+    expect(userIdFromSessionCwd("/srv/codex_zerotier_remote/users/alice/project", isKnown)).toBe("alice");
   });
 
   it("falls back to seven days when no GPT reset is available", () => {

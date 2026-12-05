@@ -8,6 +8,7 @@ import { createInterface } from "node:readline";
 import { createZstdDecompress } from "node:zlib";
 import { accountHistoryRoots } from "./sessionReadRoots.js";
 import { isInternalUserMessageText } from "./internalUserMessage.js";
+import { isInternalAgentMessageText } from "./contextRecovery.js";
 import { AppError } from "./appErrors.js";
 import {readableRolloutPath, rolloutStat,openReadableRollout,rolloutReadStream,readRolloutText,rolloutLines,MAX_FULL_HISTORY_BYTES,HistoryMemoryLimitError} from './rolloutStorage.js';
 
@@ -25,6 +26,20 @@ interface JsonlRecord {
   timestamp?: string;
   type?: string;
   payload?: JsonObject;
+}
+
+const goalControlInput = /^<codex_internal_context\s+source=["']goal["']\s*>\s*Continue working toward the active thread goal\./;
+
+function goalKickoffFromRecords(update: JsonlRecord | undefined, start: JsonlRecord, threadId: string) {
+  if (update?.type !== "event_msg" || update.payload?.type !== "thread_goal_updated"
+    || start.type !== "event_msg" || start.payload?.type !== "task_started") return null;
+  const attribution = recordFromUnknown(start.payload.turn_attribution);
+  const goal = recordFromUnknown(update.payload.goal);
+  const updatedAt = Date.parse(update.timestamp ?? ""), startedAt = Date.parse(start.timestamp ?? "");
+  if (attribution.turn_trigger !== "goal" || typeof start.payload.turn_id !== "string"
+    || goal.threadId !== threadId || goal.status !== "active" || typeof goal.objective !== "string" || !goal.objective.trim()
+    || !Number.isFinite(updatedAt) || !Number.isFinite(startedAt) || startedAt < updatedAt || startedAt - updatedAt > 2000) return null;
+  return { turnId: start.payload.turn_id, text: goal.objective.trim(), at: update.timestamp };
 }
 
 interface FallbackTurn {
@@ -231,6 +246,15 @@ function appendResponseItem(turn: FallbackTurn, payload: JsonObject, nextId: () 
     }
     const id = typeof payload.id === "string" ? payload.id : nextId();
     if (payload.role === "assistant") {
+      if (payload.phase === "commentary" || isInternalAgentMessageText(text, payload.phase)) {
+        turn.items.push({
+          type: "reasoning",
+          id,
+          summary: [text],
+          phase: "commentary"
+        });
+        return;
+      }
       turn.items.push({
         type: "agentMessage",
         id,
@@ -455,18 +479,28 @@ export function threadJsonlPathFromError(error: unknown, sessionsRoot?: string):
   return isSafeCodexSessionPath(filePath, sessionsRoot) ? filePath : null;
 }
 
-export async function findThreadJsonlPathById(threadId: string, sessionsRoot?: string, options: { beforeFile?: string } = {}): Promise<string | null> {
+export async function findThreadJsonlPathById(threadId: string, sessionsRoot?: string, options: { beforeFile?: string; historySegmentId?: string } = {}): Promise<string | null> {
   const cleanThreadId = threadId.trim();
   if (!cleanThreadId || !/^[a-zA-Z0-9_-]+$/.test(cleanThreadId)) {
     return null;
   }
+  const segmentId = options.historySegmentId;
+  if (segmentId !== undefined && (options.beforeFile || !/^[0-9a-f-]{36}$/i.test(segmentId))) return null;
+  const suffix = segmentId === undefined ? `${cleanThreadId}.jsonl` : `-${cleanThreadId}_${segmentId}.jsonl`;
 
   const roots = sessionRoots(sessionsRoot);
   for (const root of roots) {
     const candidates = (await getSessionPathIndex(root)).get(cleanThreadId) ?? [];
     const position = options.beforeFile ? candidates.indexOf(path.resolve(options.beforeFile)) : -1;
     if (options.beforeFile && position < 0) continue;
-    const indexedPath = candidates[position + 1];
+    const indexedPath = segmentId === undefined ? candidates[position + 1] : candidates.find(file => file.endsWith(suffix));
+    if (indexedPath && segmentId !== undefined && isSafeCodexSessionPath(indexedPath, root)) {
+      const plain = await fs.lstat(indexedPath).catch(() => null);
+      const actual = plain ? indexedPath : indexedPath + ".zst";
+      const stat = plain ?? await fs.lstat(actual).catch(() => null);
+      if (stat?.isFile() && await logicalSessionIdFromFilename(actual, path.basename(actual)) === cleanThreadId) return indexedPath;
+      continue;
+    }
     if (indexedPath && isSafeCodexSessionPath(indexedPath, root)) return indexedPath;
   }
 
@@ -489,7 +523,7 @@ export async function findThreadJsonlPathById(threadId: string, sessionsRoot?: s
         if (found) {
           return found;
         }
-      } else if (entry.isFile() && (entry.name.endsWith(`${cleanThreadId}.jsonl`) || entry.name.endsWith(`${cleanThreadId}.jsonl.zst`)) && isSafeCodexSessionPath(target.replace(/\.zst$/, ''), sessionsRoot)) {
+      } else if (entry.isFile() && (entry.name.endsWith(suffix) || entry.name.endsWith(suffix + ".zst")) && isSafeCodexSessionPath(target.replace(/\.zst$/, ''), sessionsRoot)) {
         const ids = entry.name.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi) ?? [];
         if (ids.length > 1 && await logicalSessionIdFromFilename(target, entry.name) !== cleanThreadId) continue;
         return target.replace(/\.zst$/, '');
@@ -756,10 +790,29 @@ async function parseThreadFromJsonl(
       }
       const firstLineEnd = headBuffer.indexOf(10);
       const firstLine = headBuffer.subarray(0, firstLineEnd >= 0 ? firstLineEnd : headBuffer.length).toString("utf8").trimEnd();
+      let goalPrefix = "";
+      // Indexed pages can start at the goal control input, just after the
+      // native goal update and task start. Read only a bounded adjacent prefix.
+      if (options.syntheticTurnId && startOffset > 0 && /codex_internal_context.{0,18}source=/.test(bodyParts[0] ?? "")) {
+        const prefixBytes = Buffer.alloc(Math.min(startOffset, 64 * 1024));
+        const { bytesRead } = await handle.read(prefixBytes, 0, prefixBytes.length, startOffset - prefixBytes.length);
+        const prefixLines = prefixBytes.subarray(0, bytesRead).toString("utf8").trimEnd().split("\n");
+        for (let i = prefixLines.length - 1; i > 0; i--) {
+          if (!prefixLines[i].includes('"task_started"')) continue;
+          try {
+            const previous = JSON.parse(prefixLines[i - 1]) as JsonlRecord;
+            const start = JSON.parse(prefixLines[i]) as JsonlRecord;
+            if (goalKickoffFromRecords(previous, start, threadId)?.turnId === options.syntheticTurnId) {
+              goalPrefix = `${prefixLines[i - 1]}\n${prefixLines[i]}\n`;
+            }
+          } catch { /* The first line of the bounded lookback may be partial. */ }
+          break;
+        }
+      }
       const syntheticTurn = options.syntheticTurnId
         ? `${JSON.stringify({ type: "turn_context", payload: { turn_id: options.syntheticTurnId } })}\n`
         : "";
-      raw = `${firstLine}\n${syntheticTurn}${bodyParts.join('\n')}`;
+      raw = `${firstLine}\n${syntheticTurn}${goalPrefix}${bodyParts.join('\n')}`;
       truncated = startOffset > 0 || endOffset < fileStat.size;
     } finally {
       await handle.close();
@@ -797,6 +850,8 @@ async function parseThreadFromJsonl(
   let itemCount = 0;
   let preview = "";
   let updatedAt = 0;
+  let previousRecord: JsonlRecord | undefined;
+  const goalKickoffs = new Map<string, { text: string; at?: string }>();
 
   const nextId = () => `fallback-item-${++itemCount}`;
   const ensureTurn = (turnId: string): FallbackTurn => {
@@ -824,6 +879,9 @@ async function parseThreadFromJsonl(
 
     const record = JSON.parse(line) as JsonlRecord;
     const payload = record.payload ?? {};
+    const kickoff = goalKickoffFromRecords(previousRecord, record, threadId);
+    if (kickoff) goalKickoffs.set(kickoff.turnId, kickoff);
+    previousRecord = record;
     updatedAt = Math.max(updatedAt, secondsFromIso(record.timestamp) ?? 0);
 
     if (record.type === "session_meta") {
@@ -882,12 +940,35 @@ async function parseThreadFromJsonl(
       continue;
     }
 
+    if (record.type === "compacted" && currentTurnId && typeof payload.message === "string") {
+      // The native record repeats the generated handoff after its preamble.
+      // Correlate only the last assistant item in this turn, not nearby prose.
+      const turn = turns.get(currentTurnId);
+      const last = turn?.items.at(-1);
+      const compacted = payload.message.trim();
+      if (turn && last?.type === "agentMessage" && typeof last.text === "string"
+        && compacted.startsWith("Another language model started to solve this problem")
+        && compacted.endsWith(last.text.trim())) {
+        const { text, ...item } = last;
+        turn.items[turn.items.length - 1] = { ...item, type: "reasoning", summary: [text], phase: "commentary" };
+      }
+      continue;
+    }
+
     if (record.type === "response_item") {
       const turnId = getTurnId(payload, currentTurnId);
       if (!turnId) {
         continue;
       }
       const turn = ensureTurn(turnId);
+      if (payload.type === "message" && payload.role === "user" && goalControlInput.test(textFromContent(payload.content).trimStart())) {
+        const input = goalKickoffs.get(turnId);
+        if (input && !turn.items.some(item => item.type === "userMessage")) {
+          turn.items.push({ id: `goal-input:${turnId}`, type: "userMessage", role: "user", text: input.text, timelineAt: input.at });
+        }
+        goalKickoffs.delete(turnId);
+        continue;
+      }
       const previousLength = turn.items.length;
       appendResponseItem(turn, payload, nextId);
       for (const item of turn.items.slice(previousLength)) item.timelineAt = record.timestamp;

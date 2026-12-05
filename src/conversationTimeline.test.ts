@@ -1,8 +1,24 @@
 import { describe, expect, it } from "vitest";
-import { coalesceToolOutputs, collapseCodeModeWrappers, latestUserTimelineIndex, liveTimelineItems, mergeTimelineItems } from "./conversationTimeline";
+import { asyncUserNoticeText, isAsyncUserNotice, coalesceToolOutputs, collapseCodeModeWrappers, latestUserTimelineIndex, liveTimelineItems, mergeTimelineItems } from "./conversationTimeline";
+import { parseQuestionToolItem } from "./questionTool";
 import type { ThreadItem } from "./types";
 
 const time = (n: number) => new Date(1_700_000_000_000 + n * 1000).toISOString();
+it("keeps async notices separate from choice cards and folds away the raw transport receipt", () => {
+  const items = coalesceToolOutputs([
+    { id: "n-1", type: "function_call", name: "functions.send_message_to_user_async", call_id: "notice", arguments: '{"message":"**连接成功**"}' },
+    { id: "n-out", type: "function_call_output", call_id: "notice", output: '{"accepted":true}' },
+    { id: "q-1", type: "functionCall", name: "request_user_input_async", arguments: '{"questions":[{"title":"继续吗？","options":["继续","稍后"]}]}' },
+  ]);
+  expect(items.map(item => item.id)).toEqual(["n-1", "q-1"]);
+  expect(isAsyncUserNotice(items[0])).toBe(true);
+  expect(asyncUserNoticeText(items[0])).toBe("**连接成功**");
+  expect(asyncUserNoticeText({command:'{"message":"历史通知"}'})).toBe("历史通知");
+  expect(asyncUserNoticeText({input:'{"message"'})).toBe("");
+  expect(parseQuestionToolItem(items[0])).toBeNull();
+  expect(isAsyncUserNotice(items[1])).toBe(false);
+  expect(parseQuestionToolItem(items[1])?.[0]?.options).toEqual(["继续", "稍后"]);
+});
 it("merges streaming reasoning with native history by ID, without moving or regressing the summary", () => {
   const live = liveTimelineItems([{ id: "reason", kind: "reasoning", text: "完整摘要", startedAt: time(1), sequence: 1, completed: true }]);
   const history: ThreadItem[] = [{ id: "reason", type: "reasoning", summary: [], timelineAt: time(1) }, { id: "answer", type: "agentMessage", text: "正文", timelineAt: time(3) }];

@@ -16,6 +16,7 @@ beforeEach(()=>{
   vi.stubGlobal('document',Object.assign(new EventTarget(),{visibilityState:'visible'}));
 });
 afterEach(()=>{vi.clearAllTimers();vi.useRealTimers();vi.unstubAllGlobals();});
+const pings=(s:FakeSocket)=>s.sent.filter(t=>JSON.parse(t).type==='transport.ping').length;
 describe('transport recovery',()=>{
  it('rebuilds a stuck connecting socket even if closing never emits an event',()=>{
   const c=new CodexSocket();c.connect();vi.advanceTimersByTime(11000);
@@ -23,7 +24,9 @@ describe('transport recovery',()=>{
  });
  it('reconnects a half-open link and never replays business messages',()=>{
   const c=new CodexSocket();c.connect();const first=FakeSocket.instances[0];first.open();
-  c.send({type:'turn.start',prompt:'test'});vi.advanceTimersByTime(16000);
+  // Heartbeat ping at 15 s, unanswered for 10 s, reconnect 1 s later.
+  c.send({type:'turn.start',prompt:'test'});vi.advanceTimersByTime(25999);
+  expect(FakeSocket.instances).toHaveLength(1);vi.advanceTimersByTime(1);
   expect(FakeSocket.instances).toHaveLength(2);expect(first.closed).toBe(true);
   expect(FakeSocket.instances[1].sent).toEqual([]);
  });
@@ -38,5 +41,22 @@ describe('transport recovery',()=>{
   expect(s.sent.map(t=>JSON.parse(t).type)).toEqual(['transport.ping']);
   vi.advanceTimersByTime(11000);expect(FakeSocket.instances).toHaveLength(2);
   s.dispatchEvent(new Event('close'));expect(FakeSocket.instances).toHaveLength(2);
+ });
+ it('sends one heartbeat per 15 s while visible and none while hidden, then probes on return',()=>{
+  const c=new CodexSocket();c.connect();const s=FakeSocket.instances[0];s.open();
+  vi.advanceTimersByTime(14999);expect(pings(s)).toBe(0);
+  vi.advanceTimersByTime(1);expect(pings(s)).toBe(1);s.message({type:'transport.pong',ok:true});
+  (document as unknown as {visibilityState:string}).visibilityState='hidden';
+  vi.advanceTimersByTime(120000);expect(pings(s)).toBe(1);expect(FakeSocket.instances).toHaveLength(1);
+  (document as unknown as {visibilityState:string}).visibilityState='visible';document.dispatchEvent(new Event('visibilitychange'));
+  expect(pings(s)).toBe(2);
+ });
+ it('times each unanswered ping from when it was sent, not from an earlier answered one',()=>{
+  const c=new CodexSocket();c.connect();const s=FakeSocket.instances[0];s.open();
+  vi.advanceTimersByTime(15000);s.message({type:'transport.pong',ok:true});
+  vi.advanceTimersByTime(5000);window.dispatchEvent(new Event('focus'));expect(pings(s)).toBe(2);
+  // The answered 15 s ping's deadline (25 s) must not cut the 20 s wake probe short.
+  vi.advanceTimersByTime(9999);expect(s.closed).toBe(false);expect(FakeSocket.instances).toHaveLength(1);
+  vi.advanceTimersByTime(1);expect(s.closed).toBe(true);
  });
 });

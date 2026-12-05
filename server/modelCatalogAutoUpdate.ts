@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -127,6 +128,7 @@ export class ModelCatalogAutoUpdater {
   private readonly pendingCatalogs = new Map<string, string>();
   private clientVersion: string | null = null;
   private readonly nativeCatalogStamps = new Map<string, string>();
+  private publishedNativeDigest: string | null = null;
 
   constructor(
     private readonly pool: AccountPoolBridge,
@@ -225,6 +227,13 @@ export class ModelCatalogAutoUpdater {
       }
     }
     if (!changed) return;
+    // The native runtime rewrites models_cache.json every ~5 min just to bump fetched_at, so the file
+    // stamp changes while the projected UI content does not. Publishing (file write, model cache
+    // invalidation and a "models.updated" broadcast that makes every open tab refetch the model list)
+    // is only useful when the projection itself changed.
+    const digest = createHash("sha256").update(JSON.stringify(accounts)).digest("hex");
+    if (digest === this.publishedNativeDigest) return;
+    this.publishedNativeDigest = digest;
     const updatedAt = new Date().toISOString();
     const file = path.join(serverConfig.dataDir, "native-model-catalog-sync.json"), temporary = `${file}.${process.pid}.tmp`;
     try {

@@ -1,0 +1,23 @@
+.v2AccountMenu > .memberCreateButton { position: relative; }
+.memberCreateButton > .accountUpdateIndicator { position: absolute; right: 3px; top: 3px; margin: 0; }
+.modalBackdrop > .settingsDialog.memberCreateDialog { width: min(420px, calc(100vw - 24px)); min-width: 0; max-height: calc(100dvh - 24px); overflow: auto; }
+.memberCreateDialog .dialogHeader { padding: 16px; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.memberCreateDialog h2 { margin: 0; font-size: 16px; }
+.memberCreateFields, .memberCreateResult { padding: 0 16px 16px; }
+.memberCreateFields { display: grid; gap: 14px; }
+.memberCreateFields label { display: grid; gap: 7px; font-size: 13px; }
+.memberCreateFields input { box-sizing: border-box; width: 100%; min-width: 0; height: 38px; padding: 8px 10px; font: inherit; font-size: 16px; border: 1px solid var(--line); border-radius: 8px; color: var(--ui-content, #eee); background: var(--ui-surface-input, #242624); }
+.memberCreateFields select { box-sizing: border-box; width: 100%; min-width: 0; height: 38px; padding: 8px 10px; font: inherit; border: 1px solid var(--line); border-radius: 8px; color: var(--ui-content, #eee); background: var(--ui-surface-input, #242624); }
+.memberManagementTabs { display: flex; gap: 8px; padding: 0 16px 16px; }
+.memberManagementTabs > button { flex: 1; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; color: var(--ui-content); background: var(--ui-surface-input, #242624); font: inherit; }
+.memberManagementTabs > button[aria-selected="true"] { background: var(--ui-selected, #363936); border-color: var(--line-strong, #626862); }
+.memberCreateDialog .memberDeleteAction { color: #f0aaa5; }
+.memberDeleteConfirmation { padding: 10px; border: 1px solid var(--line); border-radius: 8px; }
+.memberCreateFields p, .memberCreateResult p { margin: 0; color: var(--ui-content-muted, #aaa); font-size: 13px; line-height: 1.6; }
+.memberCreateFields .memberCreateError { color: #e67979; }
+.memberCreateDialog .dialogActions { padding: 12px 16px; margin: 0; }
+.memberCreateResult .dialogActions { padding: 16px 0 0; }
+.memberCreateResult dl { display: grid; gap: 12px; margin: 0 0 16px; }
+.memberCreateResult dl > div { display: grid; grid-template-columns: 80px minmax(0, 1fr); gap: 10px; }
+.memberCreateResult dt { color: var(--ui-content-muted, #aaa); }
+.memberCreateResult dd { margin: 0; overflow-wrap: anywhere; }

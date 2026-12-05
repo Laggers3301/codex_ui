@@ -7,6 +7,7 @@ import WritingIcon from "./Icon";
 import type { DocxEditorHandle } from "./DocxEditor";
 import type { DocumentJob, OpenedDocument, TreeEntry, WorkbenchProps, WritingSelection } from "./types";
 import "./writing.css";
+import { useConfirmDialog } from "../ConfirmDialog";
 
 const LatexEditor = lazy(() => import("./LatexEditor"));
 const DocxEditor = lazy(() => import("./DocxEditor"));
@@ -38,6 +39,7 @@ export default function DocumentWorkbench({ project, initialPath, onReference, o
   const [assetLocalUrl, setAssetLocalUrl] = useState("");
   const [sourceSelection, setSourceSelection] = useState({ text: "", from: 0, to: 0, lineStart: 0, lineEnd: 0 });
   const [docxHandle, setDocxHandle] = useState<DocxEditorHandle | null>(null);
+  const [askConfirmation, confirmationDialog] = useConfirmDialog();
   const [docxSourceVersion, setDocxSourceVersion] = useState("");
   const [leftWidth, setLeftWidth] = useState(230);
   const [editorWidth, setEditorWidth] = useState(52);
@@ -152,7 +154,7 @@ export default function DocumentWorkbench({ project, initialPath, onReference, o
 
   async function openPath(path: string) {
     revisionGeneration.current++;
-    if (opened && dirty && !window.confirm("当前文档有未保存修改。放弃修改并打开另一个文件吗？")) return;
+    if (opened && dirty && !(await askConfirmation({ title: "放弃未保存的修改？", message: "当前文档有未保存修改。放弃修改并打开另一个文件吗？", confirmLabel: "放弃并打开", danger: true }))) return;
     const token = ++generation.current;
     setBusy(true); setError(""); setJob(null); setLastGoodJob(null); setPdfUrl(""); setAssetLocalUrl(""); setDocxHandle(null); setSourceSelection({ text: "", from: 0, to: 0, lineStart: 0, lineEnd: 0 }); setMobileTab(path.toLowerCase().endsWith(".pdf") ? "preview" : "editor");
     try {
@@ -300,7 +302,7 @@ export default function DocumentWorkbench({ project, initialPath, onReference, o
   }
 
   async function importFile(file: File) {
-    if (opened && dirty && !window.confirm("当前文档有未保存修改。放弃修改并导入另一个文件吗？")) return;
+    if (opened && dirty && !(await askConfirmation({ title: "放弃未保存的修改？", message: "当前文档有未保存修改。放弃修改并导入另一个文件吗？", confirmLabel: "放弃并导入", danger: true }))) return;
     revisionGeneration.current++;
     setBusy(true); setError("");
     try {
@@ -389,7 +391,7 @@ export default function DocumentWorkbench({ project, initialPath, onReference, o
     return () => window.removeEventListener("keydown", listener);
   });
   async function close() {
-    if (dirty && !window.confirm("有未保存的修改。确定关闭并放弃这些修改吗？")) return;
+    if (dirty && !(await askConfirmation({ title: "关闭并放弃修改？", message: "有未保存的修改。确定关闭并放弃这些修改吗？", confirmLabel: "放弃并关闭", danger: true }))) return;
     if (job && (job.state === "queued" || job.state === "running")) { try { await cancelJob(project.id, job.id); } catch { /* closing remains safe */ } }
     generation.current++; revisionGeneration.current++; onClose();
   }
@@ -463,6 +465,7 @@ export default function DocumentWorkbench({ project, initialPath, onReference, o
     {error ? <div className="writingErrorToast" role="alert"><span>{error}</span><button type="button" onClick={() => setError("")} aria-label="关闭错误"><WritingIcon glyph={Close} /></button></div> : null}
     {notice ? <div className="writingNoticeToast" role="status"><span>{notice}</span><button type="button" onClick={() => setNotice("")} aria-label="关闭通知"><WritingIcon glyph={Close} /></button></div> : null}
     {busy ? <div className="writingBusyStatus" role="status"><WritingIcon glyph={Refresh} className="writingSpin" size={14} />处理中…</div> : null}
+    {confirmationDialog}
   </div>;
 }
 

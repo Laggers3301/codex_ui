@@ -38,6 +38,7 @@ import {
   type ContextRecoveryAttempt,
   isContextCompactionItem,
   isGenericContextLossReply,
+  isInternalAgentMessageText,
   isPlanOnlyContinuationReply,
   isPotentialGenericContextLossReply
 } from "./contextRecovery.js";
@@ -58,8 +59,11 @@ import {
 import type { Project, RpcEnvelope, SocketClientMessage, SocketServerMessage } from "./types.js";
 import { sendUserPush } from "./webPush.js";
 import { questionNotificationIdentity } from "./pushProtocol.js";
-import { parseQuestionTool, readLiveQuestionNotification } from "../src/questionTool.js";
+import { parseQuestionTool, readLiveQuestionNotification } from "../shared/questionTool.js";
 import { meaningfulTurnProgressMethod, phaseFromProbe, TurnWatchdog, type WatchdogProbeClaim, type WatchdogTurn } from "./turnWatchdog.js";
+import { compactFailureMessage, parseCompactFailures } from "./compactErrors.js";
+import { UpstreamRetryMonitor, upstreamRetryMessage, type UpstreamRetry } from "./upstreamRetries.js";
+import { reportAutoInterrupt, reportTurnFailure } from "./turnFailureAlerts.js";
 import { LatestTaskQueue } from "./streamBatch.js";
 import { requestedServiceTier, requestedTurnServiceTier } from "./serviceTier.js";
 
@@ -757,10 +761,20 @@ export function attachSocketServer(httpServer: HttpServer, bridge: CodexBridge, 
     return state;
   };
 
+  // Upstream retries (model at capacity, stream drops) read from codex's log db, keyed by turn id.
+  const upstreamRetries = new Map<string, UpstreamRetry>();
+  // A retry is pending while nothing has progressed since codex scheduled it.
+  const pendingUpstreamRetry = (turn: WatchdogTurn): UpstreamRetry | null => {
+    const retry = upstreamRetries.get(turn.turnId);
+    return retry && retry.at + 1000 >= turn.lastProgressAt ? retry : null;
+  };
   const sendTurnProgress = (turn: ReturnType<TurnWatchdog["start"]>, state: string, probeStatus?: string) => {
+    const retry = state === "no_progress" || state === "upstream_retry" ? pendingUpstreamRetry(turn) : null;
     sendToUser(wss, turn.userId, {
       type: "turn.progress",
-      data: watchdogProgressData(turn, state, probeStatus)
+      data: retry
+        ? { ...watchdogProgressData(turn, "upstream_retry", probeStatus), message: upstreamRetryMessage(retry) }
+        : watchdogProgressData(turn, state === "upstream_retry" ? "no_progress" : state, probeStatus)
     });
   };
 
@@ -859,7 +873,9 @@ export function attachSocketServer(httpServer: HttpServer, bridge: CodexBridge, 
       const progress = turnWatchdog.progress(owner, accountId, threadIdForWatchdog, turnId, progressMethod);
       const pendingPhase = pendingRequestPhase(bridge.getPendingServerRequests(), threadIdForWatchdog, turnId);
       if (pendingPhase) turnWatchdog.setPhase(owner, accountId, threadIdForWatchdog, turnId, pendingPhase);
-      if (progress?.resumed) sendTurnProgress(progress.turn, pendingPhase ?? "active");
+      // 上游重试结束后（这一轮重新有了进展）也要通知前端收起重试提示。
+      const hadUpstreamRetry = upstreamRetries.delete(turnId);
+      if (progress && (progress.resumed || hadUpstreamRetry)) sendTurnProgress(progress.turn, pendingPhase ?? "active");
     }
     if (message.method === "thread/status/changed" && threadIdForWatchdog) {
       const tracked = turnWatchdog.get(owner, accountId, threadIdForWatchdog);
@@ -947,7 +963,9 @@ export function attachSocketServer(httpServer: HttpServer, bridge: CodexBridge, 
         persist();
       }
     }
-    if (!suppressRawCompact) {
+    const suppressCommentaryAgentNotification = liveUpdate?.kind === "reasoning"
+      && (message.method === "item/agentMessage/delta" || asRecord(asRecord(message.params).item).phase === "commentary");
+    if (!suppressRawCompact && !suppressCommentaryAgentNotification) {
       sendToUser(wss, owner, { type: "codex.notification", data: message });
     }
     if (liveUpdate?.kind === "reasoning") {
@@ -1017,6 +1035,16 @@ export function attachSocketServer(httpServer: HttpServer, bridge: CodexBridge, 
       const latestAgent = completingAgentMessages.at(-1);
       const latestAgentText = latestAgent?.text ?? "";
       const turnStatus = pickString(asRecord(asRecord(message.params).turn).status);
+      const completedThreadIdForFinal = notificationThreadId(message);
+      if (completedThreadIdForFinal && turnStatus === "completed"
+        && latestAgent && latestAgent.text.trim() && !isInternalAgentMessageText(latestAgent.text, latestAgent.phase)) {
+        const finalAnswerItem = journalItem({ kind: "agent", item: latestAgent });
+        finalAnswerItem.phase = "final_answer";
+        finalAnswerItem.completed = true;
+        finalAnswerItem.streamState = "completed";
+        store.saveTimelineItem(completedThreadIdForFinal, turnId, finalAnswerItem);
+        sendToUser(wss, owner, { type: "live.agent", data: { ...latestAgent, phase: "final_answer", completed: true, streamState: "completed" } });
+      }
       const needsFallbackRecovery = turnStatus === "completed" && Boolean(completedRecovery && isGenericContextLossReply(latestAgentText));
       const completedThreadId = notificationThreadId(message);
       if (completedThreadId) guards.completedTurnsByThread.set(completedThreadId, turnId);
@@ -1040,6 +1068,7 @@ export function attachSocketServer(httpServer: HttpServer, bridge: CodexBridge, 
       else if (completedThreadId && turnStatus === "completed") retries.completed(completedThreadId, turnId);
       else if (completedThreadId && turnStatus === "failed") retries.failed(owner, completedThreadId, turnId,
         new AppError("request_failed", "本轮处理失败，运行时未提供具体错误原因。"), false);
+      if (completedThreadId && nativeError && turnStatus !== "completed") reportTurnFailure(store, { userId: owner, accountId, threadId: completedThreadId, turnId }, nativeError, retries.pending(completedThreadId));
       const needsRecovery = !runtimeExited && (needsFallbackRecovery || needsPlanContinuation);
       if (completedThreadId) {
         for (const item of completedItems) {
@@ -1112,6 +1141,84 @@ export function attachSocketServer(httpServer: HttpServer, bridge: CodexBridge, 
   });
   wss.on("close", () => sessionTasks.close());
 
+  // Auto-interrupt turns that made no progress for too long (e.g. a compaction
+  // or model stream that hung on a network blip). Waiting states are exempt.
+  // Remote-compaction failures reported on runtime stderr, keyed by turn id.
+  const compactFailures = new Map<string, { reason: string; at: number; final: boolean }>();
+  const compactFailureGraceMs = Number(process.env.TURN_COMPACT_FAILURE_GRACE_MS) || 120_000;
+  const compactRetryLimitMs = Number(process.env.TURN_COMPACT_RETRY_LIMIT_MS) || 25 * 60_000;
+  bridge.on("stderr", (message: unknown) => {
+    const text = String(message);
+    for (const line of text.replace(/\x1b\[[0-9;]*m/g, "").split("\n")) {
+      // Keep only the upstream-health signal (retries, capacity, stream drops); never full stderr.
+      // Only codex's own tracing lines ("<ts>  WARN ...: codex_xxx::module: msg"), never
+      // arbitrary stderr: tool/command output can contain user data or credentials.
+      if (/^(\[[\w-]+\]\s+)?\d{4}-\d\d-\d\dT\S+Z\s+(WARN|ERROR)\s/.test(line.trim()) && /\bcodex_[a-z_]+(::[a-z_]+)*:\s/.test(line)
+        && /(retry|capacity|compaction|stream|disconnect|rate.?limit|overloaded|timed? ?out|status=5\d\d)/i.test(line)) {
+        console.warn("[runtime.stderr.upstream]", line.trim().replace(/\s+/g, " ").slice(-600));
+      }
+    }
+    for (const failure of parseCompactFailures(text)) {
+      if (!compactFailures.has(failure.turnId)) setTimeout(() => compactFailures.delete(failure.turnId), 2 * 60 * 60_000).unref?.();
+      compactFailures.set(failure.turnId, { reason: failure.reason, at: Date.now(), final: failure.final });
+      console.warn("[turn.compact_error]", JSON.stringify(failure));
+    }
+  });
+  const retryMonitor = new UpstreamRetryMonitor(process.env.CODEX_WEB_ACCOUNT_POOL_FILE, (retry) => {
+    if (!upstreamRetries.has(retry.turnId)) setTimeout(() => upstreamRetries.delete(retry.turnId), 2 * 60 * 60_000).unref?.();
+    upstreamRetries.set(retry.turnId, retry);
+    const { reason, ...rest } = retry;
+    console.warn("[turn.upstream_retry]", JSON.stringify({ ...rest, reason: reason.slice(0, 120) }));
+    if (retry.kind === "compact") {
+      if (!compactFailures.has(retry.turnId)) setTimeout(() => compactFailures.delete(retry.turnId), 2 * 60 * 60_000).unref?.();
+      compactFailures.set(retry.turnId, { reason: retry.reason, at: retry.at,
+        final: retry.retries !== null && retry.maxRetries !== null && retry.retries >= retry.maxRetries });
+    }
+    const turn = turnWatchdog.all().find((candidate) => candidate.turnId === retry.turnId);
+    if (turn) sendTurnProgress(turn, "upstream_retry");
+  });
+  retryMonitor.start();
+  // After a scheduled sampling retry, allow its delay plus this long for the retried request.
+  const upstreamRetryGraceMs = Number(process.env.TURN_UPSTREAM_RETRY_GRACE_MS) || 6 * 60_000;
+  const upstreamRetryHardLimitMs = Number(process.env.TURN_UPSTREAM_RETRY_HARD_LIMIT_MS) || 50 * 60_000;
+  const autoInterruptMs = Number(process.env.TURN_AUTO_INTERRUPT_MS) || 10 * 60_000;
+  const autoInterruptToolMs = Number(process.env.TURN_AUTO_INTERRUPT_TOOL_MS) || 30 * 60_000;
+  const autoInterrupted = new Set<string>();
+  const maybeAutoInterrupt = (turn: WatchdogTurn): void => {
+    if (!turn.turnId || autoInterrupted.has(turn.turnId)) return;
+    if (turn.phase === "waiting_approval" || turn.phase === "waiting_user_input" || turn.phase === "waiting_subagents") return;
+    const silentForMs = Math.max(0, Date.now() - turn.lastProgressAt);
+    const compactFailure = compactFailures.get(turn.turnId);
+    const failureUnresolved = !!compactFailure && turn.lastProgressAt <= compactFailure.at;
+    // Terminal compaction failure: stop soon and show the upstream reason.
+    const compactStuck = failureUnresolved && compactFailure!.final && Date.now() - compactFailure!.at >= compactFailureGraceMs;
+    // Codex is still waiting to retry a failed compaction: retries can succeed after
+    // several minutes, so allow longer than the normal no-progress limit.
+    const limit = failureUnresolved && !compactFailure!.final ? compactRetryLimitMs
+      : turn.phase === "tool_running" ? autoInterruptToolMs : autoInterruptMs;
+    if (!compactStuck && silentForMs < limit) return;
+    // Codex scheduled a delayed retry (e.g. "model at capacity" waits ~5 min): not hung.
+    const upstreamRetry = pendingUpstreamRetry(turn);
+    if (!compactStuck && upstreamRetry && upstreamRetry.kind === "sampling" && silentForMs < upstreamRetryHardLimitMs
+      && Date.now() < upstreamRetry.at + (upstreamRetry.delayMs ?? 5 * 60_000) + upstreamRetryGraceMs) return;
+    const turnId = turn.turnId;
+    autoInterrupted.add(turnId);
+    setTimeout(() => autoInterrupted.delete(turnId), 2 * 60 * 60_000).unref?.();
+    const detail = { userId: turn.userId, accountId: turn.accountId, threadId: turn.threadId, turnId, silentForMs, phase: turn.phase, lastProgressMethod: turn.lastProgressMethod, compactError: compactFailure?.reason, upstreamRetry: upstreamRetry ? `${upstreamRetry.kind} ${upstreamRetry.retries}/${upstreamRetry.maxRetries}` : undefined };
+    console.warn("[turn.watchdog.auto_interrupt]", JSON.stringify(detail));
+    const upstreamCapacity = !failureUnresolved && upstreamRetry && /at capacity/i.test(upstreamRetry.reason);
+    resourceStops.set(turnId, new AppError(failureUnresolved ? "compact_failed" : upstreamCapacity ? "upstream_capacity" : "stalled_turn",
+      failureUnresolved ? compactFailureMessage(compactFailure!.reason)
+        : upstreamCapacity ? `OpenAI 服务端持续返回「模型容量不足」(Selected model is at capacity)，已等待 ${Math.round(silentForMs / 60_000)} 分钟仍未恢复，本轮已自动中断。请稍后输入“继续”，或切换到其他模型。`
+        : `本轮已 ${Math.round(silentForMs / 60_000)} 分钟没有任何进展，已自动中断。请输入“继续”或重新发送。`,
+      `silentForMs=${silentForMs} phase=${turn.phase} last=${turn.lastProgressMethod ?? "unknown"}`));
+    reportAutoInterrupt(store, detail, resourceStops.get(turnId)!);
+    void bridge.request("turn/interrupt", { threadId: turn.threadId, turnId }, 10_000).catch((error) => {
+      console.error("[turn.watchdog.auto_interrupt_failed]", JSON.stringify({ ...detail, error: error instanceof Error ? error.message : String(error) }));
+      retries.failed(turn.userId, turn.threadId, turnId, error, false);
+    });
+  };
+
   const runWatchdogProbe = async (claim: WatchdogProbeClaim): Promise<void> => {
     const turn = claim.turn;
     if (claim.shouldDiagnose) {
@@ -1148,13 +1255,16 @@ export function attachSocketServer(httpServer: HttpServer, bridge: CodexBridge, 
         .find((item) => item.threadId === turn.threadId && item.turnId === turn.turnId && !item.completed);
       if (liveTurn && resolved.turn.phase === "running") {
         const label = liveTurn.tool.toLowerCase();
-        turnWatchdog.setPhase(turn.userId, turn.accountId, turn.threadId, turn.turnId,
+        // Context compaction is a model call, not a user tool: keep the 10-minute limit.
+        if (!label.includes("compaction")) turnWatchdog.setPhase(turn.userId, turn.accountId, turn.threadId, turn.turnId,
           label.includes("collab") || label.includes("agent") ? "waiting_subagents" : "tool_running");
       }
       sendTurnProgress(turn, watchdogState(turn), statusName);
+      maybeAutoInterrupt(resolved.turn);
     } catch (error) {
       const probeStillCurrent = turnWatchdog.failProbe(turn.userId, turn.accountId, turn.threadId, turn.turnId, claim.token);
       if (!probeStillCurrent) return;
+      maybeAutoInterrupt(turn);
       console.warn("[turn.watchdog.probe.error]", JSON.stringify({
         userId: turn.userId,
         accountId: turn.accountId,
@@ -1166,10 +1276,12 @@ export function attachSocketServer(httpServer: HttpServer, bridge: CodexBridge, 
   };
 
   const watchdogInterval = setInterval(() => {
+    // Checked here, independent of probes: a wedged runtime may never answer one.
+    for (const turn of turnWatchdog.all()) maybeAutoInterrupt(turn);
     for (const claim of turnWatchdog.claimDueProbes()) void runWatchdogProbe(claim);
   }, 15_000);
   watchdogInterval.unref?.();
-  wss.on("close", () => clearInterval(watchdogInterval));
+  wss.on("close", () => { clearInterval(watchdogInterval); retryMonitor.stop(); });
 
   bridge.on("serverRequest", (request) => {
     const owner = ownerForEnvelope(request as RpcEnvelope);

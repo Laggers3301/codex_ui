@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { voiceInstant } from "./voiceAmbient";
+import { voiceEnvelope, voiceInstant } from "./voiceAmbient";
 import { waveHeight, waveStep } from "../mobile/VoiceWave";
 
 it("measures one block of samples without smoothing", () => {
@@ -25,11 +25,23 @@ it("draws silence as dots and speech as bars that attack fast and release slowly
   expect(waveStep(Number.NaN, 2, 2)).toBeLessThanOrEqual(1);
 });
 
-it("keeps everyday sounds low so only projected speech reaches the top", () => {
+it("leaves room for speech dynamics and needs twice the previous RMS to fill the bars", () => {
   const block = (gain: number) => new Float32Array(1024).fill(gain);
-  expect(voiceInstant(block(.005))).toBe(0);                    // room hum
-  expect(voiceInstant(block(.02))).toBeLessThan(.35);           // a tap, a cough in the next room
-  expect(voiceInstant(block(.1))).toBeGreaterThan(.55);         // normal speech sits mid-height
-  expect(voiceInstant(block(.1))).toBeLessThan(.8);
-  expect(voiceInstant(block(.3))).toBeGreaterThan(.9);          // loud speech reaches the top
+  const steadyBar = (rms: number) => {
+    const samples = block(rms), peak = voiceInstant(samples);
+    let level = 0, value = 0;
+    for (let i = 0; i < 40; i++) {
+      level = voiceEnvelope(samples, level, 50);
+      value = waveStep(value, level, peak);
+    }
+    return waveHeight(value, 30);
+  };
+  const oldFullRms = 10 ** (-8 / 20);
+  expect(steadyBar(.005)).toBe(2.4);
+  expect(steadyBar(.02)).toBeLessThan(8);
+  expect(steadyBar(.1)).toBeGreaterThan(12);
+  expect(steadyBar(.1)).toBeLessThan(18);
+  expect(steadyBar(oldFullRms)).toBeLessThan(26);
+  expect(voiceInstant(block(oldFullRms * 1.9))).toBeLessThan(1);
+  expect(steadyBar(oldFullRms * 2)).toBeCloseTo(30, 3);
 });

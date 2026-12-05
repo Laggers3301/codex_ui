@@ -2990,7 +2990,7 @@ pre,
   flex-wrap: wrap;
 }
 
-@media (min-width: 901px) {
+@media (min-width: 721px) {
   .controls {
     display: flex;
     justify-content: flex-end;
@@ -3143,6 +3143,20 @@ pre,
   margin-top: 10px;
 }
 
+/* Center assistant previews within the message column, including their filename. */
+.messageItem.kind-agent .inlineImagePreviewGrid:not(.toolImagePreviewGrid) {
+  justify-items: center;
+}
+.messageItem.kind-agent .inlineMarkdownImageFile {
+  display: grid;
+  margin-inline: auto;
+}
+.inlineImageButton > .inlineImageCaption {
+  justify-self: stretch;
+  min-width: 0;
+  text-align: center;
+}
+
 /* Inferred paths load invisibly; failed/missing prose references do not leave
    phantom cards or spacing. Explicit Markdown images keep their error UI. */
 .inlineImagePreviewGrid:not(:has(> :not([hidden]))) {
@@ -3183,9 +3197,11 @@ pre,
 }
 
 .inlineImageButton span {
+  justify-self: center;
   overflow: hidden;
   color: var(--muted);
   font-size: 11px;
+  text-align: center;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -4708,7 +4724,7 @@ pre,
   bottom: 154px;
 }
 
-@media (max-width: 900px) {
+@media (max-width: 720px) {
   .v2ModelSelect {
     max-width: 132px;
     min-width: 104px;
@@ -5350,9 +5366,10 @@ pre,
   min-height: 92px;
   padding: 0;
   gap: 0;
+  border: 0;
   border-radius: 11px;
-  background: #202120;
-  border-color: rgba(255, 255, 255, 0.13);
+  background: transparent;
+  box-shadow: none;
   align-items: stretch;
 }
 
@@ -9865,6 +9882,11 @@ textarea:focus {
   min-width: 0;
 }
 
+/* Finished streaming blocks are sibling Markdown roots; restore the gap their first child lost. */
+.liveAgentStreamTail > .messageMarkdown + .messageMarkdown {
+  margin-top: 8px;
+}
+
 .streamWordFade {
   animation: v2-live-word-fade 250ms ease-out both;
   animation-delay: var(--stream-fade-delay, 0ms);
@@ -10112,7 +10134,7 @@ textarea:focus {
 /* Final compact-viewport contract. Phones in landscape and small foldables can
    be wider than 720px, so structural adaptation must not depend on portrait
    width. Keep this block last: several legacy desktop rules use !important. */
-@media (max-width: 900px) {
+@media (max-width: 720px) {
   html,
   body,
   #root {
@@ -11141,7 +11163,7 @@ body.sidebarResizing :is(.workspace, .topbar, .errorBanner, .threadList, .v2Acco
 .turnFileChangesMore[aria-expanded="true"] svg { transform: rotate(180deg); }
 @keyframes uiGlassSurfaceEnter { from { opacity: 0; transform: translateY(12px) scale(.985); } to { opacity: 1; transform: translateY(0) scale(1); } }
 @media (prefers-reduced-motion: reduce) { .turnFileChangesCard { animation-duration: .01ms; } .turnFileChangesExtra,.turnFileChangesMore svg { transition-duration: .01ms; } }
-@media (max-width: 850px) {
+@media (max-width: 720px) {
   .workspace { grid-template-columns: 0 0 minmax(0,1fr) 0px !important; }
   .diffReviewPanel { position: fixed; inset: 0 0 0 auto; z-index: 240; width: min(100dvw, 560px) !important; height: var(--phone-viewport-height, 100dvh); box-shadow: -22px 0 60px rgba(0,0,0,.3); transform: translateX(100%); }
   .workspace.diffPanelOpen .diffReviewPanel { transform: translateX(0); }
@@ -11482,7 +11504,7 @@ body.sidebarResizing :is(.workspace, .topbar, .errorBanner, .threadList, .v2Acco
 
 /* Tune compact mobile chrome optically against the 14px answer text. Give the
    quota label room without squeezing policy labels against their arrows. */
-@media (max-width: 900px) {
+@media (max-width: 720px) {
   .topbar {
     min-height: 82px;
     gap: 5px;
@@ -12001,6 +12023,9 @@ body.sidebarResizing :is(.workspace, .topbar, .errorBanner, .threadList, .v2Acco
   font-style: normal;
   font-weight: 100 900;
   font-display: swap;
+  /* Blocks this subset actually covers. Without a range, any emoji, dingbat (U+2713) or U+26A0 made the
+     browser download the face just to learn it lacks the glyph (1.85 MB, and then the 7.5 MB face below). */
+  unicode-range: U+0000-04FF, U+2000-25FF, U+3000-32FF, U+4E00-9FFF, U+FF00-FFEF;
 }
 @font-face {
   font-family: "PoolSansFull";
@@ -12008,6 +12033,8 @@ body.sidebarResizing :is(.workspace, .topbar, .errorBanner, .threadList, .v2Acco
   font-style: normal;
   font-weight: 100 900;
   font-display: swap;
+  /* Only rare CJK needs the 7.5 MB face; same range as PoolCodeCJKFull. */
+  unicode-range: U+2E80-9FFF, U+F900-FAFF, U+FF00-FFEF, U+20000-323AF;
 }
 :root {
   --pool-ui-font: "PoolSansUi", "PoolSansCommon", "PoolSansFull", -apple-system, BlinkMacSystemFont, "Segoe UI Variable", "Microsoft YaHei UI", sans-serif;
@@ -12182,6 +12209,14 @@ body.sidebarResizing :is(.workspace, .topbar, .errorBanner, .threadList, .v2Acco
 .imageViewerTitle strong { overflow: hidden; font-weight: 520; text-overflow: ellipsis; white-space: nowrap; }
 .imageViewerTitle span { flex: none; color: #aeb3ae; font-size: 12px; }
 .imageViewerHeaderActions { display: flex; align-items: center; gap: 8px; flex: none; }
+.imageViewer:not(.documentViewer) .imageViewerHeaderActions { margin-left: auto; }
+.imageViewer:not(.documentViewer) .imageViewerTitle {
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: min(60%, calc(100% - 140px));
+  text-align: center;
+}
 .imageViewerActionWrap { position: relative; }
 .imageViewerRoundButton,
 .imageViewerArrow,
@@ -13096,3 +13131,70 @@ body[data-shell-directory-picker] :is(.threadList, .v2ProjectDock, .v2AccountDoc
 .v2WorkspaceFolderButton[data-pressed] { background: rgba(255, 255, 255, 0.08) !important; }
 :root[data-theme="light"] .threadRow[data-pressed],
 :root[data-theme="light"] .v2WorkspaceFolderButton[data-pressed] { background: rgba(61, 69, 60, .07) !important; }
+
+/* The phone shell owns viewport geometry; legacy root height caps must not
+   leave an unused band below it when Safari's toolbar changes height. */
+@media (max-width: 720px) {
+  :root[data-mobile-shell] {
+    height: 100% !important;
+    max-height: none !important;
+  }
+  :root[data-mobile-shell] body {
+    height: auto !important;
+    max-height: none !important;
+  }
+  :root[data-mobile-shell] #root {
+    position: fixed;
+    inset: 0;
+    height: auto !important;
+    max-height: none !important;
+  }
+  :root[data-mobile-shell] .mobileChatShell,
+  :root[data-mobile-shell] .mobileChatShell > .threadColumn {
+    max-height: none !important;
+  }
+}
+
+/* Keep the picture's own rounded shape, but not a card around the picture. */
+:root .messageMarkdown .inlineImageButton {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  -webkit-mask-box-image: none !important;
+}
+:root .messageMarkdown .inlineImageButton:hover {
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+/* The same applies to persisted image tiles rendered outside Markdown.
+   Error placeholders keep their explicit card so users can see why it failed. */
+:root .messageItem.kind-user .persistedUserAttachment.image {
+  padding: 0 !important;
+  border: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+}
+:root .messageItem.kind-user .persistedUserAttachment.image .persistedUserAttachmentThumbnail {
+  background: transparent !important;
+  box-shadow: none !important;
+}
+:root .messageMarkdown .inlineMessageImage {
+  background: transparent;
+}
+:root .messageItem .inlineImageButton:not(:has(> .inlineImageUnavailable)) {
+  padding: 0;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  box-shadow: none;
+  -webkit-mask-box-image: none !important;
+}
+:root .messageItem .inlineImageButton:not(:has(> .inlineImageUnavailable)):hover {
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+}

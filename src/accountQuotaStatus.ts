@@ -1,12 +1,24 @@
 import type { CodexAccountPoolAccount } from './types';
+import { limitsReadError, quotaAccessDenied } from '../shared/poolQuotaFreshness';
+
+export function accountQuotaNeedsLogin(account: CodexAccountPoolAccount): boolean {
+  if (account.quotaLogout) return true;
+  const errors = [account.lastError ?? '', ...(account.quota.errors ?? [])].join('\n');
+  return /refresh_token_(?:reused|invalidated|expired|unavailable)|invalid_grant|account_missing|登录失效|重新.*授权|需.*登录/i.test(errors);
+}
+
+/** Whichever window is tighter can block a new request, including the week. */
+export function accountQuotaRemaining(account: CodexAccountPoolAccount): number | null {
+  if (account.quotaLogout) return null;
+  const limits = account.quota.rateLimits;
+  const used = [limits?.primary?.usedPercent, limits?.secondary?.usedPercent]
+    .filter((p): p is number => typeof p === 'number' && Number.isFinite(p));
+  return used.length ? Math.max(0, Math.min(100, 100 - Math.max(...used))) : null;
+}
 
 /** Cached quota is not proof of current authentication or current allowance. */
 export function accountQuotaStatus(account: CodexAccountPoolAccount): 'ready' | 'cached' | 'unavailable' {
-  if (account.health === 'ready') return 'ready';
-  const errors = [account.lastError ?? '', ...account.quota.errors].join('\n');
-  if (/refresh_token_(?:reused|invalidated)|invalid_grant|account_missing|登录失效|重新.*授权|需.*登录|401|403|unauthorized|forbidden/i.test(errors)) return 'unavailable';
-  const windows = [account.quota.rateLimits?.primary, account.quota.rateLimits?.secondary];
-  const usable = windows.some(w => typeof w?.usedPercent === 'number' && Number.isFinite(w.usedPercent));
-  const transient = /timeout|timed out|超时|temporary|temporarily|ECONN|ENOTFOUND|EAI_AGAIN|network|TLS|fetch failed|connection|502|503|504/i.test(errors);
-  return usable && transient ? 'cached' : 'unavailable';
+  const error = limitsReadError(account.quota.errors ?? []);
+  if (accountQuotaNeedsLogin(account) || accountQuotaRemaining(account) === null || (error && quotaAccessDenied([error]))) return 'unavailable';
+  return error ? 'cached' : 'ready';
 }

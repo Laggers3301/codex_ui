@@ -6,6 +6,7 @@ export class CodexSocket {
   private reconnectDelayMs = 1_000;
   private connectDeadline: number | null = null;
   private heartbeatTimer: number | null = null;
+  private pongDeadline: number | null = null;
   private awaitingHeartbeatAt = 0;
   private wakeListenersInstalled = false;
   private listeners = new Set<(message: SocketMessage) => void>();
@@ -44,14 +45,15 @@ export class CodexSocket {
       this.reconnectDelayMs = 1_000;
       if (this.connectDeadline !== null) window.clearTimeout(this.connectDeadline);
       this.connectDeadline = null;
-      this.heartbeatTimer = window.setInterval(() => this.probe(), 5_000);
+      // Hidden pages skip the heartbeat; wake() probes as soon as they are visible again.
+      this.heartbeatTimer = window.setInterval(() => { if (document.visibilityState !== "hidden") this.probe(); }, 15_000);
       this.setStatus("open");
     });
     socket.addEventListener("message", (event) => {
       if (this.socket !== socket) return;
       try {
         const message = JSON.parse(event.data) as SocketMessage;
-        if (message.type === "transport.pong") { this.awaitingHeartbeatAt = 0; return; }
+        if (message.type === "transport.pong") { this.awaitingHeartbeatAt = 0; this.clearPongDeadline(); return; }
         for (const listener of this.listeners) {
           listener(message);
         }
@@ -82,6 +84,12 @@ export class CodexSocket {
     if (this.heartbeatTimer !== null) window.clearInterval(this.heartbeatTimer);
     this.connectDeadline = this.heartbeatTimer = null;
     this.awaitingHeartbeatAt = 0;
+    this.clearPongDeadline();
+  }
+
+  private clearPongDeadline(): void {
+    if (this.pongDeadline !== null) window.clearTimeout(this.pongDeadline);
+    this.pongDeadline = null;
   }
 
   private recover(socket: WebSocket): void {
@@ -100,6 +108,12 @@ export class CodexSocket {
       return;
     }
     this.awaitingHeartbeatAt = Date.now();
+    // Time out this ping on its own clock. With a 15 s heartbeat, waiting for the
+    // next tick would let a half-open link found by a wake probe linger up to 25 s.
+    this.pongDeadline = window.setTimeout(() => {
+      this.pongDeadline = null;
+      if (this.socket === socket && this.awaitingHeartbeatAt) this.recover(socket);
+    }, 10_000);
     try { socket.send(JSON.stringify({ type: "transport.ping" })); } catch { this.recover(socket); }
   }
 

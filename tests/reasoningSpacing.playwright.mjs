@@ -7,7 +7,7 @@ const root=path.resolve('dist');const html=await fs.readFile(path.join(root,'ind
 const sheets=[...html.matchAll(/href="([^\"]+\.css)"/g)].map(m=>path.join(root,m[1].replace(/^\//,'')));
 const css=(await Promise.all(sheets.map(p=>fs.readFile(p,'utf8')))).join('\n');
 const browser=await chromium.launch({headless:true});const results=[];
-const evidence='./output/qa/reasoning-spacing-20261026';await fs.mkdir(evidence,{recursive:true,mode:0o700});
+const evidence='../data/backend/reasoning-spacing-20261026';await fs.mkdir(evidence,{recursive:true,mode:0o700});
 try {
  for(const width of [1280,393])for(const theme of ['light','dark']){
   const page=await browser.newPage({viewport:{width,height:700}});await page.route('**/*',route=>route.abort());

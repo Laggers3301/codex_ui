@@ -6,6 +6,7 @@ import {
   nextContextRecoveryAttempt,
   isContextCompactionItem,
   isGenericContextLossReply,
+  isInternalAgentMessageText,
   isPlanOnlyContinuationReply,
   isPotentialGenericContextLossReply
 } from "./contextRecovery.js";
@@ -15,6 +16,16 @@ describe("context-window recovery guard", () => {
     expect(isContextCompactionItem({ type: "toolCall", tool: "contextCompaction" })).toBe(true);
     expect(isContextCompactionItem({ type: "context_compaction" })).toBe(true);
     expect(isContextCompactionItem({ type: "toolCall", tool: "exec" })).toBe(false);
+  });
+
+  it("treats protocol and handoff replies as internal agent content", () => {
+    expect(isInternalAgentMessageText("# 交接摘要\n\n## 当前任务")).toBe(true);
+    expect(isInternalAgentMessageText("**交接摘要**\n最新目标")).toBe(true);
+    expect(isInternalAgentMessageText("交接摘要：最新目标")).toBe(true);
+    expect(isInternalAgentMessageText("最新目标已经确认，交接摘要不是第一行")).toBe(false);
+    expect(isInternalAgentMessageText("Another language model started to solve this problem")).toBe(true);
+    expect(isInternalAgentMessageText("<codex_internal_context_recovery>\nContinue\n</codex_internal_context_recovery>")).toBe(true);
+    expect(isInternalAgentMessageText("已修复并上线，请刷新页面查看。")).toBe(false);
   });
 
   it("matches only generic lost-context replies and their streaming prefixes", () => {

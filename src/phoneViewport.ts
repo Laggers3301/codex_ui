@@ -20,7 +20,7 @@ export function observePhoneViewport(): () => void {
 }
 
 function observeLegacyPhoneViewport(): () => void {
-  const root = document.documentElement, media = matchMedia("(max-width: 900px)");
+  const root = document.documentElement, media = matchMedia("(max-width: 720px)");
   if (registered === undefined) {
     try {
       CSS.registerProperty({ name: property, syntax: "<length>", inherits: false, initialValue: `${Math.round(innerHeight)}px` });

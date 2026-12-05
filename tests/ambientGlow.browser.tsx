@@ -48,7 +48,7 @@ function Fixture() {
     </nav>
     <p className="ambientPreviewStatus" role="status">{status}</p>
     <div className={`ambientPreviewComparison${desktop ? " desktop" : ""}`}>
-
+      <figure><figcaption>Gemini 参考 · 仅比较背景光的区域</figcaption><div className="ambientReferenceCrop"><img src="/@fs/tmp/codex_remote_uploads/gyj/20261021_005246_435/IMG_3458.png" alt="用户提供的 Gemini 输入状态截图" /></div></figure>
       <figure><figcaption>号池 · 保留现有排版和功能</figcaption><section className="conversation ambientPreviewScreen" ref={screen}>
         <div className="conversationContent hasComposerAmbientGlow"><ComposerAmbientGlow theme={theme} hasDraft={Boolean(draft.trim())} welcome={welcome} /><div className="messages"><p>{message || ""}</p></div></div>
         <div className="composer"><div className="composerBody"><div className="composerTools"><button type="button" className="iconTextButton v2FastModeButton">上下文 12%</button><button type="button" className="iconTextButton v2FastModeButton">Fast</button><button type="button" className="iconTextButton v2FastModeButton">gpt-6.1-sol</button></div><textarea ref={input} value={draft} onChange={event => setDraft(event.target.value)} aria-label="测试输入" placeholder="随心输入" rows={3} /></div><div className="composerSendActions"><VoiceInput onText={text => setDraft(value => value + text)} /><button className="iconButton sendButton primary" aria-label="发送测试消息" onClick={() => { setMessage(draft); setDraft(""); setWelcome(false); setRunning(false); }}><Send size={18} /></button></div><button className="ambientPreviewPlus iconButton" aria-label="添加附件"><Plus size={18} /></button></div>

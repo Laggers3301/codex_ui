@@ -3,11 +3,11 @@ import { Target, Pause, Play, Close, Refresh } from "@icon-park/svg";
 import { ToolReveal } from "./ToolReveal";
 import { useThreadGoal } from "./threadGoal";
 import "./threadActivity.css";
-type Props = { controller: ReturnType<typeof useThreadGoal>; running: boolean };
+type Props = { controller: ReturnType<typeof useThreadGoal>; running: boolean; includeCompleted?: boolean };
 const labels: Record<string, string> = { active: "等待继续", paused: "已暂停", complete: "已完成", blocked: "等待处理", usageLimited: "额度受限", budgetLimited: "达到预算" };
-export function GoalProgress({ controller, running }: Props) {
+export function GoalProgress({ controller, running, includeCompleted = false }: Props) {
   const [expanded, setExpanded] = useState(false);
-  const present = Boolean(controller.goal || controller.pending || controller.error);
+  const present = Boolean(controller.goal || controller.pending || controller.error) && (includeCompleted || controller.goal?.status !== "complete");
   const retained = useRef(controller);
   if (present) retained.current = controller;
   const { goal, pending, error } = present ? controller : retained.current;

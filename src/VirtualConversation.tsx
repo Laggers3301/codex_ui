@@ -66,6 +66,11 @@ function VirtualConversationInner(
   const layoutModeRef = useRef({ threadKey, useFlowLayout: !virtualize && rows.length <= 240 });
   if (layoutModeRef.current.threadKey !== threadKey) {
     layoutModeRef.current = { threadKey, useFlowLayout: !virtualize && rows.length <= 240 };
+  } else if (layoutModeRef.current.useFlowLayout && rows.length > 240 && shouldFollowEnd?.()) {
+    // A conversation that started short used to stay in flow layout for the life of the tab, mounting and
+    // re-rendering every turn. Switch once it is long, but only while following the end: flow threads never
+    // prepend history, and no reading anchor exists that the new offsets could move.
+    layoutModeRef.current = { threadKey, useFlowLayout: false };
   }
   // Never swap positioning models while prepending history. Moving from normal
   // document flow to estimated virtual offsets in the same update invalidates

@@ -53,6 +53,7 @@ db.exec(`
   PRAGMA busy_timeout = 5000;
   PRAGMA journal_mode = WAL;
   PRAGMA synchronous = NORMAL;
+  PRAGMA journal_size_limit = 268435456;
   PRAGMA temp_store = MEMORY;
   CREATE TABLE IF NOT EXISTS thread_files (
     thread_id TEXT PRIMARY KEY,
@@ -87,13 +88,13 @@ db.exec(`
   );
   CREATE INDEX IF NOT EXISTS thread_records_call_idx ON thread_records(thread_id, call_id);
   CREATE INDEX IF NOT EXISTS thread_records_turn_idx ON thread_records(thread_id, turn_id, ordinal);
-  CREATE VIRTUAL TABLE IF NOT EXISTS thread_records_fts USING fts5(
-    search_text,
-    thread_id UNINDEXED,
-    record_id UNINDEXED,
-    tokenize='trigram'
-  );
+  -- 历史分页按偏移窗口计数（COUNT/MIN/MAX ordinal）时只扫描索引、不回表读 search_text。
+  CREATE INDEX IF NOT EXISTS thread_records_offset_idx ON thread_records(thread_id, start_offset, end_offset, ordinal);
 `);
+// thread_records_fts (legacy trigram FTS5, ~12 GB) is no longer read: message search lives in
+// chat-search.sqlite (chatSearchWorker). Writing it ran FTS5 segment merges on the main thread
+// (single INSERT up to 357 s, DELETE 168 s, event loop stalled 442 s on 2026-12-05 17:34).
+// The table is left in place until it is dropped offline (see 01-drop-legacy-fts.sql).
 db.exec("BEGIN IMMEDIATE");
 try {
   if (!(db.prepare("PRAGMA table_info(thread_files)").all() as Array<{ name: string }>).some(column => column.name === "index_generation")) {
@@ -219,10 +220,6 @@ function fileState(threadId: string, options: { metadata?: boolean } = {}): File
 }
 
 function resetThread(threadId: string): void {
-  db.prepare(`
-    DELETE FROM thread_records_fts
-    WHERE rowid IN (SELECT rowid FROM thread_records WHERE thread_id = ?)
-  `).run(threadId);
   db.prepare("DELETE FROM thread_records WHERE thread_id = ?").run(threadId);
   db.prepare("DELETE FROM thread_turns WHERE thread_id = ?").run(threadId);
   db.prepare("DELETE FROM thread_files WHERE thread_id = ?").run(threadId);
@@ -233,12 +230,6 @@ function nextOrdinal(threadId: string): number {
   return Number(row?.value ?? 0) + 1;
 }
 
-function insertFts(rowid: number | bigint, threadId: string, recordId: string, searchText: string): void {
-  // Keep message rows current for rollback. New searches use the isolated
-  // message-only projection; tool/image output no longer grows this old FTS.
-  db.prepare("INSERT INTO thread_records_fts(rowid, search_text, thread_id, record_id) VALUES (?, ?, ?, ?)")
-    .run(rowid, searchText, threadId, recordId);
-}
 
 async function indexedRecordBoundaryMatches(filePath: string, threadId: string): Promise<boolean> {
   const row = db.prepare(`
@@ -354,7 +345,6 @@ async function updateThreadIndex(filePath: string, threadId: string): Promise<vo
               operations.push(() => {
                 const removed = db.prepare("SELECT turn_id FROM thread_turns WHERE thread_id = ? ORDER BY start_offset DESC LIMIT ?").all(threadId, count) as { turn_id: string }[];
                 for (const { turn_id: turnId } of removed) {
-                  db.prepare("DELETE FROM thread_records_fts WHERE rowid IN (SELECT rowid FROM thread_records WHERE thread_id = ? AND turn_id = ?)").run(threadId, turnId);
                   db.prepare("DELETE FROM thread_records WHERE thread_id = ? AND turn_id = ?").run(threadId, turnId);
                   db.prepare("DELETE FROM thread_turns WHERE thread_id = ? AND turn_id = ?").run(threadId, turnId);
                 }
@@ -399,7 +389,7 @@ async function updateThreadIndex(filePath: string, threadId: string): Promise<vo
                 operations.push(() => {
                   const matching = db.prepare(`
                     SELECT rowid, record_id, search_text FROM thread_records
-                    WHERE thread_id = ? AND call_id = ? ORDER BY ordinal DESC LIMIT 1
+                    WHERE thread_id = ? AND call_id = ? ORDER BY +ordinal DESC LIMIT 1
                   `).get(threadId, output.callId) as { rowid?: number; record_id?: string; search_text?: string } | undefined;
                   if (matching?.rowid) {
                     const searchText = [matching.search_text ?? "", output.searchText].filter(Boolean).join("\n").slice(0, 12 * 1024);
@@ -424,10 +414,7 @@ async function updateThreadIndex(filePath: string, threadId: string): Promise<vo
                       INSERT OR IGNORE INTO thread_records(thread_id, ordinal, record_id, turn_id, kind, call_id, start_offset, end_offset, search_text)
                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     `).run(threadId, ordinal, recordId, turnId, descriptor.kind, descriptor.callId, startOffset, lineEnd, descriptor.searchText);
-                    if (Number(result.changes) > 0) {
-                      if (descriptor.kind === "user" || descriptor.kind === "agent") insertFts(result.lastInsertRowid, threadId, recordId, descriptor.searchText);
-                      ordinal += 1;
-                    }
+                    if (Number(result.changes) > 0) ordinal += 1;
                   });
                 }
               }
@@ -476,11 +463,15 @@ function encodeCursor(threadId: string, ordinal: number): string {
   return Buffer.from(JSON.stringify({ v: 1, t: threadId, o: ordinal })).toString("base64url");
 }
 
-function decodeCursor(cursor: string | undefined, threadId: string): number | null {
+/** `o` is the exclusive upper ordinal of the page. A search window may also
+ *  carry `a`, the ordinal of the hit it must contain (see readIndexedThreadPage). */
+function decodeCursor(cursor: string | undefined, threadId: string): { ordinal: number; anchor: number | null } | null {
   if (!cursor) return null;
   try {
-    const parsed = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8")) as { v?: unknown; t?: unknown; o?: unknown };
-    return parsed.v === 1 && parsed.t === threadId && Number.isInteger(parsed.o) && Number(parsed.o) > 0 ? Number(parsed.o) : null;
+    const parsed = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8")) as { v?: unknown; t?: unknown; o?: unknown; a?: unknown };
+    if (parsed.v !== 1 || parsed.t !== threadId || !Number.isInteger(parsed.o) || Number(parsed.o) <= 0) return null;
+    const anchor = Number.isInteger(parsed.a) && Number(parsed.a) > 0 && Number(parsed.a) < Number(parsed.o) ? Number(parsed.a) : null;
+    return { ordinal: Number(parsed.o), anchor };
   } catch {
     return null;
   }
@@ -522,11 +513,30 @@ export async function indexedHistoryEnd(filePath:string,threadId:string,turnId?:
 }
 export async function indexedBranchCutoffTime(filePath: string, threadId: string, turnId?: string): Promise<number> {
   await warmThreadIndex(filePath, threadId);
-  const row = turnId
-    ? db.prepare('SELECT end_offset FROM thread_turns WHERE thread_id=? AND turn_id=?').get(threadId, turnId)
-    : db.prepare('SELECT end_offset FROM thread_turns WHERE thread_id=? ORDER BY start_offset DESC LIMIT 1').get(threadId);
-  const end = Number((row as {end_offset?: number} | undefined)?.end_offset);
-  if (!Number.isSafeInteger(end) || end <= 0) throw new Error('分支轮次尚未结束，无法固定子代理历史边界。');
+  const row = (turnId
+    ? db.prepare('SELECT turn_id,start_offset,end_offset FROM thread_turns WHERE thread_id=? AND turn_id=?').get(threadId, turnId)
+    : db.prepare('SELECT turn_id,start_offset,end_offset FROM thread_turns WHERE thread_id=? ORDER BY start_offset DESC LIMIT 1').get(threadId)) as {turn_id:string;start_offset:number;end_offset:number|null} | undefined;
+  const end = Number(row?.end_offset);
+  if (!Number.isSafeInteger(end) || end <= 0) {
+    // Older indexes contain an open row even when the native runtime recorded
+    // an interruption. Read only the selected turn and require its own marker.
+    if (row) {
+      const next = db.prepare('SELECT MIN(start_offset) AS offset FROM thread_turns WHERE thread_id=? AND start_offset>?')
+        .get(threadId,row.start_offset) as {offset:number|null};
+      for await (const preview of rolloutPreviewRecords(filePath,{start:row.start_offset})) {
+        if (next.offset!==null && preview.end>next.offset) break;
+        if (!preview.text.includes('"turn_aborted"') && !preview.text.includes('"task_interrupted"')) continue;
+        let record:JsonRecord;
+        try { record=asRecord(JSON.parse(preview.text)); } catch { continue; }
+        const payload=asRecord(record.payload);
+        if (record.type!=='event_msg'||payload.turn_id!==row.turn_id
+          ||(payload.type!=='turn_aborted'&&payload.type!=='task_interrupted')) continue;
+        const time=Date.parse(String(record.timestamp));
+        if (Number.isFinite(time)) return time;
+      }
+    }
+    throw new Error('分支轮次尚未结束，无法固定子代理历史边界。');
+  }
   const file = await openReadableRollout(filePath);
   try {
     const start=Math.max(0,end-128*1024), buffer=Buffer.alloc(end-start);
@@ -595,16 +605,44 @@ async function readIndexedThreadPageUnlocked(
     };
   }
   const legacyBefore = Math.max(0, Math.floor(options.before ?? 0));
-  const cursorOrdinal = decodeCursor(options.cursor, threadId);
-  const upperExclusive = cursorOrdinal ?? Math.max(1, maxOrdinal - legacyBefore + 1);
-  let rows = (db.prepare(`
-    SELECT ordinal, record_id, turn_id, start_offset, end_offset, search_text
-    FROM thread_records WHERE thread_id = ? AND ordinal < ? AND end_offset <= ? AND start_offset >= ? ORDER BY ordinal DESC LIMIT ?
-  `).all(threadId, upperExclusive, maxEndOffset,minStartOffset, Math.max(1, options.limit)) as Array<Record<string, unknown>>)
-    .map((row): IndexedRecord => ({
-      ordinal: Number(row.ordinal), recordId: String(row.record_id), turnId: String(row.turn_id),
-      startOffset: Number(row.start_offset), endOffset: Number(row.end_offset), searchText: String(row.search_text ?? "")
-    })).reverse();
+  const cursor = decodeCursor(options.cursor, threadId);
+  // `ordinal >= min_ordinal` cannot drop a matching row (min_ordinal is the MIN over the same
+  // window) but stops the PK walk at the window edge. Without it, the last page of a windowed
+  // history read every older record of the thread (1.46 s cold on a 47k-record thread).
+  // search_text (up to 12 KB/row, overflow pages) is not needed for paging.
+  const minOrdinal = Math.max(0, Number(totalRow.min_ordinal ?? 0));
+  const selectWindow = (upperExclusive: number) => {
+    let rows = (db.prepare(`
+      SELECT ordinal, record_id, turn_id, start_offset, end_offset
+      FROM thread_records WHERE thread_id = ? AND ordinal < ? AND ordinal >= ? AND end_offset <= ? AND start_offset >= ? ORDER BY ordinal DESC LIMIT ?
+    `).all(threadId, upperExclusive, minOrdinal, maxEndOffset,minStartOffset, Math.max(1, options.limit)) as Array<Record<string, unknown>>)
+      .map((row): IndexedRecord => ({
+        ordinal: Number(row.ordinal), recordId: String(row.record_id), turnId: String(row.turn_id),
+        startOffset: Number(row.start_offset), endOffset: Number(row.end_offset), searchText: ""
+      })).reverse();
+    if (!rows.length) return { rows, rangeEnd: 0 };
+    // Keep a contiguous newest suffix. The cursor points at its actual first
+    // record so the omitted prefix remains reachable without skipped records.
+    let start = rows.length - 1;
+    let rangeEnd = rows[start].endOffset;
+    if (rangeEnd - rows[start].startOffset > MAX_SINGLE_RECORD_BYTES) {
+      throw new Error("Single history record exceeds safe preview size; original history is preserved.");
+    }
+    while (start > 0) {
+      const candidateEnd = Math.max(rangeEnd, rows[start - 1].endOffset);
+      if (candidateEnd - rows[start - 1].startOffset > THREAD_PAGE_BYTE_BUDGET) break;
+      start -= 1;
+      rangeEnd = candidateEnd;
+    }
+    rows = rows.slice(start);
+    return { rows, rangeEnd };
+  };
+  let window = selectWindow(cursor?.ordinal ?? Math.max(1, maxOrdinal - legacyBefore + 1));
+  // A search window leads its hit by some context records. When those newer
+  // records alone exhaust the byte budget the hit itself is trimmed away and the
+  // client can never find it; end the page at the hit instead.
+  if (cursor?.anchor && window.rows.length && window.rows[0].ordinal > cursor.anchor) window = selectWindow(cursor.anchor + 1);
+  const { rows, rangeEnd } = window;
   if (!rows.length) {
     const summary = await readThreadSummaryFromJsonl(filePath, threadId,options.sessionsRoot);
     return {
@@ -612,20 +650,6 @@ async function readIndexedThreadPageUnlocked(
       history: { totalItems, returnedItems: 0, before: totalItems, nextBefore: totalItems, hasOlder: false, nextCursor: null, indexState: "fresh" as const }
     };
   }
-  // Keep a contiguous newest suffix. The cursor points at its actual first
-  // record so the omitted prefix remains reachable without skipped records.
-  let start = rows.length - 1;
-  let rangeEnd = rows[start].endOffset;
-  if (rangeEnd - rows[start].startOffset > MAX_SINGLE_RECORD_BYTES) {
-    throw new Error("Single history record exceeds safe preview size; original history is preserved.");
-  }
-  while (start > 0) {
-    const candidateEnd = Math.max(rangeEnd, rows[start - 1].endOffset);
-    if (candidateEnd - rows[start - 1].startOffset > THREAD_PAGE_BYTE_BUDGET) break;
-    start -= 1;
-    rangeEnd = candidateEnd;
-  }
-  rows = rows.slice(start);
   const first = rows[0];
   const last = rows[rows.length - 1];
   const nextInSameTurn = db.prepare(`
@@ -678,10 +702,16 @@ export function readIndexedThreadItem(filePath: string, threadId: string, itemId
 }
 
 async function readIndexedThreadItemUnlocked(filePath: string, threadId: string, itemId: string, options: { preferCall?: boolean; maxEndOffset?: number }): Promise<JsonRecord | null> {
+  // Without sqlite_stat1 the OR form chose thread_records_offset_idx (thread_id=?) and fetched
+  // every row of the thread (185 ms cold on a miss); two indexed probes take < 1 ms.
+  const maxEnd = options.maxEndOffset ?? Number.MAX_SAFE_INTEGER;
   const row = db.prepare(`
-    SELECT turn_id, start_offset, end_offset FROM thread_records
-    WHERE thread_id = ? AND (record_id = ? OR call_id = ?) AND end_offset <= ? LIMIT 1
-  `).get(threadId, itemId, itemId, options.maxEndOffset ?? Number.MAX_SAFE_INTEGER) as { turn_id?: string; start_offset?: number; end_offset?: number } | undefined;
+    SELECT turn_id, start_offset, end_offset FROM (
+      SELECT turn_id, start_offset, end_offset FROM thread_records WHERE thread_id = ? AND record_id = ? AND end_offset <= ?
+      UNION ALL
+      SELECT turn_id, start_offset, end_offset FROM thread_records WHERE thread_id = ? AND call_id = ? AND end_offset <= ?
+    ) LIMIT 1
+  `).get(threadId, itemId, maxEnd, threadId, itemId, maxEnd) as { turn_id?: string; start_offset?: number; end_offset?: number } | undefined;
   if (!row?.turn_id || row.start_offset === undefined || row.end_offset === undefined) return null;
   if (Number(row.end_offset) - Number(row.start_offset) > MAX_SINGLE_RECORD_BYTES) {
     throw new Error("Single history record exceeds safe preview size; original history is preserved.");
@@ -724,14 +754,9 @@ export async function searchIndexedThreads(
     const ids = targets.slice(start, start + 150).map((target) => target.threadId);
     if (!ids.length) continue;
     const placeholders = ids.map(() => "?").join(",");
-    const rows = query.length >= 3
-      ? db.prepare(`
-          SELECT r.thread_id, r.turn_id, r.record_id, r.ordinal, r.search_text
-          FROM thread_records_fts f JOIN thread_records r ON r.rowid = f.rowid
-          WHERE f.search_text MATCH ? AND r.kind IN ('user', 'agent') AND r.thread_id IN (${placeholders})
-          ORDER BY r.ordinal DESC LIMIT ?
-        `).all(`"${query.replace(/"/g, '""')}"`, ...ids, limit - matches.length)
-      : db.prepare(`
+    // No caller in production (chat search uses chat-search.sqlite); kept FTS-free so it
+    // still works after thread_records_fts is dropped.
+    const rows = db.prepare(`
           SELECT thread_id, turn_id, record_id, ordinal, search_text FROM thread_records
           WHERE kind IN ('user', 'agent') AND search_text LIKE ? AND thread_id IN (${placeholders})
           ORDER BY ordinal DESC LIMIT ?

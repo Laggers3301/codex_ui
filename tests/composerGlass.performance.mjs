@@ -6,12 +6,12 @@ import {verifyComposerGlassReadability} from './composerGlassReadability.mjs';
 import {verifyTopbarGlass} from './topbarGlassReadability.mjs';
 const origin=process.env.QA_GLASS_ORIGIN??'http://127.0.0.1:5216';
 assert.ok(['http://127.0.0.1:5216','http://127.0.0.1:4574'].includes(origin),'loopback fixture only');
-const evidence=process.env.QA_GLASS_EVIDENCE??'./output/qa/composer-glass-20261025/before';
+const evidence=process.env.QA_GLASS_EVIDENCE??'../data/backend/composer-glass-20261025/before';
 await fs.mkdir(evidence,{recursive:true});
 let cookie;
 if(origin.endsWith(':4574')){
   const secret=(await fs.readFile(new URL('../data/auth/session-secret',import.meta.url),'utf8')).trim();
-  const payload=Buffer.from(JSON.stringify({u:'qa-user',exp:Date.now()+300000})).toString('base64url');
+  const payload=Buffer.from(JSON.stringify({u:'gyj',exp:Date.now()+300000})).toString('base64url');
   cookie=payload+'.'+createHmac('sha256',secret).update(payload).digest('base64url');
 }
 const project={id:'glass-project',name:'输入框材质验收',rootPath:'/fixture',userId:'glass-qa',defaultModel:'gpt-6.1-sol',defaultReasoningEffort:'medium',defaultSandbox:'danger-full-access',defaultApprovalPolicy:'never'};

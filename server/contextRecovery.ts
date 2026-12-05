@@ -1,3 +1,5 @@
+export { isInternalAgentMessageText } from "../shared/internalAgentMessage.js";
+
 export const contextRecoveryMessagePrefix = "<codex_internal_context_recovery>";
 export const continuationRecoveryMessagePrefix = "<codex_internal_continuation_recovery>";
 

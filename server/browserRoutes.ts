@@ -221,7 +221,10 @@ export function registerBrowserRoutes(app: FastifyInstance, store: ProjectStore,
     if (!db || db.userId !== token.userId || db.projectId !== token.projectId || db.threadId !== token.threadId) return reply.code(401).send({ jsonrpc: "2.0", id, error: { code: -32001, message: "Unauthorized." } });
     try {
       const args = browserActionSchema.parse(rpc.params.arguments ?? {}) as BrowserAction;
-      const result = await service.action(token.userId, token.threadId, args, "agent");
+      const owner = store.getThreadOwner(token.threadId);
+      const policy = store.getThreadExecutionSettings(token.threadId, token.userId)?.approvalPolicy
+        ?? (owner ? store.getProject(owner.projectId, token.userId)?.defaultApprovalPolicy : undefined);
+      const result = await service.action(token.userId, token.threadId, args, "agent", policy === "never");
       const content: any[] = [{ type: "text", text: result.text.slice(0, MAX_MCP_TEXT) }];
       if (result.image) {
         const match = /^data:(image\/[a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=]+)$/.exec(result.image);

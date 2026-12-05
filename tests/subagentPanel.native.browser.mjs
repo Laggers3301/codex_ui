@@ -3,9 +3,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import { DatabaseSync } from "node:sqlite";
 
-const appRoot = "/srv/codex-ui";
-const parentId = process.env.SUBAGENT_NATIVE_QA_THREAD;
-assert.ok(parentId, "Supply the authorized parent thread for QA");
+const appRoot = "/srv/codex_zerotier_remote/users/example-user/account-pool-4575";
+const parentId = "01a0db3e-315e-7461-b9a9-8a7a9236a84e";
 const production = process.env.SUBAGENT_NATIVE_QA_PRODUCTION === "1";
 const baseline = process.env.SUBAGENT_POLISH_BASELINE === "1";
 const origin = process.env.SUBAGENT_NATIVE_QA_ORIGIN ?? (production ? "http://127.0.0.1:4575" : "http://127.0.0.1:4590");
@@ -16,16 +15,16 @@ const screenshots = await fs.mkdtemp("/tmp/codex-subagent-native-");
 let injected, store, project;
 const db = new DatabaseSync(`${appRoot}/data/backend/codex-web.sqlite`, { readOnly: true });
 const owner = db.prepare("SELECT project_id, user_id FROM thread_owners WHERE thread_id = ?").get(parentId);
-assert.equal(owner.user_id, "qa-user");
+assert.equal(owner.user_id, "gyj");
 const actualProject = db.prepare("SELECT root_path FROM projects WHERE id=?").get(owner.project_id);
 db.close();
 if (!production && process.env.SUBAGENT_NATIVE_ROUTES !== "1") {
-  process.env.CODEX_HOME = "/home/example/codex_zerotier_remote/runtime/account-pool/100001";
+  process.env.CODEX_HOME = "/srv/codex_zerotier_remote/runtime/account-pool/260803";
   process.env.CODEX_WEB_ACCOUNT_POOL_FILE = `${appRoot}/account-pool.json`;
   process.env.CODEX_WEB_DATA_DIR = screenshots;
   const { default: Fastify } = await import("fastify");
-  const { ProjectStore } = await import("../../backend/server/db.ts");
-  const { registerRoutes } = await import("../../backend/server/routes.ts");
+  const { ProjectStore } = await import("../server/db.ts");
+  const { registerRoutes } = await import("../server/routes.ts");
   store = new ProjectStore(`${screenshots}/readonly-test.sqlite`);
   // The isolated route harness has no portal auth middleware. Its single
   // owner is the default test identity; the real parent was checked above.
@@ -34,21 +33,21 @@ if (!production && process.env.SUBAGENT_NATIVE_ROUTES !== "1") {
   injected = Fastify();
   registerRoutes(injected, { request: () => { throw new Error("Native history QA may not start or resume a model"); } }, store, { backgroundIndexing: false });
 }
-const browser = await chromium.launch({ executablePath: "/home/example/.cache/ms-playwright/chromium-1243/chrome-linux64/chrome", headless: true, args: ["--no-sandbox", "--disable-dev-shm-usage"] });
+const browser = await chromium.launch({ executablePath: "/home/example-user/.cache/ms-playwright/chromium-1243/chrome-linux64/chrome", headless: true, args: ["--no-sandbox", "--disable-dev-shm-usage"] });
 let page;
 try {
   const context = await browser.newContext({ viewport: { width: 1440, height: 960 }, reducedMotion: "no-preference" });
   if (signedSession) {
     await context.addCookies([{ name: "codex_remote_session_4575", value: signedSession, domain: "127.0.0.1", path: "/", httpOnly: true, sameSite: "Lax" }]);
   } else {
-    const login = await context.request.post(`${origin}/api/auth/login`, { data: { username: "qa-user", password } });
+    const login = await context.request.post(`${origin}/api/auth/login`, { data: { username: "gyj", password } });
     assert.equal(login.status(), 200);
   }
   await context.addInitScript(({ projectId }) => {
-    localStorage.setItem("codex-web-user-id", "qa-user");
+    localStorage.setItem("codex-web-user-id", "gyj");
     localStorage.setItem("codex-web-color-theme", "dark");
-    localStorage.setItem("codex-v2-project-qa-user", projectId);
-    localStorage.setItem("codex-v2-expanded-projects-qa-user", JSON.stringify([projectId]));
+    localStorage.setItem("codex-v2-project-gyj", projectId);
+    localStorage.setItem("codex-v2-expanded-projects-gyj", JSON.stringify([projectId]));
   }, { projectId: owner.project_id });
   page = await context.newPage();
   const errors = [];
@@ -63,7 +62,7 @@ try {
     assert.equal(request.method(), "GET");
     const url = new URL(request.url());
     const replaced = url.pathname.replace(`/projects/${owner.project_id}/`, `/projects/${project.id}/`);
-    const response = await injected.inject({ method: "GET", url: replaced + url.search, headers: { "x-codex-web-user-id": "qa-user" } });
+    const response = await injected.inject({ method: "GET", url: replaced + url.search, headers: { "x-codex-web-user-id": "gyj" } });
     await route.fulfill({ status: response.statusCode, contentType: "application/json", body: response.body });
   });
   await page.goto(`${origin}/?thread=${parentId}&project=${owner.project_id}`, { waitUntil: "domcontentloaded" });

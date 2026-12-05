@@ -35,6 +35,21 @@ import type {
 
 const defaultUserId = "admin";
 
+export function suggestMemberUsername(name: string, signal: AbortSignal): Promise<{ data: { username: string } }> {
+  return request(`/api/member-management/suggest?name=${encodeURIComponent(name)}`, { signal, cache: "no-store" });
+}
+
+export function createWebMember(name: string, username: string): Promise<{ data: import("../shared/memberManagement").CreatedWebMember }> {
+  return request("/api/member-management/users", { method: "POST", body: JSON.stringify({ name, username }) });
+}
+
+export function listManagedWebMembers(signal: AbortSignal): Promise<{ data: import("../shared/memberManagement").ManagedWebMember[] }> {
+  return request("/api/member-management/users", { signal, cache: "no-store" });
+}
+
+export function deleteWebMember(username: string, confirmationUsername: string): Promise<{ data: { username: string; deleted: true; historyPreserved: true } }> {
+  return request(`/api/member-management/users/${encodeURIComponent(username)}`, { method: "DELETE", body: JSON.stringify({ confirmationUsername }) });
+}
 export function readMemoryProcesses(signal: AbortSignal): Promise<{data: import('../shared/hostResources').MemoryProcesses}> {
   return request('/api/system/memory-processes', {signal: AbortSignal.any([signal, AbortSignal.timeout(8000)])});
 }
@@ -305,6 +320,15 @@ export function testPushNotification(threadId: string): Promise<{ data: { subscr
 type Settled = { ok: boolean; status: number; body: any };
 type Flight = { promise: Promise<Settled>; waiters: number; active: number; controller: AbortController };
 const inFlightReads = new Map<string, Flight>();
+let authenticationRedirectStarted = false;
+
+export function isWebSessionExpired(status: number, body: unknown): boolean {
+  return status === 401
+    && body !== null
+    && typeof body === "object"
+    && "error" in body
+    && (body as { error?: unknown }).error === "Authentication required.";
+}
 
 /** Identical concurrent GETs (startup fires the same list/model/pool reads from several
  * components) share one network request. Each caller still gets its own copy of the
@@ -375,6 +399,18 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
   const settled = await (coalescedRead(path, options, signal => run(signal)) ?? run(options?.signal ?? undefined));
   const { body } = settled;
   if (!settled.ok) {
+    // The V2 gateway can see a stale cookie left by an older deployment and
+    // serve the application shell before the backend rejects its signature.
+    // Send that browser to the real login page so a successful login replaces
+    // the stale cookie.  Other 401s (for example an upstream provider) remain
+    // ordinary API errors and must not log the user out.
+    if (isWebSessionExpired(settled.status, body)
+      && typeof window !== "undefined"
+      && window.location.pathname !== "/login"
+      && !authenticationRedirectStarted) {
+      authenticationRedirectStarted = true;
+      window.location.assign("/login");
+    }
     const error = body && typeof body === "object" ? body : {};
     const message = error.message ? `${error.error ?? "Request failed"}: ${error.message}` : error.error;
     throw new Error(message ?? `Request failed: ${settled.status}`);
@@ -438,12 +474,18 @@ export function readCodexQuota(refresh = false): Promise<{ data: CodexQuota }> {
   return request(`/api/codex/quota${suffix}`, { cache: "no-store" });
 }
 
-export function readCodexAccountPool(refresh = false, threadId?: string | null): Promise<{ data: CodexAccountPool }> {
+export function readCodexAccountPool(refresh: boolean | "retry" = false, threadId?: string | null): Promise<{ data: CodexAccountPool }> {
   const params = new URLSearchParams();
-  if (refresh) params.set("refresh", "true");
+  if (refresh) params.set("refresh", refresh === "retry" ? "retry" : "true");
   if (threadId?.trim()) params.set("threadId", threadId.trim());
   const suffix = params.size ? `?${params.toString()}` : "";
   return request(`/api/codex/account-pool${suffix}`, { cache: "no-store" });
+}
+
+export function readCodexNewThreadRoute(model: string, serviceTier: string | null, signal: AbortSignal): Promise<{ data: Pick<CodexAccountPool["accounts"][number], "id" | "label" | "health"> | null }> {
+  const params = new URLSearchParams({ model });
+  if (serviceTier) params.set("serviceTier", serviceTier);
+  return request(`/api/codex/new-thread-route?${params}`, { signal, cache: "no-store" });
 }
 
 export function readCodexLeaderboard(refresh = false): Promise<{ data: CodexLeaderboard }> {

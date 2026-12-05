@@ -11,6 +11,72 @@ afterEach(async () => {
 });
 
 describe("forked JSONL recovery", () => {
+  it("shows the submitted native Goal once, including when an indexed page starts after kickoff", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "thread-fallback-goal-"));
+    temporaryRoots.push(root);
+    const filePath = path.join(root, "rollout-goal.jsonl");
+    const t = (ms: number) => new Date(Date.UTC(2026, 10, 29, 4, 22, 0, ms)).toISOString();
+    const event = (ms: number, type: string, rest: object) => ({ type: "event_msg", timestamp: t(ms), payload: { type, ...rest } });
+    const update = event(10, "thread_goal_updated", { goal: { threadId: "goal", status: "active", objective: "核对额度并修复问题" } });
+    const start = (id: string, ms: number) => event(ms, "task_started", { turn_id: id, turn_attribution: { turn_trigger: "goal" } });
+    const hidden = { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: '<codex_internal_context source="goal">\nContinue working toward the active thread goal.\ninternal-only' }] } };
+    const before = [{ type: "session_meta", payload: { id: "goal" } }, update, start("kickoff", 20)].map(record => JSON.stringify(record) + "\n").join("");
+    const after = [hidden, event(40, "task_complete", { turn_id: "kickoff" }), start("auto", 50), hidden].map(record => JSON.stringify(record) + "\n").join("");
+    await fs.writeFile(filePath, before + after);
+    const full = await readThreadFromJsonl(filePath, "goal", root);
+    const tail = await readThreadFromJsonl(filePath, "goal", root, { startOffset: Buffer.byteLength(before), syntheticTurnId: "kickoff" });
+    for (const result of [full, tail]) {
+      const items = (result.thread.turns as Array<{ items: Array<{ text?: string }> }>).flatMap(turn => turn.items);
+      expect(items).toEqual([expect.objectContaining({ type: "userMessage", text: "核对额度并修复问题", id: "goal-input:kickoff" })]);
+      expect(JSON.stringify(result)).not.toContain("internal-only");
+    }
+  });
+  it("keeps assistant commentary out of the final answer channel", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "thread-fallback-phase-"));
+    temporaryRoots.push(root);
+    const filePath = path.join(root, "rollout-phase.jsonl");
+    const records = [
+      { type: "session_meta", payload: { id: "phase" } },
+      { type: "turn_context", payload: { turn_id: "turn" } },
+      { type: "response_item", payload: { type: "message", role: "assistant", id: "progress", phase: "commentary", content: [{ type: "output_text", text: "我先检查实现。" }] } },
+      { type: "response_item", payload: { type: "message", role: "assistant", id: "answer", phase: "final_answer", content: [{ type: "output_text", text: "已经修好。" }] } }
+    ];
+    await fs.writeFile(filePath, `${records.map(record => JSON.stringify(record)).join("\n")}\n`);
+    const recovered = await readThreadFromJsonl(filePath, "phase", root);
+    const items = (recovered.thread.turns as Array<{ items: Array<Record<string, unknown>> }>)[0].items;
+    expect(items).toEqual([
+      expect.objectContaining({ id: "progress", type: "reasoning", summary: ["我先检查实现。"], phase: "commentary" }),
+      expect.objectContaining({ id: "answer", type: "agentMessage", text: "已经修好。", phase: "final_answer" })
+    ]);
+  });
+
+  it("preserves unphased assistant replies before the final answer and hides labeled handoffs", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "thread-fallback-unphased-"));
+    temporaryRoots.push(root);
+    const filePath = path.join(root, "rollout-unphased.jsonl");
+    const records = [
+      { type: "session_meta", payload: { id: "unphased" } },
+      { type: "turn_context", payload: { turn_id: "turn" } },
+      { type: "response_item", payload: { type: "message", role: "assistant", id: "first", phase: null, content: [{ type: "output_text", text: "已完成修改。\n\n# 交接摘要\n这是此段正文讨论的小标题。" }] } },
+      { type: "response_item", payload: { type: "message", role: "assistant", id: "handoff", phase: "final_answer", content: [{ type: "output_text", text: "**交接摘要**\n\n这是内部交接内容。" }] } },
+      { type: "response_item", payload: { type: "message", role: "assistant", id: "compact", content: [{ type: "output_text", text: "## 当前任务\n\n判断价格档。\n\n## 已读取证据\n\n已读配置。\n\n## 下一步\n\n核对。\n\n## 偏好与约束\n\n沿用原选择。" }] } },
+      { type: "response_item", payload: { type: "message", role: "assistant", id: "body-heading", content: [{ type: "output_text", text: "## 当前任务\n\n回复正文。\n\n## 下一步\n\n完成提交。" }] } },
+      { type: "response_item", payload: { type: "message", role: "assistant", id: "second", content: [{ type: "output_text", text: "正在检查实际页面。" }] } },
+      { type: "response_item", payload: { type: "message", role: "assistant", id: "answer", phase: "final_answer", content: [{ type: "output_text", text: "最终答复。" }] } }
+    ];
+    await fs.writeFile(filePath, `${records.map(record => JSON.stringify(record)).join("\n")}\n`);
+    const recovered = await readThreadFromJsonl(filePath, "unphased", root);
+    const items = (recovered.thread.turns as Array<{ items: Array<Record<string, unknown>> }>)[0].items;
+    expect(items).toEqual([
+      expect.objectContaining({ id: "first", type: "agentMessage", text: "已完成修改。\n\n# 交接摘要\n这是此段正文讨论的小标题。" }),
+      expect.objectContaining({ id: "handoff", type: "reasoning", summary: ["**交接摘要**\n\n这是内部交接内容。"], phase: "commentary" }),
+      expect.objectContaining({ id: "compact", type: "reasoning", phase: "commentary" }),
+      expect.objectContaining({ id: "body-heading", type: "agentMessage" }),
+      expect.objectContaining({ id: "second", type: "agentMessage", text: "正在检查实际页面。" }),
+      expect.objectContaining({ id: "answer", type: "agentMessage", text: "最终答复。", phase: "final_answer" })
+    ]);
+  });
+
   it("preserves call correlation, record time and output identity across byte-range pages", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "thread-fallback-tools-"));
     temporaryRoots.push(root);
@@ -122,4 +188,38 @@ describe("thread summary cache", () => {
     await write("（已改）");
     expect((await readThreadSummaryFromJsonl(filePath, "cached", root)).preview).toBe("第一条问题（已改）");
   });
+});
+
+it("uses the native compaction record to identify a handoff with new headings", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "thread-native-compaction-"));
+  temporaryRoots.push(root);
+  const filePath = path.join(root, "rollout-native-compaction.jsonl");
+  const handoff = "## 当前任务\n\n任意新格式的交接稿。";
+  const message = (id: string, text: string) => ({ type: "response_item", payload: {
+    type: "message", role: "assistant", id, content: [{ type: "output_text", text }]
+  } });
+  const records = [
+    { type: "session_meta", payload: { id: "compaction" } },
+    { type: "turn_context", payload: { turn_id: "turn" } },
+    message("before", "确认真实故障。"),
+    message("handoff", handoff),
+    { type: "token_usage_record", payload: {} },
+    { type: "compacted", payload: { message: "Another language model started to solve this problem.\n\n" + handoff } },
+    message("after", "## 当前任务\n\n这段实际正文仍然可见。")
+  ];
+  const lines = records.map(record => JSON.stringify(record) + "\n");
+  await fs.writeFile(filePath, lines.join(""));
+  const { thread } = await readThreadFromJsonl(filePath, "compaction", root);
+  expect((thread.turns as { items: Record<string, unknown>[] }[])[0].items).toEqual([
+    expect.objectContaining({ id: "before", type: "agentMessage" }),
+    expect.objectContaining({ id: "handoff", type: "reasoning", summary: [handoff] }),
+    expect.objectContaining({ id: "after", type: "agentMessage" })
+  ]);
+  const page = await readThreadFromJsonl(filePath, "compaction", root, {
+    startOffset: Buffer.byteLength(lines.slice(0, 3).join("")),
+    endOffset: Buffer.byteLength(lines.slice(0, 6).join("")),
+    syntheticTurnId: "turn"
+  });
+  expect((page.thread.turns as { items: Record<string, unknown>[] }[])[0].items)
+    .toEqual([expect.objectContaining({ id: "handoff", type: "reasoning" })]);
 });

@@ -1,11 +1,15 @@
 import { modelIsAvailable, CLAUDE_NOT_CONNECTED, isReclaudeModel, claudePendingProfiles } from "../shared/agentRuntime";
 import { RuntimeMigrationDialog } from "./RuntimeMigrationDialog";
+import { canCreateWebMember } from "../shared/memberManagement";
+import { MemberCreateButton, MemberCreateDialog } from "./MemberCreate";
+import { AdminDiagnosticsButton, AdminDiagnosticsDialog } from "./AdminDiagnosticsPanel";
 import { QueuedMessages } from "./QueuedMessages";
 import { confirmQueuedSubmission, restoreQueuedSubmission, type QueuedSubmission } from "./queuedSubmissions";
 import { MobileComposerSettings } from "./MobileComposerSettings";
 import { MobileModelFields } from "./MobileModelFields";
 import { ComposerSpeedIcon, ComposerSpeedSelect, canUseUltrafast, composerSpeedOptions, composerSpeedTitle, effectiveComposerSpeed, readComposerSpeed, type ComposerSpeed } from "./ComposerSpeed";
 import { newConversationDefaults } from "../shared/newConversationDefaults";
+import { isCodexPlusQuota } from "../shared/codexAllowance";
 import { useMobilePreview } from "./mobile/useMobilePreview";
 import { readMobileResume, writeMobileResume } from "./mobile/mobileResume";
 import { useMobileViewport } from "./mobile/useMobileViewport";
@@ -24,7 +28,7 @@ import {claudeFiveHourRemaining} from './claudeTotalQuota';
 import {runtimeModelLabel,runtimeModelTriggerLabel} from "./runtimeModelLabel";
 import {visibleConversationModels} from './modelVisibility';
 import { RenderBoundary } from './RenderBoundary';
-import { accountPoolNeedsQuotaRetry, quotaHasUsableRateLimits } from "./quotaRefreshPolicy";
+import { accountPoolNeedsQuotaRetry } from "./quotaRefreshPolicy";
 import { Children, cloneElement, Fragment, createContext, isValidElement, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent as ReactClipboardEvent, type ComponentPropsWithoutRef, type CSSProperties, type DragEvent as ReactDragEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { lazy, Suspense } from "react";
@@ -47,7 +51,8 @@ import { installDeferredTouchPress, longPressDelay, SIDEBAR_SWIPE_EVENT } from "
 import { useMobileComposerMotion } from "./useMobileComposerMotion";
 import { useMobileComposerControls } from "./useMobileComposerControls";
 import { isUsableThreadPage } from "./threadPageCache";
-import { applyLiveAgentUpdate, keepSnapshotAgent, type AgentWireUpdate } from "./liveAgentUpdates";
+import { agentMessageDisplay, applyLiveAgentUpdate, keepSnapshotAgent, type AgentWireUpdate } from "./liveAgentUpdates";
+import { freshestLiveText, liveSegmentKey, liveSourceKey, publishLiveAgentText, readLiveAgentText, subscribeLiveAgentText } from "./liveAgentTextStore";
 import { recoverAgentStreams } from "./agentStreamRecovery";
 import {readableToolImageLog} from './toolImageLog';
 import {BranchToolArchive} from "./BranchToolArchive";
@@ -77,16 +82,22 @@ import { Bell as NotificationBell, Info as SettingsInfo, LogOut as AccountLogout
 import { classifyProviderFailure, type ProviderFailureNotice } from "./providerFailure";
 import { finishActiveTurn, pendingTurnStart, rememberTerminalTurn } from "./turnLifecycle";
 import { localMessageBelongsToThread } from "./localMessageScope";
+import { retainPendingPromptsOnProjectSwitch } from "./pendingPromptScope";
+import { useConfirmDialog } from "./ConfirmDialog";
+import { pickAlternateAccount, switchAccountBranchTurnId, type SwitchAccountContinuation } from "./switchAccountContinue";
+import { searchFallbackCursors, searchFallbackNotice, type SearchFallbackLanding, type SearchRevealOutcome } from "./searchLocateFallback";
 import { isSuccessfulTransferReceipt, TRANSFER_RECEIPT_HOLD_MS } from "./transferReceipt";
 import { TransferReceipt } from "./TransferReceipt";
 import "./threadContextMenu.css";
 import "./sideChatDock.css";
 import { downloadBrowserFile, shareBrowserFile } from "./browserFileActions";
 import { PreviewFileTransferActions, type BrowserFileAction } from "./PreviewFileTransferActions";
-import { readTurnProgress, turnProgressText, updateTurnProgress, type TurnProgress } from "./turnProgress";
+import { isWarningProgress, readTurnProgress, turnProgressText, updateTurnProgress, type TurnProgress } from "./turnProgress";
 import { isApprovalRequest, type ApprovalDecision, type ApprovalRequest } from "../shared/approvals";
 import { ApprovalRequests } from "./ApprovalRequests";
 import { exhaustedAccountSuggestion, type ExhaustedAccountSuggestion } from "./accountExhaustion";
+import { ThreadBranchNotice } from "./ThreadBranchNotice";
+import { SharedQuotaWarning } from "./SharedQuotaWarning";
 import "katex/dist/katex.min.css";
 import {
   Archive,
@@ -126,7 +137,7 @@ import {
   X
 } from "lucide-react";
 import ReactMarkdown, { type Components } from "react-markdown";
-import { coalesceToolOutputs, collapseCodeModeWrappers, latestUserTimelineIndex, liveTimelineItems, mergeTimelineItems, mergeSteerTimelineItems, type SteerTimelineBoundary } from "./conversationTimeline";
+import { asyncUserNoticeText, isAsyncUserNotice, coalesceToolOutputs, collapseCodeModeWrappers, latestUserTimelineIndex, liveTimelineItems, mergeTimelineItems, mergeSteerTimelineItems, type SteerTimelineBoundary } from "./conversationTimeline";
 import { ToolReveal } from "./ToolReveal";
 import { RollingToolCount, ToolArrivalList } from "./ToolActivityMotion";
 import { useProviderQuotas, providerRemaining, ProviderQuotaDetails, ProviderFailureSummary } from "./providerQuota";
@@ -140,6 +151,7 @@ import { toolPresentation,toolDisplayName } from "./toolPresentation";
 import {claudeVisibleItems} from '../shared/claudeItems';
 import {presentClaudeCommandReceipt} from './claudeCommandReceipt';
 import { activityBundleSummary } from "./activityBundle";
+import { placeTurnFileChangeEntry } from "./turnFileChangeTimeline";
 import { restoreSubmittedText } from "./composerSendDraft";
 import { localizedSkill, skillSection } from "./skillLocalization";
 import { GoalProgress } from "./GoalProgress";
@@ -149,7 +161,7 @@ import { ThreadSchedules, threadScheduleSummary } from "./ThreadSchedules";
 import { SubagentToolCard } from "./SubagentActivity";
 import { ConversationTasks } from "./ConversationTasks";
 import { conversationTasksEvent } from "./conversationTasks";
-import { isInternalRuntimeUserText } from "./runtimeUserMessages";
+import { isInternalRuntimeUserText, visibleRuntimeUserText } from "./runtimeUserMessages";
 import { observeComposerViewportMetrics } from "./composerViewportMetrics";
 import { observeShellPresentation } from "./shellPresentation";
 import { SubagentAvatar } from "./SubagentAvatar";
@@ -160,9 +172,11 @@ import { leaderboardPercent, leaderboardPersonName } from "./leaderboardNames";
 import { memberRealName } from "../shared/memberDirectory";
 import { useConversationPlanMode } from "./useConversationPlanMode";
 import { TurnRecoveryNotice, historicalRecovery, hasRecoveryNotice, type TurnRecoveryView } from "./TurnRecoveryNotice";
+import { UpstreamRetryNotice } from "./UpstreamRetryNotice";
 import "./FeishuOffice.css";
 import { useFeishuAttention, needsFeishuAuthorization } from "./useFeishuAttention";
 import { FeatureUpdateNotice } from "./FeatureUpdateNotice";
+import { NewVersionNotice } from "./NewVersionNotice";
 import { collectAgents, parseAgentOperation, reconcileSubagents } from "./subagentPresentation";
 import { useSubagentDirectory } from "./subagentDirectory";
 import { useSidebarThreadLists } from "./sidebarThreadLists";
@@ -209,6 +223,7 @@ import {
   locateThreadItem,
   previewProjectFile,
   readCodexAccountPool,
+  readCodexNewThreadRoute,
   readCodexLeaderboard,
   readCodexQuota,
   readTrackedQuotaUsage,
@@ -235,7 +250,7 @@ import {
   uploadProjectFiles
 } from "./api";
 import { codexSocket } from "./codexSocket";
-import { accountQuotaStatus } from "./accountQuotaStatus";
+import { accountQuotaNeedsLogin, accountQuotaRemaining, accountQuotaStatus } from "./accountQuotaStatus";
 import "@xterm/xterm/css/xterm.css";
 import "./TerminalPanel.css";
 import "./BrowserPanel.css";
@@ -245,6 +260,7 @@ import { RightWorkspace, WorkspaceOverview, WorkspaceIcon, type WorkspaceTab, ty
 import { HostResourceProvider, HostResourceSummary } from "./HostResources";
 import "./sessionCommunication.css";
 import { normalizeGfmTableBoundaries, normalizeMathMarkdown, stripInterruptArtifacts } from "./markdown";
+import { splitStreamingMarkdown, type StreamingMarkdownBlocks } from "./streamingMarkdownBlocks";
 import { createRevealPass, emptyRevealSnapshot, StreamRevealSpan } from "./streamReveal";
 import { rehypeLatinApostrophes } from "./proseTypography";
 import { trimCodeTerminalLineFeed } from "./codeBlockText";
@@ -286,7 +302,20 @@ import type {
   UserProfile
 } from "./types";
 import { VirtualConversation, type VirtualConversationHandle } from "./VirtualConversation";
-import { extractImageTargetsFromText, resolveRelativeAssetTarget } from "./subagentAssets";
+import { extractExplicitMarkdownImageTargets, extractImageTargetsFromText, resolveRelativeAssetTarget } from "./subagentAssets";
+
+// Derived timeline of a turn without live entries or pending steers. Turns are replaced, never mutated, when
+// history changes, so a WeakMap invalidates itself. Stable item identities also let memoized children
+// (MessageImagePreviews, SubagentToolCard, DeferredToolOutput ...) skip work on unrelated App renders.
+const settledTurnItemsCache = new WeakMap<Turn, { items: ThreadItem[]; agentText: string }>();
+const agentOperationCache = new WeakMap<ThreadItem, ReturnType<typeof parseAgentOperation>>();
+function cachedAgentOperation(item: ThreadItem): ReturnType<typeof parseAgentOperation> {
+  const cached = agentOperationCache.get(item);
+  if (cached !== undefined) return cached;
+  const operation = parseAgentOperation(item);
+  agentOperationCache.set(item, operation);
+  return operation;
+}
 
 function DeferredConversationTurn({ render }: { render: () => ReactNode; "data-turn-id": string }) {
   return <>{render()}</>;
@@ -794,6 +823,7 @@ type LocalMessageOptions = Pick<LocalMessage, "placement" | "threadId" | "afterT
 interface LiveDeltaEntry {
   threadId: string | null;
   turnId: string | null;
+  phase?: "commentary" | "final_answer";
   text: string;
   startedAt: string;
   sequence?: number;
@@ -806,7 +836,7 @@ interface LiveToolEntry extends LiveToolItem {}
 
 type LiveTimelineEntry =
   | { id: string; kind: "reasoning"; threadId: string | null; turnId: string | null; startedAt: string; sequence: number; text: string; completed: boolean }
-  | { id: string; kind: "agent"; threadId: string | null; turnId: string | null; startedAt: string; sequence: number; text: string; sourceItemId?: string; completed?: boolean; streamState?: LiveDeltaEntry["streamState"] }
+  | { id: string; kind: "agent"; threadId: string | null; turnId: string | null; phase?: LiveDeltaEntry["phase"]; startedAt: string; sequence: number; text: string; sourceItemId?: string; completed?: boolean; streamState?: LiveDeltaEntry["streamState"] }
   | { id: string; kind: "tool"; threadId: string | null; turnId: string | null; startedAt: string; sequence: number; tool: string; description?: string; input: string; output: string; completed: boolean; sourceItemId?: string; collaboration?: Record<string, unknown> };
 
 interface PendingUserMessage {
@@ -911,6 +941,7 @@ type QuotaRefreshResult = {
 type QuotaRefreshOptions = {
   background?: boolean;
   force?: boolean;
+  retry?: boolean;
 };
 
 type LeaderboardRefreshResult = {
@@ -926,7 +957,7 @@ type TrackedQuotaRefreshResult = {
 const quotaAutoRefreshMs = 180_000;
 const quotaRetryRefreshMs = 15_000;
 const leaderboardAutoRefreshMs = 60_000;
-const trackedQuotaAutoRefreshMs = 30_000;
+const trackedQuotaAutoRefreshMs = 60_000;
 const sentPromptBottomHoldMs = 5_000;
 const accountPoolSnapshotStorageKey = "codex.v2.accountPool.lastKnownGood";
 const trackedQuotaSnapshotStorageKey = "codex.v2.trackedQuota.lastKnownGood";
@@ -956,26 +987,6 @@ const composerSlashCommands = [
 function pushKeyBytes(value: string): Uint8Array<ArrayBuffer> {
   const padded = value.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(value.length / 4) * 4, "=");
   return Uint8Array.from(atob(padded), (character) => character.charCodeAt(0));
-}
-
-function mergeAccountPoolWithLastKnownGood(previous: CodexAccountPool | null, incoming: CodexAccountPool): CodexAccountPool {
-  if (!previous?.accounts.length) return incoming;
-  const previousById = new Map(previous.accounts.map((account) => [account.id, account]));
-  return {
-    ...incoming,
-    accounts: incoming.accounts.map((account) => {
-      const prior = previousById.get(account.id);
-      if (quotaHasUsableRateLimits(account.quota) || !quotaHasUsableRateLimits(prior?.quota)) return account;
-      return {
-        ...account,
-        quota: {
-          ...prior!.quota,
-          errors: account.quota.errors,
-          updatedAt: account.quota.updatedAt
-        }
-      };
-    })
-  };
 }
 
 function selectedQuotaFromPool(pool: CodexAccountPool | null): CodexQuota | null {
@@ -1338,6 +1349,9 @@ function itemKind(item: ThreadItem): MessageKind {
     return "reasoning";
   }
   if (role === "assistant" || role === "agent" || type === "agentmessage" || type === "assistantmessage") {
+    if (agentMessageDisplay(item.phase, itemText(item)) === "activity") {
+      return "reasoning";
+    }
     return "agent";
   }
   if (token.includes("tool") || token.includes("command") || token.includes("functioncall") || token.includes("filechange") || token.includes("mcp") || token.includes("websearch") || item.command || item.aggregatedOutput || Array.isArray(item.changes)) {
@@ -1772,9 +1786,31 @@ function threadHasUserText(thread: ThreadSummary, text: string): boolean {
   });
 }
 
+// First time each pending prompt was checked against a refreshed thread (≈ send time).
+const pendingPromptFirstSeen = new Map<string, number>();
+function pendingPromptAgeMs(entry: PendingUserMessage): number {
+  let seen = pendingPromptFirstSeen.get(entry.id);
+  if (seen === undefined) {
+    seen = Date.now(); pendingPromptFirstSeen.set(entry.id, seen);
+    if (pendingPromptFirstSeen.size > 500) pendingPromptFirstSeen.delete(pendingPromptFirstSeen.keys().next().value!);
+  }
+  return Date.now() - seen;
+}
+
 function threadHasPendingUserText(thread: ThreadSummary, entry: PendingUserMessage): boolean {
   const text = entry.submittedText ?? entry.text;
-  if (!entry.steerBoundary) return threadHasUserText(thread, text);
+  if (!entry.steerBoundary) {
+    // Match only inside the prompt's own turn. A repeated prompt such as "继续" used to
+    // match an older turn, so the just-sent message vanished until the runtime persisted
+    // it (minutes later when a pre-sampling compaction runs first).
+    if (entry.turnId) {
+      const turn = thread.turns.find(candidate => candidate.id === entry.turnId);
+      return Boolean(turn) && threadHasUserText({ ...thread, turns: [turn!] }, text);
+    }
+    // No turn id yet: keep showing it; fall back to a thread-wide match only if the
+    // turn id never arrives, so a lost ack cannot leave a duplicate forever.
+    return pendingPromptAgeMs(entry) > 3 * 60_000 && threadHasUserText(thread, text);
+  }
   const old = new Set(entry.steerBoundary.beforeItemIds);
   return (thread.turns.find(turn => turn.id === entry.turnId)?.items ?? []).some(item => itemKind(item) === "user" && !old.has(item.id) && userTextsMatch(itemText(item), text));
 }
@@ -1986,7 +2022,12 @@ function fileTargetFromHref(href?: string): string | null {
   }
 
   if (/^file:\/\//i.test(href)) {
-    return href;
+    try {
+      const parsed = new URL(href);
+      return `${safeDecodeURIComponent(parsed.pathname)}${parsed.hash}`;
+    } catch {
+      return null;
+    }
   }
 
   if (/^https?:\/\//i.test(href)) {
@@ -2193,10 +2234,20 @@ function isInlineImageTarget(value: string): boolean {
   return inlineImageExtensionPattern.test(withoutQuery);
 }
 
-function imageTargetsFromText(text: string, assetBasePath?: string): string[] {
-  return extractImageTargetsFromText(text, Boolean(assetBasePath))
-    .map(candidate => fileTargetFromHref(candidate))
-    .filter((target): target is string => Boolean(target && isInlineImageTarget(target)));
+export function imageTargetsFromText(text: string, assetBasePath?: string): string[] {
+  const explicitTargets = extractExplicitMarkdownImageTargets(text);
+  const pathKey = (target: string) => resolveRelativeAssetTarget(assetBasePath, target) ?? target;
+  const seen = new Set(explicitTargets.map(source => pathKey(fileTargetFromHref(source) ?? source)));
+  const targets: string[] = [];
+  for (const source of extractImageTargetsFromText(text, Boolean(assetBasePath))) {
+    const target = fileTargetFromHref(source);
+    if (!target || !isInlineImageTarget(target)) continue;
+    const key = pathKey(target);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    targets.push(target);
+  }
+  return targets;
 }
 const MarkdownMessage = memo(function MarkdownMessage(props: ComponentPropsWithoutRef<typeof MarkdownMessageContent>) {
   return <RenderBoundary scope="message" resetKey={props.projectId} rawText={props.text}>
@@ -2366,7 +2417,7 @@ const MarkdownMessageContent = memo(function MarkdownMessageContent({
         if (fileTarget && projectId && isInlineImageTarget(fileTarget)) {
           return (
             <button
-              className="inlineImageButton"
+              className="inlineImageButton inlineMarkdownImageFile"
               type="button"
               onClick={() => {
                 const gallery = inferredImageGalleryRef.current;
@@ -2375,6 +2426,7 @@ const MarkdownMessageContent = memo(function MarkdownMessageContent({
               title="打开图片预览"
             >
               <MarkdownImage src={rawFileUrlForProject(projectId, fileTarget)} alt={alt ?? fileTarget} originalTarget={srcText} />
+              <span className="inlineImageCaption">{compactFileLabel(fileTarget)}</span>
             </button>
           );
         }
@@ -2427,7 +2479,7 @@ function InferredImagePreview({ src, target, onAvailabilityChange, onOpen }: {
     <img className="inlineMessageImage" src={src} alt={target} loading="eager" decoding="async"
       onLoad={() => { setResult({ src, loaded: true }); onAvailabilityChange(src, true); }}
       onError={() => { setResult({ src, loaded: false }); onAvailabilityChange(src, false); }} />
-    <span>{compactFileLabel(target)}</span>
+    <span className="inlineImageCaption">{compactFileLabel(target)}</span>
   </button>;
 }
 
@@ -2990,7 +3042,8 @@ export const ReasoningMessage = memo(function ReasoningMessage({
       <div className="reasoningExpandedShell" aria-hidden={!expanded} inert={!expanded}>
         <div className="reasoningExpandedClip">
           {expanded || bodyMounted ? <div className="reasoningExpandedBody">
-            <MarkdownMessage text={displayText} projectId={projectId} onOpenFileLink={onOpenFileLink} />
+            <MarkdownMessage text={displayText} projectId={projectId} onOpenFileLink={onOpenFileLink}
+              suppressImageGrid={agentMessageDisplay(undefined, displayText) === "activity"} />
           </div> : null}
         </div>
       </div>
@@ -2998,13 +3051,21 @@ export const ReasoningMessage = memo(function ReasoningMessage({
   );
 });
 
+function storedLiveText(key: string | undefined): string | undefined {
+  const stored = readLiveAgentText(key);
+  return stored === undefined ? undefined : stripInterruptArtifacts(stored);
+}
+
 export const LiveAgentStreamMessage = memo(function LiveAgentStreamMessage({
   text,
+  liveKey,
   projectId,
   assetBasePath,
   onOpenFileLink
 }: {
   text: string;
+  /** liveAgentTextStore key: deltas arrive there without re-rendering App. */
+  liveKey?: string;
   projectId?: string;
   assetBasePath?: string;
   onOpenFileLink?: (target: string, gallery?: string[]) => void;
@@ -3013,7 +3074,7 @@ export const LiveAgentStreamMessage = memo(function LiveAgentStreamMessage({
   const renderTimerRef = useRef<number | null>(null);
   const longTaskUntilRef = useRef(0);
   const longTaskPaceRef = useRef(64);
-  const [displayText, setDisplayText] = useState(text);
+  const [displayText, setDisplayText] = useState(() => freshestLiveText(text, storedLiveText(liveKey)));
   latestTextRef.current = text;
 
   useEffect(() => {
@@ -3029,17 +3090,22 @@ export const LiveAgentStreamMessage = memo(function LiveAgentStreamMessage({
   }, []);
 
   useEffect(() => {
-    if (renderTimerRef.current !== null) return;
-    // Queueing is not parser CPU time. Back off on actual browser long tasks,
-    // not React commit delay (which can otherwise lock healthy pages at 110ms).
-    const renderIntervalMs = performance.now() < longTaskUntilRef.current
-      ? longTaskPaceRef.current
-      : latestTextRef.current.length > 80_000 ? 64 : latestTextRef.current.length > 2_000 ? 32 : 16;
-    renderTimerRef.current = window.setTimeout(() => {
-      renderTimerRef.current = null;
-      setDisplayText(latestTextRef.current);
-    }, renderIntervalMs);
-  }, [text]);
+    const schedule = () => {
+      if (renderTimerRef.current !== null) return;
+      const latestLength = freshestLiveText(latestTextRef.current, readLiveAgentText(liveKey)).length;
+      // Queueing is not parser CPU time. Back off on actual browser long tasks,
+      // not React commit delay (which can otherwise lock healthy pages at 110ms).
+      const renderIntervalMs = performance.now() < longTaskUntilRef.current
+        ? longTaskPaceRef.current
+        : latestLength > 80_000 ? 64 : latestLength > 2_000 ? 32 : 16;
+      renderTimerRef.current = window.setTimeout(() => {
+        renderTimerRef.current = null;
+        setDisplayText(freshestLiveText(latestTextRef.current, storedLiveText(liveKey)));
+      }, renderIntervalMs);
+    };
+    schedule();
+    return subscribeLiveAgentText(liveKey, schedule);
+  }, [text, liveKey]);
 
   useEffect(() => () => {
     if (renderTimerRef.current !== null) {
@@ -3048,11 +3114,21 @@ export const LiveAgentStreamMessage = memo(function LiveAgentStreamMessage({
     }
   }, []);
 
+  const streamBlocksRef = useRef<StreamingMarkdownBlocks | undefined>(undefined);
+  const streamBlocks = useMemo(() => (streamBlocksRef.current = splitStreamingMarkdown(displayText, streamBlocksRef.current)), [displayText]);
+
   return (
     <div className="liveAgentStreamMessage">
       {displayText ? (
         <div className="liveAgentStreamTail" aria-live="polite">
-          <MarkdownMessage text={displayText} projectId={projectId} assetBasePath={assetBasePath} onOpenFileLink={onOpenFileLink} renderMath animateStreamingText />
+          {streamBlocks.stable.map((block, index) => (
+            // Finished blocks keep their string identity, so MarkdownMessage's memo skips parse, KaTeX and reveal.
+            <MarkdownMessage key={`stable:${index}`} text={block} projectId={projectId} assetBasePath={assetBasePath} onOpenFileLink={onOpenFileLink} renderMath />
+          ))}
+          {streamBlocks.tail ? (
+            // Remount when the tail start moves, so text that is already visible is not animated again.
+            <MarkdownMessage key={`tail:${streamBlocks.stableLength}`} text={streamBlocks.tail} projectId={projectId} assetBasePath={assetBasePath} onOpenFileLink={onOpenFileLink} renderMath animateStreamingText />
+          ) : null}
         </div>
       ) : null}
     </div>
@@ -3083,7 +3159,8 @@ function collapsedUserMessagePreview(text: string): string {
 }
 
 function visibleUserHistoryText(text: string): string {
-  const withoutUploads = skillReferencesInPrompt(withoutDocumentContext(text)).body.replace(/(?:\r?\n){0,2}上传文件：\s*(?:\r?\n-\s+[^\r\n]+)+\s*$/, "").trim();
+  const runtimeText = visibleRuntimeUserText(text);
+  const withoutUploads = skillReferencesInPrompt(withoutDocumentContext(runtimeText)).body.replace(/(?:\r?\n){0,2}上传文件：\s*(?:\r?\n-\s+[^\r\n]+)+\s*$/, "").trim();
   // App-server review actions include machine-readable context and action tags.
   // The transcript should show the actual findings, not that transport wrapper.
   const reviewAction = withoutUploads.match(/^<user_action>\s*[\s\S]*?<action>review<\/action>\s*<results>([\s\S]*?)<\/results>\s*<\/user_action>$/);
@@ -3113,6 +3190,17 @@ async function copyPlainText(text: string): Promise<void> {
     document.execCommand("copy");
     textarea.remove();
   }
+}
+
+// renderPersistedThreadItem passes a fresh skillNames array on every App render, which defeated memo and
+// re-split long pasted prompts on every keystroke / streaming flush. Compare it by value.
+function sameCollapsibleUserMessageProps(
+  previous: { text: string; skillNames?: string[]; projectId?: string; onOpenFileLink?: unknown; suppressImageGrid?: boolean },
+  next: { text: string; skillNames?: string[]; projectId?: string; onOpenFileLink?: unknown; suppressImageGrid?: boolean }
+): boolean {
+  return previous.text === next.text && previous.projectId === next.projectId && previous.onOpenFileLink === next.onOpenFileLink
+    && previous.suppressImageGrid === next.suppressImageGrid
+    && (previous.skillNames ?? []).join("\n") === (next.skillNames ?? []).join("\n");
 }
 
 const CollapsibleUserMessage = memo(function CollapsibleUserMessage({
@@ -3207,7 +3295,7 @@ const CollapsibleUserMessage = memo(function CollapsibleUserMessage({
       ) : null}
     </>
   );
-});
+}, sameCollapsibleUserMessageProps);
 
 interface MessageImagePreview {
   key: string;
@@ -3295,7 +3383,8 @@ function addImagePreview(
     return;
   }
 
-  const parsedTarget = fileTargetFromHref(trimmed);
+  const rawApiTarget = /^\/api\/projects\/[^/?#]+\/files\/raw\?path=([^&]+)/i.exec(trimmed)?.[1];
+  const parsedTarget = rawApiTarget ? safeDecodeURIComponent(rawApiTarget) : fileTargetFromHref(trimmed);
   const relativeTarget = parsedTarget && !parsedTarget.startsWith("/") && !/^file:\/\//i.test(parsedTarget);
   const fileTarget = relativeTarget
     ? resolveRelativeAssetTarget(options.assetBasePath, parsedTarget)
@@ -3385,18 +3474,56 @@ function collectImagePreviewsFromValue(
   }
 }
 
-function imagePreviewsFromItem(item: ThreadItem, projectId?: string, assetBasePath?: string): MessageImagePreview[] {
+export function imagePreviewsFromItem(
+  item: ThreadItem,
+  projectId?: string,
+  assetBasePath?: string,
+  displayedMarkdown?: string,
+  threadId?: string
+): MessageImagePreview[] {
   const previews: MessageImagePreview[] = [];
   const seen = new Set<string>();
+  for (const value of [item.aggregatedOutput, item.output]) {
+    if (!threadId || typeof value !== "string") continue;
+    for (const match of value.matchAll(/__codex_history_image__:(\d+):(\d+):(png|jpeg|webp|gif)/g)) {
+      const key = `history-${threadId}-${match[1]}-${match[2]}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      previews.push({
+        key,
+        src: `/api/threads/${encodeURIComponent(threadId)}/history-image?start=${match[1]}&end=${match[2]}`,
+        label: "会话原图"
+      });
+    }
+  }
+  const historyImageCount = previews.length;
   const viewedImage = viewImageTargetFromToolItem(item);
+  // A persisted view_image result is the image the tool actually opened.
+  // Its old upload path is a fallback, not a second preview.
+  if (viewedImage && previews.length) return previews;
   if (viewedImage) addImagePreview(previews, seen, viewedImage, projectId, "查看的图片");
   collectImagePreviewsFromValue(item, projectId, previews, seen, 0, assetBasePath);
   const uploadPathPattern = /(\/tmp\/codex_remote_uploads\/[^\s)\]]+\.(?:png|jpe?g|gif|webp|bmp))/gi;
-  for (const match of itemText(item).matchAll(uploadPathPattern)) {
+  const text = itemText(item);
+  const explicitTargets = new Set(extractExplicitMarkdownImageTargets(text));
+  for (const match of text.matchAll(uploadPathPattern)) {
     const uploadPath = match[0];
+    if (explicitTargets.has(uploadPath)) continue;
     addImagePreview(previews, seen, uploadPath, projectId, "图片", { assetBasePath });
   }
-  return previews;
+  // The Markdown body owns its explicit and inferred images. Keep previews
+  // found only in the structured item, without rendering Markdown's files twice.
+  const markdown = displayedMarkdown ?? text;
+  const markdownTargets = extractExplicitMarkdownImageTargets(markdown);
+  if (displayedMarkdown !== undefined && projectId) markdownTargets.push(...imageTargetsFromText(markdown, assetBasePath));
+  const rendered = new Set(markdownTargets.flatMap(source => {
+    const target = fileTargetFromHref(source);
+    if (!target) return [source];
+    const resolved = resolveRelativeAssetTarget(assetBasePath, target);
+    return resolved ? [source, resolved] : [source, target];
+  }));
+  return previews.filter(preview => (!historyImageCount || preview.target !== viewedImage)
+    && !rendered.has(preview.src) && (!preview.target || !rendered.has(preview.target)));
 }
 
 const MessageImagePreviewTile = memo(function MessageImagePreviewTile({
@@ -3447,14 +3574,19 @@ const MessageImagePreviews = memo(function MessageImagePreviews({
   item,
   projectId,
   assetBasePath,
+  displayedMarkdown,
+  threadId,
   onOpenFileLink
 }: {
   item: ThreadItem;
   projectId?: string;
   assetBasePath?: string;
+  displayedMarkdown?: string;
+  threadId?: string;
   onOpenFileLink?: (target: string, gallery?: string[]) => void;
 }) {
-  const previews = useMemo(() => imagePreviewsFromItem(item, projectId, assetBasePath), [assetBasePath, item, projectId]);
+  const previews = useMemo(() => imagePreviewsFromItem(item, projectId, assetBasePath, displayedMarkdown, threadId),
+    [assetBasePath, displayedMarkdown, item, projectId, threadId]);
   const galleryTargets = useMemo(() => previews.flatMap((preview) => preview.target ? [preview.target] : []), [previews]);
   const compactToolPreview = useMemo(() => Boolean(viewImageTargetFromToolItem(item)), [item]);
   if (!previews.length) {
@@ -3580,13 +3712,14 @@ interface PersistedUserAttachment {
 }
 
 function persistedUserAttachmentsFromText(text: string): PersistedUserAttachment[] {
-  const marker = text.lastIndexOf("上传文件：");
+  const scopedText = visibleRuntimeUserText(text);
+  const marker = scopedText.lastIndexOf("上传文件：");
   if (marker < 0) {
     return [];
   }
   const attachments: PersistedUserAttachment[] = [];
   const seen = new Set<string>();
-  const lines = text.slice(marker).split(/\r?\n/);
+  const lines = scopedText.slice(marker).split(/\r?\n/);
   for (const line of lines) {
     const match = line.match(/^\s*-\s+(.+?):\s*(.+?)\s*$/);
     if (!match) {
@@ -3631,6 +3764,8 @@ const PersistedUserAttachmentPreviews = memo(function PersistedUserAttachmentPre
   onOpenFileLink: (target: string, gallery?: string[]) => void;
 }) {
   const attachments = useMemo(() => persistedUserAttachmentsFromText(text), [text]);
+  const [failedTargets, setFailedTargets] = useState<ReadonlySet<string>>(new Set());
+  useEffect(() => setFailedTargets(new Set()), [text]);
   if (!attachments.length) {
     return null;
   }
@@ -3638,7 +3773,20 @@ const PersistedUserAttachmentPreviews = memo(function PersistedUserAttachmentPre
     <div className="persistedUserAttachmentList" aria-label="本条消息的文件附件">
       {attachments.map((attachment) => {
         const content = attachment.isImage && projectId ? (
-          <img className="persistedUserAttachmentThumbnail" src={rawFileUrlForProject(projectId, attachment.target)} alt={attachment.name} loading="lazy" decoding="async" />
+          failedTargets.has(attachment.target) ? (
+            <span className="inlineImageUnavailable" role="status" title={`原始图片地址：${attachment.target}`}>
+              <FileText size={16} />图片加载失败
+            </span>
+          ) : (
+            <img
+              className="persistedUserAttachmentThumbnail"
+              src={rawFileUrlForProject(projectId, attachment.target)}
+              alt={attachment.name}
+              loading="lazy"
+              decoding="async"
+              onError={() => setFailedTargets(current => new Set(current).add(attachment.target))}
+            />
+          )
         ) : (
           <span className={`persistedUserAttachmentIcon${/\.pdf$/i.test(attachment.name) ? " pdf" : ""}`}><FileText size={16} /></span>
         );
@@ -3843,7 +3991,7 @@ function quotaSummaryLabel(quota: CodexQuota | null, pool: CodexAccountPool | nu
   if (pool?.accounts.length) {
     const codexAccounts = pool.accounts.filter((account) => account.kind !== "api-provider");
     if (!codexAccounts.length) return "外部模型";
-    const totalRemaining = codexAccounts.reduce((sum, account) => {
+    const totalRemaining = codexAccounts.filter(account => !isCodexPlusQuota(account.quota)).reduce((sum, account) => {
       return sum + (remainingQuotaPercent(account.quota.rateLimits?.primary?.usedPercent) ?? 0);
     }, 0) + claudeFiveHourRemaining(claude);
     return `总额度 ${percentText(totalRemaining)}%`;
@@ -3863,7 +4011,7 @@ function quotaMarkdown(quota: CodexQuota): string {
     `- 主额度：${rateWindowText(quota.rateLimits?.primary ?? null)}`,
     `- 次额度：${rateWindowText(quota.rateLimits?.secondary ?? null)}`,
     `- reset credits：${quota.resetCredits?.availableCount ?? "-"}`,
-    `- Credits 余额：${creditBalanceText(quota)}${quota.rateLimits?.credits && quota.errors.some(error => error.startsWith("rateLimits:")) ? "（缓存值，刷新失败）" : ""}`,
+    `- Credits 余额：${creditBalanceText(quota)}`,
     `- lifetime tokens：${formatNumber(quota.usage?.summary?.lifetimeTokens)}`,
     `- peak daily tokens：${formatNumber(quota.usage?.summary?.peakDailyTokens)}`
   ];
@@ -3920,30 +4068,58 @@ function AccountQuotaDetails({ quota }: { quota: CodexQuota }) {
   return (
     <div className="quotaPopoverRows">
           <div><span>主额度</span><strong>{rateWindowText(primary)}</strong></div>
-          <div><span>次额度</span><strong>{rateWindowText(secondary)}</strong></div>
+          {secondary && <div><span>次额度</span><strong>{rateWindowText(secondary)}</strong></div>}
           <div><span>每日建议上限</span><strong>{rateWindowDailyLimitLabel(weekly)}</strong></div>
           {otherLimitRows.map((row) => (
             <div key={row.key}><span>{row.label}</span><strong>{row.text}</strong></div>
           ))}
           <div><span>总token</span><strong>{formatNumber(quota.usage?.summary?.lifetimeTokens)}</strong></div>
           <div><span>重置额度</span><strong>{formatNumber(quota.resetCredits?.availableCount)}</strong></div>
-          <div title="订阅额度用尽后使用的 Credits 余额"><span>Credits</span><strong title={quota.rateLimits?.credits?.balance ?? undefined}>{creditBalanceText(quota)}{quota.rateLimits?.credits && quota.errors.some(error => error.startsWith("rateLimits:")) ? "（缓存）" : ""}</strong></div>
+          <div title="订阅额度用尽后使用的 Credits 余额"><span>Credits</span><strong title={quota.rateLimits?.credits?.balance ?? undefined}>{creditBalanceText(quota)}</strong></div>
     </div>
   );
 }
 
 function accountRemainingLabel(account: CodexAccountPoolAccount): string {
   if (account.kind === "api-provider") return account.health === "ready" ? "运行时就绪" : "待检查";
-  const remaining = remainingQuotaPercent(account.quota.rateLimits?.primary?.usedPercent);
+  if (account.quotaLogout) return account.quotaLogout === "complete" ? "未登录" : "退出中";
+  if (accountQuotaNeedsLogin(account)) return "需登录";
+  const remaining = accountQuotaRemaining(account);
   return remaining === null ? "--" : `${percentText(remaining)}%`;
 }
 
-function QuotaPopover({ quota, pool, loading, closing, userId, reclaudeStatus, currentClaudeOrgId, onReauthenticate }: { quota: CodexQuota | null; pool: CodexAccountPool | null; loading: boolean; closing: boolean; userId: string; reclaudeStatus: ReclaudeUsageStatus | null; currentClaudeOrgId?: string; onReauthenticate:(orgId?:string)=>void }) {
+function NewThreadRouteFooter({ model, serviceTier }: { model: string; serviceTier: string | null }) {
+  const [route, setRoute] = useState<Awaited<ReturnType<typeof readCodexNewThreadRoute>>["data"]>(null);
+  useEffect(() => {
+    const abort = new AbortController();
+    let timer: number | undefined;
+    const refresh = async () => {
+      try {
+        if (document.visibilityState !== "visible") return;
+        const { data } = await readCodexNewThreadRoute(model, serviceTier, AbortSignal.any([abort.signal, AbortSignal.timeout(5000)]));
+        if (!abort.signal.aborted) setRoute(data);
+      } catch {
+        if (!abort.signal.aborted) setRoute(null);
+      } finally {
+        if (!abort.signal.aborted) timer = window.setTimeout(refresh, 5000);
+      }
+    };
+    void refresh();
+    return () => { abort.abort(); window.clearTimeout(timer); };
+  }, [model, serviceTier]);
+  return <div className="accountPoolSelectedMeta" title="按新会话的模型和速度档查询后台当前选号；发送时会重新确认。">
+    <span className={`accountHealthDot ${route?.health ?? "starting"}`} />
+    <span>新会话将分配至 · {route?.label ?? "待确认"}</span>
+    <span>按剩余额度自动均衡</span>
+  </div>;
+}
+
+function QuotaPopover({ quota, pool, loading, closing, userId, reclaudeStatus, currentClaudeOrgId, newThreadModel, newThreadServiceTier }: { quota: CodexQuota | null; pool: CodexAccountPool | null; loading: boolean; closing: boolean; userId: string; reclaudeStatus: ReclaudeUsageStatus | null; currentClaudeOrgId?: string; newThreadModel: string; newThreadServiceTier: string | null }) {
   const providerQuotas = visibleProviderQuotas(useProviderQuotas(userId));
   const quotaAccounts = pool?.accounts.filter((entry) => entry.kind !== "api-provider") ?? [];
   const claudeAccounts = reclaudeStatus?.accounts ?? [];
   const accountCount = quotaAccounts.length + providerQuotas.length + claudeAccounts.length;
-  const defaultAccount = quotaAccounts.find((entry) => entry.selectedForNewThreads) ?? quotaAccounts[0] ?? null;
+  const defaultAccount = quotaAccounts.find((entry) => entry.selectedForNewThreads) ?? quotaAccounts.find(entry => !entry.routingBlocked) ?? null;
   const [selectedAccountId, setSelectedAccountId] = useState<string | null>(null);
   const ids = [...quotaAccounts.map(account => account.id), ...claudeAccounts.map(account => `reclaude:${account.orgId}`), ...providerQuotas.map(account => `provider:${account.id}`)];
   const defaultId = claudeAccounts.some(account => account.orgId === currentClaudeOrgId) ? `reclaude:${currentClaudeOrgId}` : defaultAccount?.id ?? ids[0];
@@ -3960,12 +4136,13 @@ function QuotaPopover({ quota, pool, loading, closing, userId, reclaudeStatus, c
           <div className="accountPoolTabs" style={{ "--account-columns": Math.min(3, accountCount) } as CSSProperties} role="tablist" aria-label="账号额度">
             {[...quotaAccounts].sort((left,right)=>left.id.localeCompare(right.id,"en",{numeric:true})).map((account) => (
               <button
-                className={`accountPoolTab ${account.id === selectedAccount?.id ? "active" : ""} ${accountQuotaStatus(account) === "unavailable" ? "degraded" : ""} ${account.id === currentThreadAccount?.id ? "current" : ""} ${(remainingQuotaPercent(account.quota.rateLimits?.primary?.usedPercent) ?? 100) <= 10 ? "lowQuota" : ""}`}
+                className={`accountPoolTab ${account.id === selectedAccount?.id ? "active" : ""} ${accountQuotaStatus(account) === "unavailable" ? "degraded" : ""} ${account.id === currentThreadAccount?.id ? "current" : ""} ${!accountQuotaNeedsLogin(account) && (accountQuotaRemaining(account) ?? 100) <= 10 ? "lowQuota" : ""}`}
                 data-account-id={account.id}
+                aria-current={account.id === currentThreadAccount?.id ? "true" : undefined}
                 type="button"
                 role="tab"
                 aria-selected={account.id === selectedAccount?.id}
-                title={accountQuotaStatus(account) === "cached" ? `${account.label} · 查询暂时超时，显示上次成功额度；并非已确认掉登录` : account.selectedForNewThreads ? `${account.label} 将承接下一个新会话` : `${account.label} 已有会话保持粘性`}
+                title={account.quotaLogout ? `${account.label} · ${accountRemainingLabel(account)}` : accountQuotaNeedsLogin(account) ? `${account.label} · 登录失效，需重新授权` : accountQuotaStatus(account) === "cached" ? `${account.label} · 额度查询暂时失败，显示上次成功数据` : account.label}
                 key={account.id}
                 onClick={() => setSelectedAccountId(account.id)}
               >
@@ -3980,32 +4157,24 @@ function QuotaPopover({ quota, pool, loading, closing, userId, reclaudeStatus, c
               <span className="reclaudeAccountName">{account.label}</span><strong>{reclaudeRemainingLabel(account)}</strong>
             </button>)}
             {providerQuotas.map(item => <button type="button" role="tab" key={`provider:${item.id}`} data-account-id={`provider:${item.id}`}
-              aria-selected={item === selectedProvider} title={`${item.name} · ${item.stale ? "缓存用量" : "套餐用量"}`}
+              aria-selected={item === selectedProvider} title={`${item.name} · 套餐用量`}
               className={`accountPoolTab ${item === selectedProvider ? "active" : ""} ${item.status !== "ready" ? "degraded" : ""}`}
               onClick={() => setSelectedAccountId(`provider:${item.id}`)}><span>{item.name}</span><strong>{providerRemaining(item)}</strong></button>)}
           </div>
-          {selectedClaude ? <ReclaudeQuotaDetails key={selectedClaude.orgId} account={selectedClaude} cacheError={reclaudeStatus?.cacheError} creations={reclaudeStatus?.creations}/> : selectedProvider ? <ProviderQuotaDetails key={selectedProvider.id} item={selectedProvider} formatPeriod={period => rateWindowText({ usedPercent: period.usedPercent, windowDurationMins: null, resetsAt: period.resetsAt ? Date.parse(period.resetsAt) / 1000 : null }, ({ session: "5小时", weekly: "7天", monthly: "月度" } as Record<string, string>)[period.label] ?? period.label)} /> : selectedQuota ? <AccountQuotaDetails quota={selectedQuota} /> : <p>暂未读取到额度</p>}
-          {!selectedProvider && selectedAccount ? (
-            <div className="accountPoolSelectedMeta">
-              {accountQuotaStatus(selectedAccount) === "cached" ? <span>额度查询暂时失败 · 显示缓存，后台重试中</span> : null}
-              {currentThreadAccount ? (
-                <>
-                  <span className={`accountHealthDot ${currentThreadAccount.health}`} />
-                  <span>当前会话 · {pool?.currentThreadAccountLabel ?? currentThreadAccount.label}</span>
-                  <span>该账号已分配 {currentThreadAccount.assignedThreadCount} 个会话</span>
-                </>
-              ) : (
-                <>
-                  <span className={`accountHealthDot ${defaultAccount?.health ?? "starting"}`} />
-                  <span>新会话将分配至 · {defaultAccount?.label ?? "--"}</span>
-                  <span>按剩余额度自动均衡</span>
-                </>
-              )}
+          {selectedClaude ? <ReclaudeQuotaDetails key={selectedClaude.orgId} account={selectedClaude} cacheError={reclaudeStatus?.cacheError} creations={reclaudeStatus?.creations}/> : selectedProvider ? <ProviderQuotaDetails key={selectedProvider.id} item={selectedProvider} formatPeriod={period => rateWindowText({ usedPercent: period.usedPercent, windowDurationMins: null, resetsAt: period.resetsAt ? Date.parse(period.resetsAt) / 1000 : null }, ({ session: "5小时", weekly: "7天", monthly: "月度" } as Record<string, string>)[period.label] ?? period.label)} /> : selectedAccount?.quotaLogout ? <p>{accountRemainingLabel(selectedAccount)}</p> : selectedQuota ? <AccountQuotaDetails quota={selectedQuota} /> : <p>暂未读取到额度</p>}
+          {!selectedProvider && selectedAccount && !selectedAccount.quotaLogout ? (
+            <div className="quotaPopoverRows">
+              {selectedAccount.routingBlocked && <div><span>路由</span><strong>{isCodexPlusQuota(selectedAccount.quota) ? "Plus 已停用" : "已暂停分配"}</strong></div>}
+              {accountQuotaNeedsLogin(selectedAccount) && <div><span>账号状态</span><strong>需重新授权</strong></div>}
+              <div><span>已分配</span><strong>{selectedAccount.assignedThreadCount} 个会话</strong></div>
+              <div><span>刷新时间</span><strong>{selectedAccount.limitsUpdatedAt ? new Date(selectedAccount.limitsUpdatedAt).toLocaleString("zh-CN", { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" }) : "待确认"}</strong></div>
             </div>
           ) : null}
+          {selectedAccount && !isReclaudeModel(newThreadModel) ? <NewThreadRouteFooter
+            key={JSON.stringify([userId, newThreadModel, newThreadServiceTier])} model={newThreadModel} serviceTier={newThreadServiceTier}
+          /> : null}
         </>
       ) : selectedQuota ? <AccountQuotaDetails quota={selectedQuota} /> : <p>{loading ? "正在读取额度…" : "暂未读取到额度"}</p>}
-      {reclaudeStatus ? <button className="reclaudeAuthEntry" type="button" onClick={() => onReauthenticate(selectedClaude?.orgId)}>管理 ReClaude 组织</button> : null}
     </section>
   );
 }
@@ -4134,7 +4303,7 @@ function TrackedQuotaDetails({ usage }: { usage: TrackedQuotaUsage }) {
               <span>{account.independentTokens?'独立用量':`账号剩余 ${account.accountRemainingPercent === null ? "--" : `${percentText(account.accountRemainingPercent)}%`}`}</span>
             </header>
             <div className="trackedQuotaMetrics">
-              <div><span>个人今日</span><strong>{account.independentTokens?formatNumber(account.todayTokens):`${percentText(account.todayQuotaPercent)}%`}</strong><small>{account.independentTokens?'token':`${formatNumber(account.todayTokens)} token`}</small></div>
+              <div><span>lzc 今日</span><strong>{account.independentTokens?formatNumber(account.todayTokens):`${percentText(account.todayQuotaPercent)}%`}</strong><small>{account.independentTokens?'token':`${formatNumber(account.todayTokens)} token`}</small></div>
               <div><span>{account.independentTokens?'累计':'本周期累计'}</span><strong>{account.independentTokens?formatNumber(account.userCycleTokens):`${percentText(account.userCycleQuotaPercent)}%`}</strong><small>{account.independentTokens?'token':`${formatNumber(account.userCycleTokens)} token`}</small></div>
             </div>
             <p>{account.cycleStartAt && account.resetAt
@@ -4152,7 +4321,7 @@ function TrackedQuotaDetails({ usage }: { usage: TrackedQuotaUsage }) {
             <em>{percentText(day.quotaPercent)}%</em>
             <small>{day.accounts.map((account) => account.accountId==='reclaude'?`ReClaude ${formatNumber(account.userTokens)} token`:`${account.accountLabel} ${percentText(account.quotaPercent)}%`).join(" · ")}</small>
           </article>
-        )) : <div className="emptyState">当前额度周期暂无个人 token 记录。</div>}
+        )) : <div className="emptyState">当前额度周期暂无 lzc token 记录。</div>}
       </section>
 
       <p className="trackedQuotaFootnote">个人百分比为估算值，并非 OpenAI 提供的个人扣额；多人共用账号时无法精确拆分。{usage.dailyLimitEnforced
@@ -4220,6 +4389,20 @@ function reconnectPreview(text: string, maxChars = LIVE_RECONNECT_TEXT_LIMIT): s
   return `${text.slice(0, headLength)}${notice}${text.slice(text.length - (available - headLength))}`;
 }
 
+const LIVE_TEXT_STATE_FLUSH_MS = 250;
+
+/** Pure text growth of one live agent item: nothing App derives structure or visibility from has changed. */
+function isTextOnlyLiveGrowth(previous: LiveDeltaEntry | undefined, next: LiveDeltaEntry): boolean {
+  if (!previous?.text || next.text.length <= previous.text.length || !next.text.startsWith(previous.text)) return false;
+  if (previous.threadId !== next.threadId || previous.turnId !== next.turnId || previous.phase !== next.phase
+    || previous.completed !== next.completed || previous.streamState !== next.streamState
+    || previous.sourceItemId !== next.sourceItemId || previous.sequence !== next.sequence || previous.startedAt !== next.startedAt) return false;
+  const streaming = (entry: LiveDeltaEntry) => entry.completed !== true && entry.streamState === "streaming";
+  return agentMessageDisplay(previous.phase, previous.text, streaming(previous)) === agentMessageDisplay(next.phase, next.text, streaming(next))
+    && agentMessageDisplay(previous.phase, previous.text, !previous.completed) === agentMessageDisplay(next.phase, next.text, !next.completed)
+    && Boolean(stripInterruptArtifacts(previous.text).trim()) === Boolean(stripInterruptArtifacts(next.text).trim());
+}
+
 function liveDeltasFromSnapshot(
   snapshot: LiveStateSnapshot,
   activeTurns = activeTurnsFromSnapshot(snapshot)
@@ -4235,6 +4418,7 @@ function liveDeltasFromSnapshot(
           // queued prompt has moved on. The active turn is authoritative while
           // it is running; completed history will retain the final order.
           turnId: message.turnId ?? (message.threadId ? activeTurns[message.threadId] ?? null : null),
+          phase: message.phase,
           text: reconnectPreview(message.text, 32_000),
           startedAt: message.startedAt ?? message.updatedAt,
           sequence: message.sequence,
@@ -4592,6 +4776,7 @@ export function App() {
   // Transport baselines advance synchronously, independently of React commits.
   const liveAgentBasesRef = useRef(new Map<string, LiveDeltaEntry>());
   const liveDeltaFlushTimerRef = useRef<number | null>(null);
+  const liveDeltaFlushDueRef = useRef(0);
   const liveTimelineSequenceRef = useRef(0);
   const liveTimelineOrderRef = useRef(new Map<string, number>());
   const lastLiveEventAtRef = useRef<Record<string, number>>({});
@@ -4738,6 +4923,7 @@ export function App() {
     return () => root.removeAttribute("data-mobile-shell");
   }, [mobileNext]);
   const threadGoal = useThreadGoal(selectedThread?.id ?? null, selectedUserId);
+  const recentGoalUpdateRef = useRef<{ threadId: string; receivedAt: number } | null>(null);
   const threadSchedules = useThreadSchedules(selectedProjectId, selectedThread?.id ?? "");
   const [scheduleEditor, setScheduleEditor] = useState<{ id: string | null; key: number }>({ id: null, key: 0 });
   const [writingSession, setWritingSession] = useState<{ project: WritingProject; userId: string; initialPath?: string } | null>(null);
@@ -4853,7 +5039,6 @@ export function App() {
     if (["remote", "goal", "schedules", "outputs", "sources", "feishu", "resources", "communication"].includes(id)) setRightUtilityTabs(current => current.includes(id) ? current : [...current, id]);
   }, []);
   const openFeishuWindow = useCallback(() => showRightWindow("feishu"), [showRightWindow]);
-  const feishuPendingCount = useFeishuAttention(selectedUserId, selectedThread?.id, openFeishuWindow);
   const feishuAuthorizationNotices = useRef(new Set<string>());
   useEffect(() => {
     window.addEventListener("codex:open-feishu", openFeishuWindow);
@@ -4897,9 +5082,10 @@ export function App() {
   const [branchingThread, setBranchingThread] = useState(false);
   const [branchingTurnKey, setBranchingTurnKey] = useState<string | null>(null);
   const [archiveBranchRetry,setArchiveBranchRetry]=useState<{threadId:string;turnId:string;target?:BranchTarget}|null>(null);
-  const [branchTarget,setBranchTarget]=useState<{threadId:string;projectId:string;turnId:string}|null>(null);
+  const [branchTarget,setBranchTarget]=useState<{threadId:string;projectId:string;turnId:string;switchAccount?:SwitchAccountContinuation}|null>(null);
   const branchingThreadRef = useRef(false);
   const [editingLastPrompt, setEditingLastPrompt] = useState(false);
+  const [askConfirmation, confirmationDialog] = useConfirmDialog();
   const editingCommitRef = useRef(false);
   const [editingPromptDraft, setEditingPromptDraft] = useState<EditingPromptDraft | null>(null);
   const [editingHistoryConfirmed, setEditingHistoryConfirmed] = useState(false);
@@ -5047,6 +5233,10 @@ export function App() {
     storedJson<TrackedQuotaUsage | null>(trackedQuotaSnapshotStorageKey, null)
   ));
   const [trackedQuotaOpen, setTrackedQuotaOpen] = useState(false);
+  const [memberCreateOpen, setMemberCreateOpen] = useState(false);
+  const memberCreatePresence = useExitPresence(memberCreateOpen, 220);
+  const [adminDiagnosticsOpen, setAdminDiagnosticsOpen] = useState(false);
+  const adminDiagnosticsPresence = useExitPresence(adminDiagnosticsOpen, 220);
   const [trackedQuotaLoading, setTrackedQuotaLoading] = useState(false);
   const [skills, setSkills] = useState<CodexSkill[]>([]);
   const [skillsLoading, setSkillsLoading] = useState(false);
@@ -5067,6 +5257,8 @@ export function App() {
   const [handledLocationFileTarget, setHandledLocationFileTarget] = useState(false);
   const [activeTurnsByThread, setActiveTurnsByThread] = useState<Record<string, string>>({});
   const activeTurnsByThreadRef = useRef<Record<string, string>>({});
+  const feishuPendingCount = useFeishuAttention(selectedUserId, selectedThread?.id, openFeishuWindow,
+    Boolean(selectedThread?.id && activeTurnsByThread[selectedThread.id]));
   const terminalTurnIdsRef = useRef(new Set<string>());
   const [interruptingTurns, setInterruptingTurns] = useState<Record<string, true>>({});
   const [queuedInterruptPrompts, setQueuedInterruptPrompts] = useState<Record<string, true>>({});
@@ -5265,10 +5457,10 @@ export function App() {
       setError(caught instanceof Error ? caught.message : String(caught));
     }).finally(() => { speedSavingRef.current.delete(thread.id); });
   };
-  const resolveServiceTier = (speed: ComposerSpeed, model = selectedModelProfile.model) => {
+  const resolveServiceTier = (speed: ComposerSpeed, model = selectedModelProfile.model, newThread = false) => {
     if (isReclaudeModel(model)) return null;
     const profile = modelProfiles.find(profile => profile.model === model) ?? selectedModelProfile;
-    const effective = effectiveComposerSpeed(speed, profile, model === selectedModelProfile.model ? speedAccountId : undefined);
+    const effective = effectiveComposerSpeed(speed, profile, !newThread && model === selectedModelProfile.model ? speedAccountId : undefined);
     return effective === "standard" ? null : effective;
   };
   const temporaryModelProfile = useMemo(
@@ -5345,11 +5537,30 @@ export function App() {
     });
   }
 
-  function enqueueLiveAgentSnapshot(itemId: string, entry: LiveDeltaEntry): void {
+  function enqueueLiveAgentSnapshot(itemId: string, entry: LiveDeltaEntry, textOnly = false): void {
     pendingLiveDeltasRef.current.set(itemId, entry);
-    if (liveDeltaFlushTimerRef.current === null) {
-      liveDeltaFlushTimerRef.current = window.setTimeout(flushPendingLiveDeltas, 16);
+    // Structural changes (new item, phase, completion, visibility) reach React within a frame. Pure text
+    // growth is painted by LiveAgentStreamMessage from liveAgentTextStore; App needs it only a few times
+    // per second, so the whole tree no longer re-renders at 60 Hz while an answer streams.
+    const delay = textOnly ? LIVE_TEXT_STATE_FLUSH_MS : 16;
+    const due = performance.now() + delay;
+    if (liveDeltaFlushTimerRef.current !== null) {
+      if (liveDeltaFlushDueRef.current <= due) return;
+      window.clearTimeout(liveDeltaFlushTimerRef.current);
     }
+    liveDeltaFlushDueRef.current = due;
+    liveDeltaFlushTimerRef.current = window.setTimeout(flushPendingLiveDeltas, delay);
+  }
+
+  /** Mirror one segment (and its source item's concatenated text, as liveTimelineItems builds it) into the store. */
+  function publishLiveAgentSegment(itemId: string, removed?: LiveDeltaEntry): void {
+    const entry = removed ? undefined : liveAgentBasesRef.current.get(itemId);
+    publishLiveAgentText(liveSegmentKey(itemId), entry?.text);
+    const sourceId = (removed ?? entry)?.sourceItemId ?? itemId;
+    const segments = [...liveAgentBasesRef.current.entries()]
+      .filter(([id, candidate]) => (candidate.sourceItemId ?? id) === sourceId)
+      .sort(([, left], [, right]) => (left.sequence ?? 0) - (right.sequence ?? 0));
+    publishLiveAgentText(liveSourceKey(sourceId), segments.length ? segments.map(([, candidate]) => candidate.text).join("") : undefined);
   }
 
   function clearTemporaryThread(threadId: string) {
@@ -5686,8 +5897,15 @@ export function App() {
     searchScrollFrameRef.current = window.requestAnimationFrame(step);
   }
 
+  // `o` leads the hit by 72 records of context; `a` tells the server which record
+  // must survive its newest-first byte trim (tool-heavy turns exceed 8 MiB).
   function searchWindowCursor(threadId: string, ordinal: number): string {
-    return btoa(JSON.stringify({ v: 1, t: threadId, o: ordinal + 72 })).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    return btoa(JSON.stringify({ v: 1, t: threadId, o: ordinal + 72, a: ordinal })).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  }
+
+  // Hits in migrated display history have no native ordinal; their server cursor addresses that page.
+  function searchHitCursor(hit: GlobalSearchMatch): string | undefined {
+    return typeof hit.ordinal === "number" ? searchWindowCursor(hit.threadId, hit.ordinal) : hit.cursor;
   }
 
   function clearSearchHighlights() {
@@ -5719,7 +5937,7 @@ export function App() {
     if (ranges.length) registry.set("thread-search-match", new HighlightConstructor(...ranges));
   }
 
-  function setGlobalSearchJumpNoticeWithFade(message: string | null) {
+  function setGlobalSearchJumpNoticeWithFade(message: string | null, durationMs = 1600) {
     setGlobalSearchJumpNotice(message);
     if (globalSearchJumpNoticeTimerRef.current !== null) {
       window.clearTimeout(globalSearchJumpNoticeTimerRef.current);
@@ -5728,30 +5946,37 @@ export function App() {
     if (message) {
       globalSearchJumpNoticeTimerRef.current = window.setTimeout(() => {
         setGlobalSearchJumpNotice(null);
-      }, 1600);
+      }, durationMs);
     }
   }
 
-  async function revealGlobalSearchMatch(match: GlobalSearchMatch | null) {
-    if (!match) return false;
+  async function revealGlobalSearchMatch(match: GlobalSearchMatch | null): Promise<SearchRevealOutcome> {
+    if (!match) return { status: "unresolved" };
     const viewToken = threadViewTokenRef.current;
     const isCurrent = () => viewToken === threadViewTokenRef.current && selectedThreadRef.current?.id === match.threadId;
     let selected = selectedThreadRef.current;
-    if (!selected || !isCurrent()) return false;
+    if (!selected || !isCurrent()) return { status: "stale" };
     const resolved = match.itemId ? match : findSearchMatchInThread(selected, match.query, match.projectId);
-    if (!resolved?.itemId) return false;
+    if (!resolved?.itemId) return { status: "unresolved" };
     let turnId = exactSearchTurn(selected, resolved.itemId);
     if (!turnId) {
-      try {
-        const position = await locateThreadItem(match.threadId, resolved.itemId, match.projectId);
-        if (!isCurrent()) return false;
-        await openThread(match.threadId, match.projectId, viewToken, { cursor: searchWindowCursor(match.threadId, position.data.ordinal), skipCache: true });
-        if (!isCurrent()) return false;
-        selected = selectedThreadRef.current!;
-        turnId = exactSearchTurn(selected, resolved.itemId);
-      } catch { return false; }
+      // Display hits of migrated history are not in the native index, so /position cannot place them.
+      let cursor = typeof match.ordinal === "number" ? undefined : match.cursor;
+      if (!cursor) {
+        try {
+          const position = await locateThreadItem(match.threadId, resolved.itemId, match.projectId);
+          if (!isCurrent()) return { status: "stale" };
+          cursor = searchWindowCursor(match.threadId, position.data.ordinal);
+        } catch { return isCurrent() ? { status: "locate-failed" } : { status: "stale" }; }
+      }
+      let loaded: ThreadSummary | null = null;
+      try { loaded = await openThread(match.threadId, match.projectId, viewToken, { cursor, skipCache: true }); } catch { loaded = null; }
+      if (!isCurrent()) return { status: "stale" };
+      if (!loaded) return { status: "page-failed" };
+      selected = selectedThreadRef.current!;
+      turnId = exactSearchTurn(selected, resolved.itemId);
     }
-    if (!turnId) return false;
+    if (!turnId) return { status: "not-in-page" };
     const key = messageElementKey(match.threadId, turnId, resolved.itemId);
     const targetTurnId = turnId;
     searchNavigationLockUntilRef.current = Date.now() + 5_000;
@@ -5765,24 +5990,77 @@ export function App() {
       nextFrame: () => new Promise<void>(resolve => window.requestAnimationFrame(() => resolve()))
     });
     const container = messagesRef.current;
-    if (!target || !container || !isCurrent()) return false;
+    if (!isCurrent()) return { status: "stale" };
+    if (!target || !container) return { status: "not-rendered", turnId: targetTurnId };
     window.requestAnimationFrame(() => {
       if (isCurrent() && target.isConnected) animateSearchScroll(container, target);
     });
     highlightSearchText(container, resolved.query);
-    return true;
+    return { status: "found" };
   }
 
   async function navigateThreadSearchHit(hit: GlobalSearchMatch, index: number) {
     if (selectedThreadRef.current?.id !== hit.threadId) return;
     const viewToken = threadViewTokenRef.current;
     setThreadSearchPanel(current => current?.threadId === hit.threadId ? { ...current, index, selectedItemId: hit.itemId } : current);
-    if (typeof hit.ordinal === "number" && !exactSearchTurn(selectedThreadRef.current, hit.itemId ?? "")) {
-      await openThread(hit.threadId, hit.projectId, viewToken, { cursor: searchWindowCursor(hit.threadId, hit.ordinal), skipCache: true });
+    const cursor = searchHitCursor(hit);
+    let hitPage: "loaded" | "failed" | "skipped" = "skipped";
+    if (cursor && !exactSearchTurn(selectedThreadRef.current, hit.itemId ?? "")) {
+      hitPage = await openThread(hit.threadId, hit.projectId, viewToken, { cursor, skipCache: true }) ? "loaded" : "failed";
     }
     if (viewToken !== threadViewTokenRef.current) return;
-    const found = await revealGlobalSearchMatch(hit);
-    if (!found) setGlobalSearchJumpNoticeWithFade("暂时无法定位这条消息，请重试搜索。");
+    const outcome = await revealGlobalSearchMatch(hit);
+    if (outcome.status === "found" || outcome.status === "stale") return;
+    await landNearSearchHit(hit, outcome, viewToken, hitPage, cursor);
+  }
+
+  /** An exact jump missed: show the closest history that can be loaded and say why,
+   * instead of leaving the view where it was with a bare "retry". */
+  async function landNearSearchHit(
+    hit: GlobalSearchMatch,
+    outcome: Exclude<SearchRevealOutcome, { status: "found" | "stale" }>,
+    viewToken: number,
+    hitPage: "loaded" | "failed" | "skipped",
+    hitPageCursor: string | undefined
+  ) {
+    const isCurrent = () => viewToken === threadViewTokenRef.current && selectedThreadRef.current?.id === hit.threadId;
+    const notify = (landing: SearchFallbackLanding) => setGlobalSearchJumpNoticeWithFade(searchFallbackNotice(outcome.status, landing), 4_200);
+    const scrollToTurn = (turnId: string) => {
+      searchNavigationLockUntilRef.current = Date.now() + 5_000;
+      manualMessageScrollLockRef.current = true;
+      autoFollowMessagesRef.current = false;
+      setShowScrollToBottom(true);
+      conversationVirtualRef.current?.scrollToKey(`turn:${turnId}`, "start");
+    };
+    const loadedTurnId = (thread: ThreadSummary | null) => [outcome.status === "not-rendered" ? outcome.turnId : undefined, hit.turnId]
+      .find((candidate): candidate is string => Boolean(candidate && thread?.turns.some((turn) => turn.id === candidate))) ?? null;
+    if (!isCurrent()) return;
+    // 1. The hit's turn is loaded (the item id changed, or the message is still mounting).
+    const turnId = loadedTurnId(selectedThreadRef.current);
+    if (turnId) { scrollToTurn(turnId); notify("turn"); return; }
+    // 2. The page around the hit is already shown ("not-in-page" means the reveal itself loaded it).
+    if (hitPage === "loaded" || outcome.status === "not-in-page") { notify("nearby"); return; }
+    // 3. Nothing positions the hit and no page failed: keep the reader where they are.
+    if (hitPage === "skipped" && outcome.status !== "page-failed") { notify("current"); return; }
+    // 4. The hit's page failed to load: fall back to the nearest page that does.
+    for (const candidate of searchFallbackCursors(hitPage === "failed" ? [hitPageCursor] : [], hit.cursor)) {
+      const previousHistory = threadHistoryRef.current;
+      // A search window is not continuous history: never merge it into the latest page.
+      if (!candidate) threadHistoryRef.current = null;
+      const loaded = await openThread(hit.threadId, hit.projectId, viewToken, { cursor: candidate, skipCache: true });
+      if (!loaded && !candidate && threadHistoryRef.current === null) threadHistoryRef.current = previousHistory;
+      if (!isCurrent()) return;
+      if (!loaded) continue;
+      if (hit.itemId && exactSearchTurn(loaded, hit.itemId)) {
+        const retried = await revealGlobalSearchMatch(hit);
+        if (retried.status === "found" || retried.status === "stale") return;
+      }
+      const fallbackTurnId = loadedTurnId(selectedThreadRef.current);
+      if (fallbackTurnId) { scrollToTurn(fallbackTurnId); notify("turn"); return; }
+      notify(candidate ? "nearby" : "latest");
+      return;
+    }
+    notify("none");
   }
 
   async function closeThreadSearchPanel() {
@@ -6192,7 +6470,44 @@ export function App() {
     if(selectedThread&&selectedProject)setBranchTarget({threadId:selectedThread.id,projectId:selectedProject.id,turnId:turn.id});
   }
 
-  async function createBranchFromTurn(turn: Pick<Turn,"id">,archiveToolOutputs=false,target:BranchTarget={}) {
+  /** "换号继续": branch from the last finished turn to another account while the current one is at capacity. */
+  function openSwitchAccountBranch() {
+    const thread = selectedThreadRef.current;
+    const project = selectedProject;
+    const stuckTurnId = thread ? activeTurnsByThreadRef.current[thread.id] : undefined;
+    if (!thread || !project || !stuckTurnId || branchingThreadRef.current) return;
+    const branchTurnId = switchAccountBranchTurnId(thread.turns, stuckTurnId);
+    if (!branchTurnId) {
+      setError("这是会话的第一轮，没有已完成的回答可以分支；可以切换模型，或新建会话后重新发送。");
+      return;
+    }
+    const stuckTurn = thread.turns.find((turn) => turn.id === stuckTurnId);
+    const userItem = stuckTurn?.items?.find((item) => itemKind(item) === "user");
+    const persistedPrompt = userItem ? visibleUserHistoryText(itemText(userItem)) : stuckTurn ? turnUserText(stuckTurn) : "";
+    const pendingPrompt = pendingUserMessagesRef.current.find((entry) => entry.threadId === thread.id && entry.turnId === stuckTurnId && !entry.steerBoundary)?.text ?? "";
+    const alternate = pickAlternateAccount(accountPool, accountPool?.currentThreadAccountId);
+    setBranchTarget({ threadId: thread.id, projectId: project.id, turnId: branchTurnId, switchAccount: {
+      stuckTurnId, accountId: alternate?.id ?? null, prompt: persistedPrompt.trim() ? persistedPrompt : pendingPrompt
+    } });
+  }
+
+  function continueAfterAccountSwitch(source: { threadId: string; projectId: string }, switchAccount: SwitchAccountContinuation, branchThreadId: string, branchOpened: boolean) {
+    // Stop the attempt still waiting for capacity, so both conversations do not work on the same files.
+    const stillRunning = activeTurnsByThreadRef.current[source.threadId] === switchAccount.stuckTurnId;
+    if (stillRunning) interruptCurrentTurn(source.threadId, switchAccount.stuckTurnId, source.projectId);
+    if (!branchOpened) return;
+    const stuckPrompt = switchAccount.prompt.trim();
+    // `prompt` is the composer draft when the dialog was confirmed; never overwrite a draft.
+    const restore = Boolean(stuckPrompt) && !prompt.trim();
+    if (restore) setPrompt((current) => current.trim() ? current : switchAccount.prompt);
+    addLocalMessage([
+      "已换到新账号创建分支。",
+      stillRunning ? "原会话中等待重试的那一轮已停止。" : "",
+      stuckPrompt ? (restore ? "原提问已放回输入框，确认后发送即可继续。" : "输入框里已有草稿，原提问未放回，可从原会话复制。") : ""
+    ].filter(Boolean).join(""), "Codex Web · 换号继续", "system", undefined, { threadId: branchThreadId });
+  }
+
+  async function createBranchFromTurn(turn: Pick<Turn,"id">,archiveToolOutputs=false,target:BranchTarget={},onCreated?:(branchThreadId:string,branchOpened:boolean)=>void) {
     const project = selectedProject;
     const sourceThread = selectedThread;
     if (!sourceThread?.id || !project?.id || branchingThreadRef.current) return false;
@@ -6221,6 +6536,7 @@ export function App() {
       });
       if (threadViewTokenRef.current !== sourceViewToken || selectedThreadRef.current?.id !== sourceThread.id) {
         void refreshThreads(project.id);
+        onCreated?.(normalizedThread.id, false);
         return true;
       }
       const branchViewToken = ++threadViewTokenRef.current;
@@ -6233,6 +6549,7 @@ export function App() {
       void openThread(normalizedThread.id, project.id, branchViewToken, { skipCache: true, requireFresh: true });
       void refreshThreads(project.id);
       window.requestAnimationFrame(() => document.querySelector<HTMLElement>(".composerRichInput")?.focus());
+      onCreated?.(normalizedThread.id, true);
       return true;
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : String(caught));
@@ -6293,7 +6610,16 @@ export function App() {
     const project = selectedProject;
     const thread = selectedThread;
     if (!project?.id || !thread?.id || editingLastPrompt || editingPromptDraft || getRunningTurnIdForThread(thread)) return;
-    if (!window.confirm("撤回最后一轮提问和回答？模型后续将不再看到这一轮，但已经修改的文件不会自动恢复。")) return;
+    const confirmed = await askConfirmation({
+      title: "撤回最后一轮提问和回答？",
+      message: "模型后续将不再看到这一轮，但已经修改的文件不会自动恢复。",
+      confirmLabel: "撤回",
+      danger: true
+    });
+    if (!confirmed) return;
+    // The question may have stayed open while the conversation moved on.
+    const activeTurnId = activeTurnsByThreadRef.current[thread.id];
+    if (selectedThreadRef.current?.id !== thread.id || (activeTurnId && activeTurnId !== turn.id)) return;
     setEditingLastPrompt(true);
     setError("");
     try {
@@ -6807,6 +7133,14 @@ export function App() {
     }
     let stopped = false;
     let timer: number | null = null;
+    // Full history reads (/api/threads/:id?limit=128) are the heaviest request this page makes.
+    // Probe live state over the socket first and back off the HTTP fallback while the turn stays
+    // silent (long tool runs, long reasoning, socket outage) instead of re-reading every ~8 s.
+    const reconcileBaseMs = socketStatus === "open" ? 20_000 : 4_000;
+    const reconcileMaxMs = socketStatus === "open" ? 120_000 : 30_000;
+    let reconcileAfterMs = reconcileBaseMs;
+    let lastProbeAt = 0;
+    let lastReconcileStamp = 0;
     const reconcile = async () => {
       const key = `${projectId}:${threadId}:${activeTurnId ?? "pending"}`;
       if (stopped || document.visibilityState !== "visible" || activeThreadReconcileRef.current.has(key)) {
@@ -6838,21 +7172,27 @@ export function App() {
       if (stopped) {
         return;
       }
-      const delay = socketStatus === "open" ? 2_000 : 500;
+      const delay = socketStatus === "open" ? 2_000 : 1_000;
       timer = window.setTimeout(async () => {
         timer = null;
         const latestLiveAt = lastLiveEventAtRef.current[threadId] ?? 0;
-        const silenceMs = Date.now() - latestLiveAt;
-        if (socketStatus === "open" && silenceMs >= 8_000) {
+        // A real live event (not our own reconcile stamp) means the stream is healthy again.
+        if (latestLiveAt !== lastReconcileStamp) reconcileAfterMs = reconcileBaseMs;
+        const now = Date.now();
+        const silenceMs = now - latestLiveAt;
+        if (socketStatus === "open" && silenceMs >= 8_000 && now - lastProbeAt >= 8_000) {
+          lastProbeAt = now;
           try {
             codexSocket.send({ type: "live.state", requestId: `live-${requestToken()}` });
           } catch {
             // The history recovery below remains the fallback.
           }
         }
-        if (socketStatus !== "open" || silenceMs >= 8_000) {
+        if (silenceMs >= reconcileAfterMs) {
           await reconcile();
-          lastLiveEventAtRef.current[threadId] = Date.now();
+          lastReconcileStamp = Date.now();
+          lastLiveEventAtRef.current[threadId] = lastReconcileStamp;
+          reconcileAfterMs = Math.min(reconcileAfterMs * 2, reconcileMaxMs);
         }
         scheduleRecoveryCheck();
       }, delay);
@@ -6940,55 +7280,31 @@ export function App() {
     selectThread(saved.threadId, saved.projectId);
   }, [projects, selectedThread?.id, selectedUserId]);
 
+  const quotaNeedsRetry = accountPoolNeedsQuotaRetry(accountPool);
   useEffect(() => {
-    let stopped = false;
-    let timer: number | null = null;
-
-    const cachedPoolNeedsRetry = () => {
-      const cached = storedJson<CodexAccountPool | null>(accountPoolSnapshotStorageKey, null);
-      return accountPoolNeedsQuotaRetry(cached);
-    };
-
-    const scheduleNext = (delay = quotaAutoRefreshMs) => {
-      if (stopped) {
-        return;
-      }
-      if (timer !== null) {
-        window.clearTimeout(timer);
-      }
-      timer = window.setTimeout(() => {
-        timer = null;
-        if (document.visibilityState !== "visible") {
-          scheduleNext();
-          return;
-        }
-        const force = cachedPoolNeedsRetry();
-        void refreshQuota(false, { background: true, force }).finally(() => {
-          scheduleNext(cachedPoolNeedsRetry() ? quotaRetryRefreshMs : quotaAutoRefreshMs);
-        });
-      }, delay);
-    };
-
+    // Background polls must not force nine upstream account RPCs per tab: the server keeps a
+    // 30 s stale-while-revalidate snapshot shared by every viewer (refreshAccountData). The
+    // explicit refresh button still passes force: true. Tab switches are throttled to 60 s.
+    let lastBackgroundRefreshAt = Date.now();
     const refreshWhenVisible = () => {
-      if (document.visibilityState !== "visible") {
-        return;
-      }
-      const force = cachedPoolNeedsRetry();
-      void refreshQuota(false, { background: true, force }).finally(() => {
-        scheduleNext(cachedPoolNeedsRetry() ? quotaRetryRefreshMs : quotaAutoRefreshMs);
-      });
+      if (document.visibilityState !== "visible" || Date.now() - lastBackgroundRefreshAt < 60_000) return;
+      lastBackgroundRefreshAt = Date.now();
+      void refreshQuota(false, { background: true });
     };
-
+    const timer = window.setInterval(refreshWhenVisible, quotaAutoRefreshMs);
     document.addEventListener("visibilitychange", refreshWhenVisible);
-    scheduleNext(quotaRetryRefreshMs);
     return () => {
-      stopped = true;
-      if (timer !== null) {
-        window.clearTimeout(timer);
-      }
+      window.clearInterval(timer);
       document.removeEventListener("visibilitychange", refreshWhenVisible);
     };
   }, []);
+  useEffect(() => {
+    if (!quotaNeedsRetry) return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible" && !quotaRefreshInFlightRef.current) void refreshQuota(false, { background: true, retry: true });
+    }, quotaRetryRefreshMs);
+    return () => window.clearInterval(timer);
+  }, [quotaNeedsRetry]);
 
   useEffect(() => {
     if (!leaderboardOpen) {
@@ -7117,7 +7433,12 @@ export function App() {
     }
     setLoadingOlderHistory(false);
     setContinuationPrompt(null);
-    setPendingUserMessages([]);
+    // Do not wipe prompts just sent in another conversation: they are scoped by
+    // thread id and are reconciled when that thread loads or the ack arrives.
+    setPendingUserMessages((current) => retainPendingPromptsOnProjectSwitch(
+      current,
+      (requestId) => promptRequestContextsRef.current.has(requestId)
+    ));
     setUploadedFiles([]);
     setDraggingUpload(false);
     setFilePreview(null);
@@ -7150,12 +7471,19 @@ export function App() {
   // Coming back to this device (tab, app switch, wake) re-reads the list, which carries each conversation's saved speed.
   const refreshThreadsRef = useRef(refreshThreads);
   refreshThreadsRef.current = refreshThreads;
+  const modelsStaleRef = useRef(false);
+  const refreshModelsRef = useRef(refreshModels);
+  refreshModelsRef.current = refreshModels;
   useEffect(() => {
     let last = 0;
     const resync = () => {
       if (document.visibilityState !== "visible" || Date.now() - last < 2000) return;
       last = Date.now();
       void refreshThreadsRef.current();
+      if (modelsStaleRef.current) {
+        modelsStaleRef.current = false;
+        void refreshModelsRef.current();
+      }
     };
     document.addEventListener("visibilitychange", resync);
     window.addEventListener("focus", resync);
@@ -7281,7 +7609,9 @@ export function App() {
         !hiddenModelIds.has(profile.model) && !isUltraModelProfile(profile)
       ));
       const nextProfiles = visibleProfiles.length ? visibleProfiles : fallbackModelProfiles;
-      setModelProfiles(nextProfiles);
+      // An mtime-only catalog rewrite returns identical profiles: keep the old array so the
+      // whole App tree does not re-render for nothing.
+      setModelProfiles((current) => JSON.stringify(current) === JSON.stringify(nextProfiles) ? current : nextProfiles);
       setNewThreadModelProfileId((current) => (
         nextProfiles.some((profile) => profile.id === current && modelIsAvailable(profile))
           ? current
@@ -7351,10 +7681,9 @@ export function App() {
     if (!refresh) {
       quotaRefreshThreadIdRef.current = threadId;
       quotaRefreshForceRef.current = options.force === true;
-      refresh = readCodexAccountPool(options.force === true, threadId)
+      refresh = readCodexAccountPool(options.force === true || (options.retry ? "retry" : false), threadId)
         .then((response): QuotaRefreshResult => {
-          const previous = storedJson<CodexAccountPool | null>(accountPoolSnapshotStorageKey, null);
-          const nextPool = mergeAccountPoolWithLastKnownGood(previous, response.data);
+          const nextPool = response.data;
           const nextQuota = selectedQuotaFromPool(nextPool);
           if (selectedThreadRef.current?.id === threadId) {
             window.localStorage.setItem(accountPoolSnapshotStorageKey, JSON.stringify(nextPool));
@@ -7945,8 +8274,8 @@ export function App() {
       return;
     }
     if (match) {
-      const found = await revealGlobalSearchMatch(match);
-      if (!found) {
+      const outcome = await revealGlobalSearchMatch(match);
+      if (outcome.status !== "found" && outcome.status !== "stale") {
         const fallback = match.query ? `“${match.query}”` : "目标内容";
         setGlobalSearchJumpNoticeWithFade(`已打开会话，但未找到匹配消息：${fallback}`);
       }
@@ -9999,6 +10328,7 @@ export function App() {
     // JSONL history is always readable. Preserve the temporary panel's live
     // copy until promoteTemporaryTurn confirms the persisted replacement.
     liveAgentBasesRef.current = new Map(Object.entries(snapshotDeltas));
+    for (const itemId of liveAgentBasesRef.current.keys()) publishLiveAgentSegment(itemId);
     const sideThreadIds = sideChatController.threadIds();
     setLiveDeltas((current) => {
       const next = { ...snapshotDeltas };
@@ -10073,7 +10403,13 @@ export function App() {
 
   function handleSocketMessage(message: SocketMessage) {
     if (message.type === "models.updated") {
-      void refreshModels();
+      // Broadcast to every socket whenever a models_cache.json mtime moves. Hidden tabs re-read
+      // once when they become visible; visible tabs spread their reads out.
+      if (document.visibilityState === "hidden") {
+        modelsStaleRef.current = true;
+        return;
+      }
+      window.setTimeout(() => void refreshModels(), Math.floor(Math.random() * 3_000));
       return;
     }
     if (message.type === "side.chat") {
@@ -10232,7 +10568,8 @@ export function App() {
         if(next===previous)return;
         if (next) {
           liveAgentBasesRef.current.set(item.itemId,next);
-          enqueueLiveAgentSnapshot(item.itemId, next);
+          publishLiveAgentSegment(item.itemId);
+          enqueueLiveAgentSnapshot(item.itemId, next, isTextOnlyLiveGrowth(previous, next));
         }
         else if (Date.now() - liveDeltaGapRecoveryAtRef.current > 1000 && codexSocket.isOpen) {
           liveDeltaGapRecoveryAtRef.current = Date.now();
@@ -10645,6 +10982,16 @@ export function App() {
         return;
       }
       const params = notification.params ?? {};
+      // 上游重试结束：这一轮出现了新的条目或输出，就收起"模型容量不足"等重试提示。
+      if (/^item\//.test(notification.method ?? "") && typeof params.threadId === "string" && typeof params.turnId === "string") {
+        const progressKey = `${selectedUserId}:${params.threadId}`;
+        setTurnProgress((current) => {
+          if (current[progressKey]?.turnId !== params.turnId || !isWarningProgress(current[progressKey])) return current;
+          const next = { ...current };
+          delete next[progressKey];
+          return next;
+        });
+      }
       // A command starting or finishing changes the background task list.
       if (["item/started", "item/completed"].includes(notification.method ?? "") && (params.item as { type?: unknown } | undefined)?.type === "commandExecution") {
         window.dispatchEvent(new CustomEvent(conversationTasksEvent, { detail: { userId: selectedUserId, threadId: params.threadId } }));
@@ -10680,6 +11027,7 @@ export function App() {
       if (recoveryChanges.length) {
         for (const [id, entry] of recoveryChanges) {
           liveAgentBasesRef.current.set(id, entry);
+          publishLiveAgentSegment(id);
           enqueueLiveAgentSnapshot(id, entry);
         }
         const retired = new Set(recoveryChanges.filter(([, entry]) => entry.streamState === "superseded").map(([id]) => id));
@@ -10745,6 +11093,13 @@ export function App() {
         // sequence, so rendering the raw delta here would create a second,
         // incorrectly ordered copy.
       }
+      if (notification.method === "thread/goal/updated") {
+        const threadId = notificationThreadId(params);
+        const goal = isRecord(params.goal) ? params.goal : null;
+        if (threadId && goal?.status === "active" && selectedThreadRef.current?.id === threadId) {
+          recentGoalUpdateRef.current = { threadId, receivedAt: Date.now() };
+        }
+      }
       if (notification.method === "turn/started") {
         const startedThreadId = notificationThreadId(params);
         if (startedThreadId && selectedThreadRef.current?.id === startedThreadId) {
@@ -10754,6 +11109,19 @@ export function App() {
         const turnId = notificationTurnId(params);
         const threadId = notificationThreadId(params);
         if (threadId && turnId) {
+          const goalUpdate = recentGoalUpdateRef.current;
+          if (goalUpdate?.threadId === threadId) {
+            recentGoalUpdateRef.current = null;
+            if (Date.now() - goalUpdate.receivedAt < 3000 && selectedThreadRef.current?.id === threadId) {
+              const view = threadViewTokenRef.current;
+              const projectId = selectedProjectIdRef.current;
+              window.setTimeout(() => {
+                if (projectId && view === threadViewTokenRef.current && selectedThreadRef.current?.id === threadId) {
+                  void openThread(threadId, projectId, view, { skipCache: true, requireFresh: true });
+                }
+              }, 350);
+            }
+          }
           setTurnProgress(current => {
             const key = `${selectedUserId}:${threadId}`;
             if (!current[key]) return current;
@@ -10797,7 +11165,7 @@ export function App() {
         }
         if (turnId) turnModelsRef.current.delete(turnId);
         flushPendingLiveDeltas();
-        for (const [itemId,item] of liveAgentBasesRef.current) if (item.turnId === turnId) liveAgentBasesRef.current.delete(itemId);
+        for (const [itemId,item] of liveAgentBasesRef.current) if (item.turnId === turnId) { liveAgentBasesRef.current.delete(itemId); publishLiveAgentSegment(itemId, item); }
         markLiveEvent(threadId);
         if (!threadId) {
           if (turnId) {
@@ -10939,18 +11307,33 @@ export function App() {
     entries.push(entry);
     liveTimelineByTurn.set(turnId, entries);
   }
+  const renderAsyncUserNotice = (item: Parameters<typeof asyncUserNoticeText>[0], key: string, projectId?: string) => {
+    const text = asyncUserNoticeText(item);
+    return text ? <article className="messageItem kind-agent type-agentMessage asyncUserNotice" key={key}>
+      <MarkdownMessage text={text} projectId={projectId} onOpenFileLink={openFilePreview} />
+    </article> : null;
+  };
   const renderLiveTimelineEntry = (entry: LiveTimelineEntry) => {
     if (entry.kind === "reasoning") return entry.text.trim() ? <article className={`messageItem kind-reasoning type-reasoning${entry.completed ? "" : " live"}`} key={entry.id}><ReasoningMessage text={entry.text} projectId={selectedProject?.id} onOpenFileLink={openFilePreview} /></article> : null;
     if (entry.kind === "agent") {
-      if (entry.streamState === "superseded") return null;
+      const display = agentMessageDisplay(entry.phase, entry.text, !entry.completed);
+      if (display === "pending" || entry.streamState === "superseded") return null;
+      if (display === "activity") {
+        return stripInterruptArtifacts(entry.text) ? (
+          <article className={`messageItem kind-reasoning type-reasoning${entry.completed ? "" : " live"}`} key={entry.id}>
+            <ReasoningMessage text={stripInterruptArtifacts(entry.text)} projectId={selectedProject?.id} onOpenFileLink={openFilePreview} />
+          </article>
+        ) : null;
+      }
       return stripInterruptArtifacts(entry.text) ? (
         <article className="messageItem kind-agent type-agentMessage live" key={entry.id}>
           <div className="messageMeta">Codex · agentMessage</div>
-          <LiveAgentStreamMessage text={stripInterruptArtifacts(entry.text)} projectId={selectedProject?.id} onOpenFileLink={openFilePreview} />
+          <LiveAgentStreamMessage text={stripInterruptArtifacts(entry.text)} liveKey={liveSegmentKey(entry.id)} projectId={selectedProject?.id} onOpenFileLink={openFilePreview} />
         </article>
       ) : null;
     }
     const liveToolItem: ThreadItem = { id: entry.id, type: "toolCall", tool: entry.tool, input: entry.input, collaboration: entry.collaboration };
+    if (isAsyncUserNotice(liveToolItem)) return renderAsyncUserNotice(liveToolItem, entry.id, selectedProject?.id);
     const collaborationItem = { ...liveToolItem, aggregatedOutput: entry.output, completed: entry.completed };
     if (parseAgentOperation(collaborationItem)) return <article className="messageItem kind-tool subagentMessage" key={entry.id}><SubagentToolCard item={collaborationItem} onOpenAgent={openSubagentReview} knownAgents={conversationAgents} /></article>;
     const liveQuestions = parseQuestionTool(safeText(entry.tool), entry.input);
@@ -10961,7 +11344,7 @@ export function App() {
       <article className="messageItem kind-tool type-toolCall live" key={entry.id}>
         <div className="messageMeta">{entry.completed ? "工具输出" : "调用工具"} · {entry.tool}</div>
         {liveQuestions ? <ToolQuestionCard questions={liveQuestions} onChoose={(answer, answers) => chooseToolQuestion(entry.id, answer, answers)} /> : entry.input ? <pre>{safeText(entry.input)}</pre> : null}
-        <MessageImagePreviews item={liveToolItem} projectId={selectedProject?.id} onOpenFileLink={openFilePreview} />
+        <MessageImagePreviews item={liveToolItem} projectId={selectedProject?.id} threadId={selectedThread?.id} onOpenFileLink={openFilePreview} />
         {!liveQuestions && entry.output ? <pre className="outputBlock">{displayOutputText(entry.output)}</pre> : entry.completed || liveQuestions ? null : <div className="messageBody">正在执行...</div>}
       </article>
     );
@@ -11014,16 +11397,17 @@ export function App() {
     }
     const raw = itemText(item);
     const persistedText = kind === "user" ? visibleUserHistoryText(raw) : stripInterruptArtifacts(raw);
-    const liveEntry = liveAssistant && kind === "agent"
-      ? Object.values(liveDeltas).find(entry => entry.threadId === agentId && entry.sourceItemId === item.id)
+    const liveMatch = liveAssistant && kind === "agent"
+      ? Object.entries(liveDeltas).find(([, entry]) => entry.threadId === agentId && entry.sourceItemId === item.id)
       : undefined;
+    const liveEntryId = liveMatch?.[0], liveEntry = liveMatch?.[1];
     const text = liveEntry?.text ? stripInterruptArtifacts(liveEntry.text) : persistedText;
     if (!text.trim() && !imagePreviewsFromItem(item, projectId).length) return null;
     return <div className={kind === "user" ? "subagentRecordUser" : "subagentRecordAnswer"}>
       {text.trim() ? liveAssistant && kind === "agent"
-        ? <LiveAgentStreamMessage text={text} projectId={projectId} assetBasePath={assetBasePath} onOpenFileLink={openFilePreview} />
+        ? <LiveAgentStreamMessage text={text} liveKey={liveEntryId ? liveSegmentKey(liveEntryId) : undefined} projectId={projectId} assetBasePath={assetBasePath} onOpenFileLink={openFilePreview} />
         : <MarkdownMessage text={text} projectId={projectId} assetBasePath={assetBasePath} onOpenFileLink={openFilePreview} renderMath={kind === "agent" || kind === "user"} /> : null}
-      <MessageImagePreviews item={item} projectId={projectId} assetBasePath={assetBasePath} onOpenFileLink={openFilePreview} />
+      <MessageImagePreviews item={item} projectId={projectId} assetBasePath={assetBasePath} displayedMarkdown={text} threadId={agentId} onOpenFileLink={openFilePreview} />
     </div>;
   }
   function renderSubagentToolBundle(items: ThreadItem[], turn: Turn, agentId: string, bundleId: string, lastActivity: boolean) {
@@ -11151,7 +11535,7 @@ export function App() {
         <div className="messageMeta"><span className="toolBundleEntryLabel" title={safeText(call.tool)}>调用工具 · {toolName}</span>{toolSummary ? <span className="toolBundleEntrySummary"> {toolSummary}</span> : null}</div>
         <ToolReveal open={expanded}>
         {agentOperation ? <SubagentToolCard item={call} onOpenAgent={openSubagentReview} /> : questions && !historyContext?.readOnly ? <ToolQuestionCard questions={questions} onChoose={(answer, answers) => chooseToolQuestion(call.id, answer, answers, contextThreadId, contextProjectId)} /> : inputText ? <pre className="toolBundleInput">{inputText}</pre> : null}
-        <MessageImagePreviews item={call} projectId={contextProjectId} onOpenFileLink={openFilePreview} />
+        <MessageImagePreviews item={call} projectId={contextProjectId} threadId={contextThreadId} onOpenFileLink={openFilePreview} />
         {hasChanges ? <button className="openDiffReviewButton" type="button" onClick={(event) => { event.stopPropagation(); openDiffReview(call.changes ?? [], "本轮文件变更", contextTurnId, call.id, contextThreadId); }}><FileText size={14} /> 查看变更 · {call.changes?.length ?? 0} 个文件</button> : null}
         {!agentOperation && (!questions || historyContext?.readOnly) && (outputText || deferredOutputItem) ? <DeferredToolOutput text={displayOutputText(outputText)} deferred={Boolean(deferredOutputItem)} threadId={contextThreadId} itemId={String(deferredOutputItem?.outputItemId ?? deferredOutputItem?.id ?? call.id)} projectId={contextProjectId} loadOutput={historyContext?.loadOutput} /> : null}
         {!agentOperation && !outputText && running ? <div className="messageBody">正在执行...</div> : null}
@@ -11229,7 +11613,7 @@ export function App() {
   };
 
   const renderPersistedThreadItem = (item: ThreadItem, turn: Turn, navigationKey: string | null, messageRefKey: string, shimmerReasoning = false) => {
-    if (parseAgentOperation(item)) return <article className="messageItem kind-tool subagentMessage" key={item.id}><SubagentToolCard item={item} onOpenAgent={openSubagentReview} knownAgents={conversationAgents} /></article>;
+    if (cachedAgentOperation(item)) return <article className="messageItem kind-tool subagentMessage" key={item.id}><SubagentToolCard item={item} onOpenAgent={openSubagentReview} knownAgents={conversationAgents} /></article>;
     const itemKindValue = itemKind(item);
     const isUserMessage = itemKindValue === "user";
     const sentTime = isUserMessage
@@ -11288,7 +11672,7 @@ export function App() {
             <PendingUserAttachmentPreviews uploads={pendingUploads} excludeTargets={persistedAttachmentTargets} onOpenFileLink={openFilePreview} />
           </>
         ) : isLiveAgent ? (
-          <LiveAgentStreamMessage text={cleanedItemText} projectId={selectedProject?.id} onOpenFileLink={openFilePreview} />
+          <LiveAgentStreamMessage text={cleanedItemText} liveKey={liveSourceKey(String(item.sourceItemId ?? item.id))} projectId={selectedProject?.id} onOpenFileLink={openFilePreview} />
         ) : Array.isArray(item.changes) && item.changes.length ? (
           <button className="openDiffReviewButton" type="button" onClick={() => openDiffReview(item.changes ?? [], "本轮文件变更", turn.id, item.id)}><FileText size={14} /> 查看变更 · {item.changes.length} 个文件</button>
         ) : (
@@ -11300,7 +11684,9 @@ export function App() {
           />
         )}
         {item.aggregatedOutput ? <DeferredToolOutput text={item.aggregatedOutput} deferred={item.outputDeferred === true} threadId={selectedThread?.id} itemId={item.id} projectId={selectedProject?.id} /> : null}
-        {!isUserMessage ? <MessageImagePreviews item={item} projectId={selectedProject?.id} onOpenFileLink={openFilePreview} /> : null}
+        {!isUserMessage && itemKindValue !== "reasoning" ? <MessageImagePreviews item={item} projectId={selectedProject?.id} threadId={selectedThread?.id}
+          displayedMarkdown={item.command || (Array.isArray(item.changes) && item.changes.length) ? undefined : cleanedItemText || toolItemDetails(item)}
+          onOpenFileLink={openFilePreview} /> : null}
         {isUserMessage ? (
           <div className="v2UserMessageActions" aria-label="用户消息操作">
             {sentTime ? <time className="messageSentTime" dateTime={sentTime.dateTime}>{sentTime.label}</time> : null}
@@ -11423,8 +11809,13 @@ export function App() {
       }
       pendingTools.length = 0;
     };
-    for (const item of turn.items ?? []) {
+    for (const item of coalesceToolOutputs(turn.items ?? [])) {
       if (isInternalRuntimeUserMessage(item)) continue;
+      if (isAsyncUserNotice(item)) {
+        flushTools();
+        rendered.push(renderAsyncUserNotice(item, `${turn.id}-notice-${item.id}`, temporaryAsk?.projectId));
+        continue;
+      }
       if (parseQuestionToolItem(item) || isQuestionToolName(item.tool)) { flushTools(); continue; }
       const kind = itemKind(item);
       if (kind === "user") continue;
@@ -11447,7 +11838,7 @@ export function App() {
           <div className="messageMeta">{itemLabel(item)}</div>
           {liveParts.length ? <LiveAgentStreamMessage text={text} projectId={temporaryAsk?.projectId} onOpenFileLink={openFilePreview} />
             : <MarkdownMessage text={text || toolItemDetails(item)} projectId={temporaryAsk?.projectId} onOpenFileLink={openFilePreview} renderMath={kind === "agent"} />}
-          <MessageImagePreviews item={item} projectId={temporaryAsk?.projectId} onOpenFileLink={openFilePreview} />
+          <MessageImagePreviews item={item} projectId={temporaryAsk?.projectId} threadId={temporaryAsk?.threadId ?? undefined} displayedMarkdown={text || toolItemDetails(item)} onOpenFileLink={openFilePreview} />
         </article>
       );
     }
@@ -11486,7 +11877,23 @@ export function App() {
     }
     return entry.threadId === selectedThread.id;
   }), [pendingUserMessages, selectedThread]);
-  const persistedSelectedTurnIds = new Set((selectedThread?.turns ?? []).map((turn) => turn.id));
+  const persistedSelectedTurnIds = useMemo(() => new Set((selectedThread?.turns ?? []).map((turn) => turn.id)), [selectedThread?.turns]);
+  // Subagent receipts only come from live collaboration TOOL items. Keying the whole-conversation agent
+  // index on liveTimelineEntries (a new array on every App render) rebuilt it on every keystroke, every
+  // streaming flush and every tool-output chunk: flatMap + object spread + JSON parsing over every loaded item.
+  const liveAgentToolEntriesRef = useRef<{ sources: LiveToolEntry[]; entries: LiveTimelineEntry[] }>({ sources: [], entries: [] });
+  const liveToolTimelineEntries = useMemo(() => {
+    const threadId = selectedThread?.id;
+    const sources = Object.values(liveTools).filter((entry) => (threadId ? entry.threadId === threadId || entry.threadId === null : entry.threadId === null)
+      && Boolean(parseAgentOperation(liveTimelineItems([{ id: entry.itemId, kind: "tool" as const, sequence: 0, ...entry }])[0])));
+    const previous = liveAgentToolEntriesRef.current;
+    if (sources.length === previous.sources.length && sources.every((entry, index) => entry === previous.sources[index])) return previous.entries;
+    const entries: LiveTimelineEntry[] = sources
+      .map((entry) => ({ id: entry.itemId, kind: "tool" as const, sequence: liveTimelineSequence("tool", entry.itemId), ...entry }))
+      .sort((left, right) => left.sequence - right.sequence || left.startedAt.localeCompare(right.startedAt));
+    liveAgentToolEntriesRef.current = { sources, entries };
+    return entries;
+  }, [liveTools, selectedThread?.id]);
   const selectedUnpersistedLiveTurnId = selectedThread?.id
     ? [...liveTimelineEntries].reverse().find((entry) => entry.turnId && !persistedSelectedTurnIds.has(entry.turnId))?.turnId ?? null
     : null;
@@ -11666,8 +12073,8 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
   const visibleComposerPrediction={...composerPrediction,text:dismissedComposerPrediction===composerPrediction.key?null:composerPrediction.text};
   const mobilePredictedPrompt=mobilePredictionSend&&!prompt&&!uploadedFiles.length?visibleComposerPrediction.text:null;
   const loadedConversationAgents = useMemo(() => selectedThread ? collectAgents(mergeTimelineItems(
-    displayedConversationTurns.flatMap(turn => turn.items), liveTimelineItems(liveTimelineEntries)
-  )) : [], [selectedThread?.id, displayedConversationTurns, liveTimelineEntries]);
+    displayedConversationTurns.flatMap(turn => turn.items), liveTimelineItems(liveToolTimelineEntries)
+  )) : [], [selectedThread?.id, displayedConversationTurns, liveToolTimelineEntries]);
   const subagentDirectory = useSubagentDirectory(selectedUserId, selectedProject?.id, selectedThread?.id, Boolean(selectedThread?.id), Boolean(selectedActiveTurnId));
   const conversationAgents = useMemo(() => reconcileSubagents(loadedConversationAgents, subagentDirectory.rows), [loadedConversationAgents, subagentDirectory.rows]);
   const composerAgents = useMemo(() => reconcileSubagents([], subagentDirectory.rows), [subagentDirectory.rows]);
@@ -11760,6 +12167,7 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
   }
   const showPromptNavigator = promptNavigationItems.length > 0 || Boolean(selectedThread && threadHistory?.hasOlder);
   const globalEnterSendBlocked = Boolean(
+    adminDiagnosticsPresence.present ||
     reclaudeAuthTarget ||
     notificationSettingsPresence.present ||
     settingsPresence.present ||
@@ -11768,6 +12176,7 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
     directoryBrowserPresence.present ||
     leaderboardPresence.present ||
     trackedQuotaPresence.present ||
+    memberCreatePresence.present ||
     filePreview ||
     filePreviewLoading ||
     filePreviewError
@@ -11968,7 +12377,7 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
         onBusyChange={busy => { const scope = selectedThread?.id ?? openingThreadId ?? remoteDraftId; if (busy) remoteConnectionsInProgress.current.add(scope); else remoteConnectionsInProgress.current.delete(scope); }}
         onReference={filePath => { setPrompt(current => `${current.trimEnd()}${current.trim() ? "\n\n" : ""}${fileReferenceText(filePath)} `); requestAnimationFrame(() => composerRef.current?.querySelector<HTMLElement>("[contenteditable=true]")?.focus()); }}
         onConnect={() => { setPrompt(current => `${current.trimEnd()}${current.trim() ? "\n\n" : ""}$remote-folders 将远程目录绑定到当前对话，并显示在右侧文件栏：`); if (window.matchMedia("(max-width:900px)").matches) setRightWorkspaceOpen(false); requestAnimationFrame(() => composerRef.current?.querySelector<HTMLElement>("[contenteditable=true]")?.focus()); }} />
-      : id === "goal" ? <div className="rightWorkspaceGoal"><h2>持续目标</h2>{threadGoal.goal ? <><p>{threadGoal.goal.objective}</p><GoalProgress controller={threadGoal} running={conversationRunState === "running"} /></> : <p>当前会话没有持续目标。可从输入框的 + 菜单创建。</p>}</div>
+      : id === "goal" ? <div className="rightWorkspaceGoal"><h2>持续目标</h2>{threadGoal.goal ? <><p>{threadGoal.goal.objective}</p><GoalProgress includeCompleted controller={threadGoal} running={conversationRunState === "running"} /></> : <p>当前会话没有持续目标。可从输入框的 + 菜单创建。</p>}</div>
       : id === "schedules" ? <ThreadSchedules key={`${selectedUserId}:${selectedThread?.id}:${scheduleEditor.key}`} controller={threadSchedules} initialScheduleId={scheduleEditor.id} onClose={() => closeUtilityWindow("schedules")} />
       : <div className="rightWorkspaceList"><h2>{title}</h2><p>来自当前已加载的会话记录</p>{id === "outputs" ? workspaceFiles.map(file => <button className="rightWorkspaceEntry" type="button" key={file.target} onClick={() => void openFilePreview(file.target)}><WorkspaceIcon name="outputs" /><span><strong>{compactFileLabel(file.target)}</strong><small>{file.target}</small></span></button>) : workspaceSources.map(source => <button className="rightWorkspaceEntry" type="button" key={source.url} onClick={() => openSourceWindow(source.url)}><WorkspaceIcon name="sources" /><span><strong>{source.title}</strong><small>{new URL(source.url).hostname}</small></span></button>)}</div>
     });
@@ -12025,7 +12434,11 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
                       errorAt: recovery?.error?.at, historicalError: turnRecoveries[`${selectedUserId}:${selectedThread.id}`] ? undefined : recovery?.error,
                       toolsReviewed, requestId: `recovery-${requestToken()}` });
                   }} />
-                  <ToolReveal key={`progress:${selectedUserId}:${selectedThread?.id ?? "new"}`} open={Boolean(selectedThread?.id && turnProgress[`${selectedUserId}:${selectedThread.id}`]?.turnId === selectedActiveTurnId)}><div className="composerRunNotice" role="status">{turnProgressText(selectedThread?.id ? turnProgress[`${selectedUserId}:${selectedThread.id}`] : undefined)}</div></ToolReveal>
+                  <UpstreamRetryNotice key={`upstream:${selectedUserId}:${selectedThread?.id ?? "new"}`}
+                    progress={selectedThread?.id && turnProgress[`${selectedUserId}:${selectedThread.id}`]?.turnId === selectedActiveTurnId ? turnProgress[`${selectedUserId}:${selectedThread.id}`] : undefined}
+                    onSwitchAccount={selectedThread && selectedActiveTurnId && !branchingThread && switchAccountBranchTurnId(selectedThread.turns, selectedActiveTurnId) ? openSwitchAccountBranch : undefined}
+                    onSelectModel={()=>document.querySelector<HTMLButtonElement>(mobileNext ? '.mobileUiModelTrigger' : '.composerTools .groupedModelPicker .polishedSelectTrigger')?.click()} />
+                  <ToolReveal key={`progress:${selectedUserId}:${selectedThread?.id ?? "new"}`} open={Boolean(selectedThread?.id && turnProgress[`${selectedUserId}:${selectedThread.id}`]?.turnId === selectedActiveTurnId && !isWarningProgress(turnProgress[`${selectedUserId}:${selectedThread.id}`]))}><div className="composerRunNotice" role="status">{turnProgressText(selectedThread?.id ? turnProgress[`${selectedUserId}:${selectedThread.id}`] : undefined)}</div></ToolReveal>
                   <GoalProgress key={`goal:${selectedUserId}:${selectedThread?.id ?? "new"}`} controller={threadGoal} running={conversationRunState === "running"} />
                   <ToolReveal open={Boolean(documentReference && documentReference.projectId === selectedProject?.id)}><div className="composerDocumentReference"><FileText size={14} /><span title={documentReference?.text}><strong>{documentReference?.path}</strong> · {documentReference?.text.slice(0, 120)}</span><button type="button" aria-label="移除文档引用" onClick={() => setDocumentReference(null)}><X size={14} /></button></div></ToolReveal>
                 </div>);
@@ -12203,8 +12616,8 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
               设置
             </button>
             <button className={`trackedQuotaButton topbarGlassControl${trackedQuotaUsage && trackedQuotaUsage.todayQuotaPercent > 50 ? " warning" : ""}`}
-              type="button" onClick={() => void refreshTrackedQuota(true)} title="查看个人今日估算用量和历史统计（仅显示，不限制使用）" aria-label="个人额度占用">
-              个人 {trackedQuotaUsage ? `${percentText(trackedQuotaUsage.todayQuotaPercent)}%` : "--"}
+              type="button" onClick={() => void refreshTrackedQuota(true)} title="查看 lzc 今日估算用量和历史统计（仅显示，不限制使用）" aria-label="lzc 额度占用">
+              lzc {trackedQuotaUsage ? `${percentText(trackedQuotaUsage.todayQuotaPercent)}%` : "--"}
               <ComposerGlassMaterial variant="topbar" />
             </button>
             <div
@@ -12245,7 +12658,9 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
                 <ComposerGlassMaterial variant="topbar" />
               </button>
               {quotaPopoverPresence.present ? <QuotaPopover userId={selectedUserId} quota={quota} pool={accountPool} loading={quotaLoading} closing={quotaPopoverPresence.closing} reclaudeStatus={reclaudeUsage} currentClaudeOrgId={isReclaudeModel(selectedModelProfile.model)?selectedModelProfile.model.split("@")[1]:undefined}
-                onReauthenticate={orgId=>{setReclaudeAuthTarget({orgId});setQuotaPopoverPinned(false);setQuotaPopoverOpen(false);}} /> : null}
+                newThreadModel={selectedThread ? newConversationDefaults.model : selectedModelProfile.model}
+                newThreadServiceTier={selectedThread ? resolveServiceTier(draftSpeed, newConversationDefaults.model, true) : resolveServiceTier(codexSpeed)}
+                /> : null}
             </div>
             <button
               className="leaderboardButton"
@@ -12320,6 +12735,7 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
     </> : null}
     <HostResourceProvider userId={selectedUserId}>
     <FeatureUpdateNotice key={`notice:${selectedUserId}`} userId={selectedUserId} />
+    <NewVersionNotice />
     <main
       ref={setMobileShellElement}
       className={mobileNext ? "mobileChatShell" : "appShell"}
@@ -12469,9 +12885,14 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
         )}
       />
 
-      {branchTarget?<BranchTargetDialog sourceModel={selectedThread?.configuredModel??selectedModelProfile.model} sourceEffort={selectedThread?.configuredReasoningEffort??selectedModelProfile.effort} pool={accountPool} profiles={modelProfiles} usageStatus={reclaudeUsage} onClose={()=>setBranchTarget(null)} onConfirm={async target=>{
+      {branchTarget?<BranchTargetDialog sourceModel={selectedThread?.configuredModel??selectedModelProfile.model} sourceEffort={selectedThread?.configuredReasoningEffort??selectedModelProfile.effort} pool={accountPool} profiles={modelProfiles} usageStatus={reclaudeUsage}
+        initialDestination={branchTarget.switchAccount?.accountId??undefined}
+        title={branchTarget.switchAccount?"换号继续":undefined}
+        note={branchTarget.switchAccount?"当前账号遇到模型容量不足。将从上一轮完成的回答分支到下面选择的账号；创建后会停止原会话里仍在等待重试的这一轮（记录保留），并把它的提问放回输入框，确认后发送即可继续。":undefined}
+        onClose={()=>setBranchTarget(null)} onConfirm={async target=>{
         if(selectedThreadRef.current?.id!==branchTarget.threadId||selectedProject?.id!==branchTarget.projectId){setError("源会话已切换，请回到原会话重新选择分支点。");return false;}
-        return createBranchFromTurn({id:branchTarget.turnId},false,target);
+        const {switchAccount}=branchTarget;
+        return createBranchFromTurn({id:branchTarget.turnId},false,target,switchAccount?(branchThreadId,opened)=>continueAfterAccountSwitch(branchTarget,switchAccount,branchThreadId,opened):undefined);
       }}/>:null}
       {reclaudeAuthTarget ? <ReclaudeAuthorizationDialog key={`reclaude-auth:${selectedUserId}`} orgId={reclaudeAuthTarget.orgId}
         onClose={()=>setReclaudeAuthTarget(null)} onAuthenticated={()=>{void refreshModels();window.dispatchEvent(new Event("reclaude-authenticated"));}}/> : null}
@@ -12838,14 +13259,27 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
         </div>
       ) : null}
 
+      {adminDiagnosticsPresence.present && canCreateWebMember(selectedUser?.id ?? "") ? <AdminDiagnosticsDialog closing={adminDiagnosticsPresence.closing} onClose={() => setAdminDiagnosticsOpen(false)} /> : null}
+      {memberCreatePresence.present && canCreateWebMember(selectedUser?.id ?? "") ? <MemberCreateDialog
+        key={`member-create:${selectedUser?.id}`} closing={memberCreatePresence.closing} onClose={() => setMemberCreateOpen(false)} onDeleted={username => {
+          setLeaderboard(current => {
+            if (!current) return current;
+            const next = { ...current,
+              currentCycle: { ...current.currentCycle, users: current.currentCycle.users.filter(user => user.userId !== username) },
+              lifetime: { ...current.lifetime, users: current.lifetime.users.filter(user => user.userId !== username) } };
+            try { window.localStorage.setItem(`codex.v2.leaderboard.${getApiUserId()}`, JSON.stringify(next)); } catch { /* Server filtering remains authoritative. */ }
+            return next;
+          });
+        }} /> : null}
+
       {trackedQuotaPresence.present ? (
         <div className={`modalBackdrop uiExitLayer${trackedQuotaPresence.closing ? " uiClosing" : ""}`} role="presentation" aria-hidden={trackedQuotaPresence.closing} inert={trackedQuotaPresence.closing} onMouseDown={(event) => {
           if (event.target === event.currentTarget) setTrackedQuotaOpen(false);
         }}>
-          <section className="settingsDialog trackedQuotaDialog" role="dialog" aria-modal="true" aria-label="个人额度占用">
+          <section className="settingsDialog trackedQuotaDialog" role="dialog" aria-modal="true" aria-label="lzc 额度占用">
             <div className="dialogHeader">
               <div>
-                <h2>个人额度占用</h2>
+                <h2>lzc 额度占用</h2>
                 <p>各账号分别统计，并按自然日合计。</p>
               </div>
               <button className="iconButton" type="button" onClick={() => setTrackedQuotaOpen(false)} title="关闭">
@@ -12856,7 +13290,7 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
               ? <div className="emptyState">正在核对各账号的会话记录…</div>
               : trackedQuotaUsage
                 ? <TrackedQuotaDetails usage={trackedQuotaUsage} />
-                : <div className="emptyState">暂未读取到个人用量。</div>}
+                : <div className="emptyState">暂未读取到 lzc 用量。</div>}
             <div className="dialogActions">
               <span className="trackedQuotaUpdated">{trackedQuotaUsage ? `更新于 ${new Date(trackedQuotaUsage.updatedAt).toLocaleString()}` : ""}</span>
               <button className="iconTextButton" type="button" onClick={() => setTrackedQuotaOpen(false)}>关闭</button>
@@ -13052,7 +13486,7 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
             </header>
             <div className="settingsBody">
               <div className="settingsGrid">
-                <label>
+                <label className="deviceSshAddress">
                   <span>设备 SSH 地址</span>
                   <input
                     value={localSendSettings.sshHost}
@@ -13060,7 +13494,7 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
                     placeholder={detectedClientHost || "自动识别本机 ZeroTier IP"}
                   />
                 </label>
-                <label>
+                <label className="deviceSshPort">
                   <span>SSH 端口</span>
                   <input
                     type="number"
@@ -13086,15 +13520,15 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
                     placeholder="Downloads（远端 SSH 用户的 ~/Downloads）"
                   />
                 </label>
-                <label className="settingsWide">
-                  <span>服务器私钥路径（可选）</span>
+                <label>
+                  <span title="服务器私钥路径（可选）">私钥路径（可选）</span>
                   <input
                     value={localSendSettings.identityFile}
                     onChange={(event) => updateLocalSendSetting("identityFile", event.target.value)}
                     placeholder="例如 ~/.ssh/id_ed25519；不填则使用默认 SSH 配置"
                   />
                 </label>
-                <label className="settingsWide">
+                <label>
                   <span>临时中转目录</span>
                   <input
                     value={localSendSettings.outputPath}
@@ -13115,20 +13549,21 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
               <div className="settingsExportBox">
                 <strong>对话记录导出</strong>
                 <div className="settingsExportControls">
-                  <select aria-label="导出格式" value={exportFormat} onChange={(event) => setExportFormat(event.target.value as ThreadExportFormat)}>
-                    <option value="markdown">Markdown</option>
-                    <option value="json">JSON</option>
-                  </select>
                   <label className="inlineCheckbox">
                     <input type="checkbox" checked={exportSendLocal} onChange={(event) => setExportSendLocal(event.target.checked)} />
                     <span>同时发送到当前设备</span>
                   </label>
+                  <select aria-label="导出格式" value={exportFormat} onChange={(event) => setExportFormat(event.target.value as ThreadExportFormat)}>
+                    <option value="markdown">Markdown</option>
+                    <option value="json">JSON</option>
+                  </select>
                   <button className="iconTextButton" type="button" onClick={() => void exportCurrentThread()} disabled={!selectedThread || exportingThread}>
                     {exportingThread ? "导出中" : "导出当前会话"}
                   </button>
                 </div>
               </div>
-              <div className="dialogActions">
+            </div>
+            <footer className="dialogActions">
                 {detectedClientHost || localSendSettings.sshHost ? (
                   <button className="iconTextButton" type="button" onClick={() => void applySuggestedLocalSendSettings()} disabled={settingsSaving || settingsTesting}>
                     {settingsTesting ? "测试中" : "自动填写并测试"}
@@ -13143,8 +13578,7 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
                 <button className="iconTextButton primary" type="button" onClick={() => void saveLocalSendSettings()} disabled={settingsSaving || settingsTesting}>
                   {settingsSaving ? "保存中" : "保存设置"}
                 </button>
-              </div>
-            </div>
+            </footer>
           </section>
         </div>
       ) : null}
@@ -13167,6 +13601,11 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
         )}
 
         <div className="threadNoticeStack">
+        {users.length === 1 ? <SharedQuotaWarning key={users[0]!.id} userId={users[0]!.id} /> : null}
+        {selectedThread?.id && selectedProject?.id ? (
+          <ThreadBranchNotice key={`${selectedUserId}:${selectedProject.id}:${selectedThread.id}`}
+            projectId={selectedProject.id} sourceThreadId={selectedThread.id} onOpen={selectThread} />
+        ) : null}
         {error ? (
           <div className="errorBanner" role="alert">
             <span className="errorBannerMessage">{error}</span>
@@ -13521,11 +13960,19 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
               }}
             >
               <div className={`v2AccountMenu${accountMenuPresence.closing ? " uiClosing" : ""}`} hidden={!accountMenuPresence.present} aria-hidden={!accountMenuOpen} inert={!accountMenuOpen}>
+                <MemberCreateButton userId={selectedUser?.id ?? ""} open={memberCreateOpen} onClick={() => { setAccountMenuOpen(false); setMemberCreateOpen(true); }} />
+                <AdminDiagnosticsButton userId={selectedUser?.id ?? ""} onClick={() => { setAccountMenuOpen(false); setAdminDiagnosticsOpen(true); }} />
+                {reclaudeUsage ? <button type="button" data-mobile-sidebar-dismiss="true" onClick={() => { setAccountMenuOpen(false); setReclaudeAuthTarget({orgId:isReclaudeModel(selectedModelProfile.model) ? selectedModelProfile.model.split("@")[1] : undefined}); }}>
+                  <span className="v2MenuIcon"><Settings2 size={14} /></span><span>管理 ReClaude 组织</span>
+                </button> : null}
                 <button type="button" data-mobile-sidebar-dismiss="true" onClick={() => { setAccountMenuOpen(false); setPushError(""); setPushTestStatus(""); setNotificationSettingsOpen(true); }}>
                   <span className="v2MenuIcon"><NotificationBell size={14} /></span><span>任务通知</span>
                 </button>
                 <button type="button" data-mobile-sidebar-dismiss="true" onClick={() => { setAccountMenuOpen(false); window.dispatchEvent(new Event("codex:open-pets")); }}>
-                  <span className="v2MenuIcon"><PanelMore size={14} /></span><span>我的宠物</span>
+                  <span className="v2MenuIcon"><svg width={14} height={14} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="5.5" cy="10" r="1.8" /><circle cx="9.5" cy="5.5" r="1.8" /><circle cx="14.5" cy="5.5" r="1.8" /><circle cx="18.5" cy="10" r="1.8" /><path d="M12 11.5c-2.6 0-5 2.7-5 5.2 0 1.6 1.2 2.6 2.7 2.6 1 0 1.5-.5 2.3-.5s1.3.5 2.3.5c1.5 0 2.7-1 2.7-2.6 0-2.5-2.4-5.2-5-5.2Z" /></svg></span><span>我的宠物</span>
+                </button>
+                <button type="button" data-mobile-sidebar-dismiss="true" onClick={() => window.location.assign("/change-password")}>
+                  <span className="v2MenuIcon"><svg width={14} height={14} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z" /><circle cx="16.5" cy="7.5" r=".5" fill="currentColor" /></svg></span><span>修改密码</span>
                 </button>
                 <button className="accountMenuLogout" type="button" data-mobile-sidebar-dismiss="true" onClick={() => window.location.assign("/__v2_logout")}>
                   <span className="v2MenuIcon"><AccountLogout size={14} /></span><span>退出登录</span>
@@ -13830,12 +14277,13 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
                       {temporaryLiveTimeline.map((entry) => entry.kind === "reasoning"
                         ? (entry.text.trim() ? <article className="messageItem kind-reasoning type-reasoning live" key={`temporary-live:${entry.id}`}><ReasoningMessage text={entry.text} projectId={temporaryAsk.projectId} onOpenFileLink={openFilePreview} /></article> : null)
                         : entry.kind === "agent"
-                        ? (stripInterruptArtifacts(entry.text) ? (
+                        ? (entry.streamState !== "superseded" && agentMessageDisplay(entry.phase, entry.text, !entry.completed) === "body" && stripInterruptArtifacts(entry.text) ? (
                           <article className="messageItem kind-agent type-agentMessage live temporaryAskAgent" key={`temporary-live:${entry.id}`}>
                             <div className="messageMeta">Codex · agentMessage</div>
-                            <LiveAgentStreamMessage text={stripInterruptArtifacts(entry.text)} projectId={temporaryAsk.projectId} onOpenFileLink={openFilePreview} />
+                            <LiveAgentStreamMessage text={stripInterruptArtifacts(entry.text)} liveKey={liveSegmentKey(entry.id)} projectId={temporaryAsk.projectId} onOpenFileLink={openFilePreview} />
                           </article>
                         ) : null)
+                        : isAsyncUserNotice({ tool: entry.tool }) ? renderAsyncUserNotice({ input: entry.input }, `temporary-notice:${entry.id}`, temporaryAsk.projectId)
                         : parseAgentOperation({ id: entry.id, type: "toolCall", tool: entry.tool, input: entry.input, aggregatedOutput: entry.output, collaboration: entry.collaboration, completed: entry.completed }) ? <SubagentToolCard key={`temporary-live:${entry.id}`} item={{ id: entry.id, type: "toolCall", tool: entry.tool, input: entry.input, aggregatedOutput: entry.output, collaboration: entry.collaboration, completed: entry.completed }} /> : (
                           <article className="messageItem kind-tool type-toolCall live temporaryAskTool" key={`temporary-live:${entry.id}`}>
                             <div className="messageMeta">{entry.completed ? "工具输出" : "调用工具"} · {entry.tool}</div>
@@ -13917,6 +14365,10 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
                 ), document.body) : null}
                 {displayedConversationTurns.map((turn) => (
                   <DeferredConversationTurn key={`turn:${turn.id}`} data-turn-id={turn.id} render={() => {
+                  const liveTurnEntries = liveTimelineByTurn.get(turn.id) ?? [];
+                  const pendingSteers = visiblePendingUserMessages.filter(entry => entry.turnId === turn.id && entry.steerBoundary);
+                  const settledTurn = liveTurnEntries.length === 0 && pendingSteers.length === 0;
+                  const { items: originalItems, agentText: turnAgentText } = (settledTurn ? settledTurnItemsCache.get(turn) : undefined) ?? (() => {
                   const syntheticUserText = turnHasUserItem(turn) ? "" : turnUserText(turn);
                   const syntheticUserItem: ThreadItem | null = syntheticUserText.trim()
                     ? {
@@ -13927,11 +14379,37 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
                       }
                     : null;
                   const historyItems = syntheticUserItem ? [syntheticUserItem, ...(turn.items ?? [])] : turn.items ?? [];
-                  const liveItems = sanitizeTurnItems(liveTimelineItems(liveTimelineByTurn.get(turn.id) ?? []));
+                  const liveItems = sanitizeTurnItems(liveTimelineItems(liveTurnEntries));
                   // Merge identities and chronology before introducing message boundaries.
-                  const pendingSteers = visiblePendingUserMessages.filter(entry => entry.turnId === turn.id && entry.steerBoundary);
                   const mergedItems = mergeTimelineItems(coalesceToolOutputs(historyItems, true), liveItems);
-                  const items = claudeVisibleItems(collapseCodeModeWrappers(coalesceToolOutputs(mergeSteerTimelineItems(mergedItems, pendingSteers.map(entry => entry.steerBoundary!), (item, boundary) => userTextsMatch(itemText(item), boundary.submittedText ?? boundary.text))))).map(presentClaudeCommandReceipt);
+                  const originalItems = claudeVisibleItems(collapseCodeModeWrappers(coalesceToolOutputs(mergeSteerTimelineItems(mergedItems, pendingSteers.map(entry => entry.steerBoundary!), (item, boundary) => userTextsMatch(itemText(item), boundary.submittedText ?? boundary.text))))).filter(item => !isInternalRuntimeUserMessage(item)).map(presentClaudeCommandReceipt);
+                  const turnAgentText = originalItems
+                    .filter((item) => itemKind(item) === "agent")
+                    .map((item) => stripInterruptArtifacts(itemText(item)).trim())
+                    .filter(Boolean)
+                    .join("\n\n");
+                  const derived = { items: originalItems, agentText: turnAgentText };
+                  if (settledTurn) settledTurnItemsCache.set(turn, derived);
+                  return derived;
+                  })();
+                  const normalizedTurnStatus = normalizedToken(turn.status);
+                  const turnHasTerminalStatus = Boolean(turn.completedAt)
+                    || ["completed", "succeeded", "failed", "interrupted", "cancelled", "canceled", "aborted"]
+                      .some((status) => normalizedTurnStatus.includes(status));
+                  const liveDiff = liveTurnDiffs[turn.id];
+                  const turnChanges = turnFileChanges(turn, liveDiff);
+                  const showFileSummary = Boolean(turnAgentText && turnHasTerminalStatus && turnChanges.length);
+                  const showLiveDiff = !showFileSummary && Boolean(liveDiff?.trim()) && !originalItems.some(item =>
+                    Array.isArray(item.changes) && item.changes.some(change => isRecord(change) && typeof change.diff === "string" && change.diff));
+                  const items = showLiveDiff
+                    ? placeTurnFileChangeEntry(originalItems, {
+                        id: `turn-diff:${turn.id}`,
+                        type: "fileChange",
+                        changes: changesFromUnifiedDiff(liveDiff),
+                      },
+                      item => itemKind(item) === "tool" && !isAsyncUserNotice(item) && (item.historicalImport === true || (!isQuestionToolName(item.tool) && !parseQuestionToolItem(item))),
+                      item => itemKind(item) === "user")
+                    : originalItems;
                   const hasAgentAnswerFromIndex = new Array<boolean>(items.length + 1).fill(false);
                   for (let index = items.length - 1; index >= 0; index -= 1) {
                     const item = items[index];
@@ -13952,6 +14430,10 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
                       renderedHistoryItems.push(thinkingNode);
                       thinkingInserted = true;
                     }
+                  }
+                  if (thinkingNode && latestUserItemIndex < 0 && !thinkingInserted) {
+                    renderedHistoryItems.push(thinkingNode);
+                    thinkingInserted = true;
                   }
                   const pendingToolGroup: ThreadItem[] = [];
                   const flushToolGroup = (indexBase: number, answerAlreadyStarting = false) => {
@@ -13996,6 +14478,11 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
                   };
                   let toolGroupIndex = 0;
                   for (const [itemIndex, item] of items.entries()) {
+                    if (isAsyncUserNotice(item)) {
+                      toolGroupIndex = flushToolGroup(toolGroupIndex, hasAgentAnswerFromIndex[itemIndex]);
+                      renderedHistoryItems.push(renderAsyncUserNotice(item, `${turn.id}-notice-${item.id}`, selectedProject?.id));
+                      continue;
+                    }
                     const kind = itemKind(item);
                     // Item-start reserves chronology even when the provider
                     // sends no public summary. An invisible reservation must
@@ -14059,26 +14546,8 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
                       thinkingInserted = true;
                     }
                   }
-                  const turnAgentText = items
-                    .filter((item) => itemKind(item) === "agent")
-                    .map((item) => stripInterruptArtifacts(itemText(item)).trim())
-                    .filter(Boolean)
-                    .join("\n\n");
-                  const normalizedTurnStatus = normalizedToken(turn.status);
-                  const turnHasTerminalStatus = Boolean(turn.completedAt)
-                    || ["completed", "succeeded", "failed", "interrupted", "cancelled", "canceled", "aborted"]
-                      .some((status) => normalizedTurnStatus.includes(status));
-                  const turnChanges = turnFileChanges(turn, liveTurnDiffs[turn.id]);
                   const lastAnswerItem = items.filter((item) => itemKind(item) === "agent" && stripInterruptArtifacts(itemText(item)).trim()).at(-1);
                   const answerSentTime = lastAnswerItem ? messageSentTime(lastAnswerItem, turn, "agent") : null;
-                  const turnChangeCard = turnAgentText && turnHasTerminalStatus && turnChanges.length
-                    ? <TurnFileChangesCard
-                        key={`${turn.id}-file-changes`}
-                        changes={turnChanges}
-                        onReview={() => openDiffReview(turnChanges, "本轮文件变更", turn.id, `turn-changes:${turn.id}`)}
-                        onFile={(path) => openDiffReview(turnChanges, "本轮文件变更", turn.id, `turn-changes:${turn.id}`, selectedThread?.id, path)}
-                      />
-                    : null;
                   const turnCopyAction = turnAgentText
                     && turnHasTerminalStatus
                     && selectedActiveTurnId !== turn.id
@@ -14099,17 +14568,18 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
                     : [];
 
                   flushToolGroup(toolGroupIndex);
-                  if (thinkingNode && !thinkingInserted) renderedHistoryItems.push(thinkingNode);
+                  if (showFileSummary) {
+                    const summaryId = `turn-changes:${turn.id}`;
+                    renderedHistoryItems.push(<TurnFileChangesCard key={summaryId} changes={turnChanges}
+                      onReview={() => openDiffReview(turnChanges, "本轮文件变更", turn.id, summaryId)}
+                      onFile={file => openDiffReview(turnChanges, "本轮文件变更", turn.id, summaryId, selectedThread?.id, file)} />);
+                  }
                   const renderedHistoryTurnItems = renderedHistoryItems.flatMap((item) => (item ? [item] : []));
                   return (
                     <section className={`conversationTurnRow${turn.id === topAnchoredTurnId ? " topAnchoredTurn" : ""}${turn.id === editingPromptDraft?.turnId ? " editingOriginalTurn" : ""}${departingTurnIds.has(turn.id) ? " departingTurn" : ""}`} data-turn-id={turn.id} key={`turn:${turn.id}`}>
                       {[
                         ...renderedHistoryTurnItems,
-                        ...(liveTurnDiffs[turn.id] && !turnChangeCard && !items.some((item) => Array.isArray(item.changes) && item.changes.some((change) => isRecord(change) && typeof change.diff === "string" && change.diff))
-                          ? [<article className="messageItem kind-tool liveTurnDiff" key={`${turn.id}-diff`}><div className="messageMeta">本轮文件变更 · diff</div><button className="openDiffReviewButton" type="button" onClick={() => openDiffReview(changesFromUnifiedDiff(liveTurnDiffs[turn.id]), "本轮文件变更", turn.id, `turn-diff:${turn.id}`)}><FileText size={14} /> 在右侧查看变更</button></article>]
-                          : []),
                         ...(conversationLocalMessageLayout.byTurn.get(turn.id) ?? []).map(renderLocalMessage),
-                        ...(turnChangeCard ? [turnChangeCard] : []),
                         ...turnCopyAction,
                       ]}
                     </section>
@@ -14434,6 +14904,7 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
         </div>
       ) : null}
       <SelectionAskAction ref={selectionAskActionRef} scope={`${selectedUserId}:${selectedThread?.id ?? ""}`} onAsk={openTemporaryAsk} />
+      {confirmationDialog}
       <PetBuddy key={selectedUserId} status={Object.values(pendingApprovals).some((request) => request.params.threadId === selectedThread?.id) ? "needsInput" : selectedActiveTurnId ? "running" : selectedThread?.turns?.at(-1)?.status && /fail|error/i.test(statusText(selectedThread.turns.at(-1)?.status)) ? "failed" : selectedThread?.turns?.at(-1)?.status && /complete|success|review/i.test(statusText(selectedThread.turns.at(-1)?.status)) ? "complete" : "idle"} />
     </main>
     </HostResourceProvider>

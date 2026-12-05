@@ -29,7 +29,7 @@ it.each([[false, false, false], [true, false, false], [true, true, false], [fals
       const payload = options.headers.cookie.split("=")[1].split(".")[0];
       this.user = JSON.parse(Buffer.from(payload, "base64url").toString()).u;
       queueMicrotask(() => this.emit("message", JSON.stringify({ type: "hello", data: { liveState: { activeTurns:
-        restarted ? [] : this.user === "qa-user" ? (protectedBusy ? [{ threadId: protectedThread, turnId: turnIds[protectedThread], status: "running" }] : []) : (!otherBusy ? [] : [{ threadId: otherThread, turnId: turnIds[otherThread], status: "running" }])
+        restarted ? [] : this.user === "gyj" ? (protectedBusy ? [{ threadId: protectedThread, turnId: turnIds[protectedThread], status: "running" }] : []) : (!otherBusy ? [] : [{ threadId: otherThread, turnId: turnIds[otherThread], status: "running" }])
       } } })));
     }
     close() {}
@@ -48,9 +48,9 @@ it.each([[false, false, false], [true, false, false], [true, true, false], [fals
           if (sql.includes("thread_recovery_state")) return restarted
             ? { state_json: JSON.stringify({ error: { code: "backend_restarted" }, interruption: { turnId: turnIds[threadId], source: "backend" } }) }
             : undefined;
-          return sql.includes("SELECT user_id") ? { user_id: threadId === protectedThread ? "qa-user" : "other" } : { project_id: "fixture-project" };
+          return sql.includes("SELECT user_id") ? { user_id: threadId === protectedThread ? "gyj" : "other" } : { project_id: "fixture-project" };
         },
-        all: () => [{ id: "qa-user" }, { id: "other" }]
+        all: () => [{ id: "gyj" }, { id: "other" }]
       };
     }
     close() { complete(); }
@@ -68,6 +68,8 @@ it.each([[false, false, false], [true, false, false], [true, true, false], [fals
     if (name === "node:sqlite") return { DatabaseSync: FakeDB };
     if (name === "node:module") return { createRequire: () => () => FakeSocket };
     if (name === "./deployment-resume-policy.cjs") return createRequire(script)(name);
+    // The script hands itself to an independent systemd service when needed; the fixture already is one.
+    if (name === "./restart-account-pool-guard.cjs") return { ensureIndependentSystemdService: () => false };
     if (name === "./preserve-auth-failures.cjs") return {
       captureAuthFailures: () => new Map(),
       persistAuthFailures: () => { expect(stopped).toBe(true); expect(restarted).toBe(false); return 0; }
@@ -83,7 +85,7 @@ it.each([[false, false, false], [true, false, false], [true, true, false], [fals
     throw new Error(`Unexpected dependency ${name}`);
   };
   vm.runInNewContext(fs.readFileSync(script, "utf8"), {
-    require: mockedRequire, __dirname: path.dirname(script), Buffer, Date,
+    require: mockedRequire, __dirname: path.dirname(script), __filename: script, Buffer, Date,
     setTimeout, clearTimeout, process: { argv: ["node", script, "--after-thread", protectedThread, ...(allIdle ? ["--all-idle"] : []), ...(immediate ? ["--now", "--resume-current"] : [])], env: {} },
     console: { log: (line: string) => events.push(line), error: (line: string) => { if (lateRace) failure = line; else throw new Error(line); } }
   });

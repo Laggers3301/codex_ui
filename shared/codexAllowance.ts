@@ -6,6 +6,19 @@ function snapshot(value: unknown): Record<string, unknown> {
   return root.rateLimits ? record(root.rateLimits) : root;
 }
 
+/** Plus entitlements remain available to the individual account, not the pool total. */
+export function isCodexPlusQuota(quota?: {
+  account?: { planType?: string | null } | null;
+  rateLimits?: { planType?: string | null } | null;
+  errors?: string[];
+} | null): boolean {
+  const accountPlan = quota?.account?.planType;
+  const quotaPlan = quota?.rateLimits?.planType;
+  const stale = quota?.errors?.some(error => error.startsWith("rateLimits:"));
+  const plan = stale ? accountPlan ?? quotaPlan : quotaPlan ?? accountPlan;
+  return plan?.trim().toLowerCase() === "plus";
+}
+
 /** Either subscription window can prevent a request, even with 5h quota left. */
 export function codexRemainingPercent(value: unknown): number {
   const limits = snapshot(value);

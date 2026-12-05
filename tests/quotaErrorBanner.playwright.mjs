@@ -5,8 +5,8 @@ import {createHmac} from 'node:crypto';
 // Production static assets only. Every API and WebSocket is a private fixture.
 const origin=process.env.QA_ORIGIN??'http://127.0.0.1:4574';
 if(process.env.QA_FIXTURE_AUTH==='1'&&process.env.QA_QUOTA_FROM_API==='1')throw new Error('Fixture credentials cannot verify production quota');
-const secret=process.env.QA_FIXTURE_AUTH==='1'?'fixture-only-session-secret':(await fs.readFile(new URL('../../data/auth/session-secret',import.meta.url),'utf8')).trim();
-const payload=Buffer.from(JSON.stringify({u:'qa-user',exp:Date.now()+300000})).toString('base64url');
+const secret=process.env.QA_FIXTURE_AUTH==='1'?'fixture-only-session-secret':(await fs.readFile(new URL('../data/auth/session-secret',import.meta.url),'utf8')).trim();
+const payload=Buffer.from(JSON.stringify({u:'gyj',exp:Date.now()+300000})).toString('base64url');
 const cookie=payload+'.'+createHmac('sha256',secret).update(payload).digest('base64url');
 let liveQuota=null;
 if(process.env.QA_QUOTA_FROM_API==='1'){

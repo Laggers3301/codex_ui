@@ -19,10 +19,24 @@
   --mobile-ui-body:16px; --mobile-ui-label:14px; --mobile-ui-meta:12px;
   --mobile-ui-hit:44px; --mobile-ui-gap:8px; --mobile-ui-radius:24px;
   --mobile-pill-fill:color-mix(in srgb,var(--ui-surface-raised) 90%,transparent);
-  position:fixed; inset:var(--mobile-ui-top,0px) 0 auto; width:100%; height:var(--mobile-ui-height,100dvh);
-  max-height:var(--mobile-ui-height,100dvh); display:flex; overflow:hidden; min-width:0;
+  position:fixed; inset:0; width:100%; height:100%;
+  max-height:none; display:flex; overflow:hidden; min-width:0;
   background:var(--bg); color:var(--ui-content);
 }
+/* Match the document paint bounds to the installed shell. On iOS, a
+   percentage-height document can leave a strip clipped below fixed content. */
+:root[data-mobile-shell][data-mobile-standalone] {--mobile-standalone-height:100vh;}
+@supports (height:100lvh) {
+  :root[data-mobile-shell][data-mobile-standalone] {--mobile-standalone-height:100lvh;}
+}
+:root[data-mobile-shell][data-mobile-standalone],
+:root[data-mobile-shell][data-mobile-standalone] :is(body,#root) {
+  height:var(--mobile-standalone-height)!important;
+}
+:root[data-mobile-shell][data-mobile-standalone] :is(body,#root,.mobileChatShell) {inset:0 0 auto;}
+:root[data-mobile-shell][data-mobile-standalone] .mobileChatShell {height:var(--mobile-standalone-height); }
+.mobileChatShell[data-mobile-keyboard] .mobileUiConversationContent {margin-bottom:var(--mobile-ui-bottom,0px);}
+.mobileChatShell[data-mobile-keyboard] .mobileComposerDock {padding-bottom:8px;}
 .mobileChatShell>.sidebar,.mobileChatShell>.panelResizeHandle {display:none;}
 .mobileChatShell>.threadColumn {display:flex;flex:1;flex-direction:column;min-width:0;min-height:0;width:100%;height:100%;overflow:hidden;}
 .mobileChatShell .workspace {display:flex;flex:1;min-width:0;min-height:0;overflow:hidden;}
@@ -52,6 +66,11 @@
 .mobileUiHeader>button:active,.mobileUiPlus:active {background:var(--ui-hover);}
 .mobileUiHeader button:focus-visible,.mobileUiSheet button:focus-visible,.mobileUiComposerSurface button:focus-visible {outline:2px solid var(--ui-content-muted);outline-offset:2px;}
 .mobileUiSheet {position:fixed;inset:auto 0 0;box-sizing:border-box;width:100%;max-width:100%;max-height:85dvh;margin:0;padding:8px 16px calc(20px + env(safe-area-inset-bottom,0px));border:0;border-radius:24px 24px 0 0;background:var(--ui-surface);color:var(--ui-content);overflow:auto;overscroll-behavior:contain;font-family:var(--pool-ui-font);}
+/* The sheet is portaled to body and does not inherit the shell's bottom edge. */
+:root[data-mobile-shell][data-mobile-standalone] .mobileUiSheet {
+  inset:calc(var(--mobile-standalone-height) - var(--mobile-standalone-keyboard,0px)) 0 auto;
+  translate:0 -100%;
+}
 .mobileUiSheet {opacity:1;transform:none;transition:opacity .18s ease,transform .2s cubic-bezier(.22,1,.36,1),display .2s allow-discrete,overlay .2s allow-discrete;}
 .mobileUiSheet:not([open]) {display:none;opacity:0;transform:translateY(20px);}
 .mobileUiSheet::backdrop {background:#0006;opacity:1;transition:opacity .18s ease,display .2s allow-discrete,overlay .2s allow-discrete;}
@@ -86,7 +105,7 @@
 .mobileUiHeaderOptions .topbarGlassControl::before,.mobileUiHeaderOptions .topbarGlassControl::after {display:none;}
 .mobileUiHeaderOptions :is(.composerGlassAnchor,[class$="OriginalLayer"]) {display:none;}
 .mobileUiHeaderOptions .quotaPopover {position:absolute;top:calc(100% + 8px);left:0;right:0;z-index:2;box-sizing:border-box;width:auto;max-width:none;max-height:calc(var(--mobile-ui-height,100dvh) - 150px);overflow:auto;overscroll-behavior:contain;margin:0;padding:12px;border:0!important;border-radius:20px!important;background:color-mix(in srgb,var(--ui-surface) 95%,transparent)!important;color:var(--ui-content);box-shadow:0 18px 48px #0005,inset 0 0 0 1px var(--ui-divider)!important;-webkit-backdrop-filter:blur(24px) saturate(1.2);backdrop-filter:blur(24px) saturate(1.2);}
-.mobileComposerDock {position:absolute;left:0;right:0;bottom:0;z-index:4;box-sizing:border-box;min-width:0;margin:0;padding:6px 10px calc(8px + env(safe-area-inset-bottom,0px));pointer-events:none;}
+.mobileComposerDock {position:absolute;left:0;right:0;bottom:var(--mobile-ui-bottom,0px);z-index:4;box-sizing:border-box;min-width:0;margin:0;padding:6px 10px calc(8px + env(safe-area-inset-bottom,0px));pointer-events:none;}
 .mobileComposerDock>* {pointer-events:auto;}
 /* The transcript scrolls under the dock and fades/blurs into it, mirroring the
    header strip, instead of ending at a hard solid edge. */

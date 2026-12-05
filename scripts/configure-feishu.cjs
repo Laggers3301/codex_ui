@@ -15,7 +15,7 @@ async function main() {
   const appId = await ask('App ID: ');
   process.stdout.write('App Secret（隐藏输入）: '); masked = true;
   const appSecret = await ask(''); masked = false; process.stdout.write('\n');
-  const redirectUri = (await ask('回调地址 [https://codex.example.com/api/feishu/callback]: ')) || 'https://codex.example.com/api/feishu/callback';
+  const redirectUri = (await ask('回调地址 [https://codex2.bgdexp.top/api/feishu/callback]: ')) || 'https://codex2.bgdexp.top/api/feishu/callback';
   const scopes = (await ask('已批准的 OAuth 权限范围（空格分隔；回车先启用文档）: ')) || 'offline_access docx:document docx:document:readonly contact:user.base:readonly';
   const botMessagingEnabled = (await ask('启用机器人群消息？需已开启机器人、批准消息权限并加到目标群 [y/N]: ')).toLowerCase() === 'y';
   if (!/^cli_[A-Za-z0-9_-]+$/.test(appId) || !appSecret || new URL(redirectUri).protocol !== 'https:' || /[\r\n]/.test(scopes)) throw new Error('应用配置格式不正确，未保存。');

@@ -150,7 +150,7 @@ export class TurnRetryQueue {
   async drain() {
     if (this.draining) return; this.draining = true;
     try {
-      for (const state of this.store.listTurnRecoveryStates()) {
+      for (const state of this.store.listWaitingTurnRecoveryStates()) {
         if (state.job?.status !== "waiting" || (state.job.nextRetryAt ?? Infinity) > Date.now() || this.options.busy(state.threadId)) continue;
         const owner = this.store.getThreadOwner(state.threadId);
         if (!owner || owner.userId !== state.userId || this.store.isThreadArchivedLocal(state.threadId, state.userId) || owner.updatedAt !== state.job.ownerRevision) { this.cancel(state.userId, state.threadId); continue; }

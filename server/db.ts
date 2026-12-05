@@ -9,6 +9,8 @@ import type { CreateProjectInput, LocalSendSettings, Project, ReasoningEffort, U
 import type { TurnRecoveryState } from "./turnRetry.js";
 import { SideChatStore } from "./sideChats.js";
 import { SessionCommunicationStore } from "./sessionCommunication.js";
+import type { ThreadContextConfig, ThreadContextPin, ThreadContextProfile, ThreadContextScope } from "../shared/apiTypes.js";
+export type { ThreadContextConfig, ThreadContextPin, ThreadContextProfile, ThreadContextScope } from "../shared/apiTypes.js";
 
 export const ADMIN_USER_ID = "admin";
 export const DEFAULT_USER_ID = ADMIN_USER_ID;
@@ -109,24 +111,6 @@ export interface ThreadPresentation {
   displayName: string | null;
   /** Conversation speed tier; null means Standard. */
   serviceTier: "fast" | "ultrafast" | null;
-}
-
-export interface ThreadContextPin {
-  threadId: string;
-  text: string;
-  updatedAt: string | null;
-}
-
-export type ThreadContextProfile = "default" | "balanced" | "long" | "maximum" | "custom";
-export type ThreadContextScope = "total" | "body_after_prefix";
-
-export interface ThreadContextConfig {
-  threadId: string;
-  profile: ThreadContextProfile;
-  contextWindow: number | null;
-  compactTokenLimit: number | null;
-  scope: ThreadContextScope;
-  updatedAt: string | null;
 }
 
 export interface UnusedThread {
@@ -273,6 +257,11 @@ export class ProjectStore {
       endpoint TEXT PRIMARY KEY, user_id TEXT NOT NULL, subscription_json TEXT NOT NULL,
       updated_at TEXT NOT NULL
     )`);
+    this.db.exec(`CREATE TABLE IF NOT EXISTS thread_branch_notices (
+      source_thread_id TEXT NOT NULL, user_id TEXT NOT NULL, project_id TEXT NOT NULL,
+      target_thread_id TEXT NOT NULL, target_account TEXT NOT NULL, dismissed_at TEXT,
+      PRIMARY KEY (source_thread_id, user_id)
+    )`);
     this.db.exec(`CREATE TABLE IF NOT EXISTS thread_execution_settings (
       thread_id TEXT PRIMARY KEY, user_id TEXT NOT NULL,
       sandbox_mode TEXT NOT NULL, approval_policy TEXT NOT NULL, updated_at TEXT NOT NULL
@@ -313,6 +302,26 @@ export class ProjectStore {
   answeredQuestionItemIds(threadId: string, userId: string): string[] {
     return (this.db.prepare("SELECT item_id FROM question_answers WHERE thread_id = ? AND user_id = ?")
       .all(threadId, userId) as { item_id: string }[]).map(row => row.item_id);
+  }
+
+  getThreadBranchNotice(userId: string, projectId: string, threadId: string, includeDismissed = false) {
+    return this.db.prepare(`
+      SELECT notice.target_thread_id AS threadId, notice.target_account AS account
+      FROM thread_branch_notices notice
+      JOIN thread_owners source ON source.thread_id=notice.source_thread_id
+        AND source.user_id=notice.user_id AND source.project_id=notice.project_id
+      JOIN thread_owners target ON target.thread_id=notice.target_thread_id
+        AND target.user_id=notice.user_id AND target.project_id=notice.project_id
+      WHERE notice.user_id=? AND notice.project_id=? AND notice.source_thread_id=?
+        AND (notice.dismissed_at IS NULL OR ? = 1)
+    `).get(userId, projectId, threadId, includeDismissed ? 1 : 0) as { threadId: string; account: string } | undefined;
+  }
+
+  dismissThreadBranchNotice(userId: string, projectId: string, threadId: string): void {
+    this.db.prepare(`
+      UPDATE thread_branch_notices SET dismissed_at=?
+      WHERE user_id=? AND project_id=? AND source_thread_id=? AND dismissed_at IS NULL
+    `).run(new Date().toISOString(), userId, projectId, threadId);
   }
 
   getThreadExecutionSettings(threadId: string, userId: string): { sandbox: Project["defaultSandbox"]; approvalPolicy: Project["defaultApprovalPolicy"] } | null {
@@ -733,6 +742,15 @@ export class ProjectStore {
     const rows = this.db.prepare(`SELECT s.state_json FROM thread_recovery_state s
       JOIN thread_owners o ON o.thread_id=s.thread_id AND o.user_id=s.user_id
       WHERE (? IS NULL OR s.user_id=?)`).all(userId ?? null, userId ?? null) as Array<{ state_json: string }>;
+    return rows.map(row => JSON.parse(row.state_json) as TurnRecoveryState);
+  }
+
+  /** Only rows the 2.5 s retry drain can act on. Parsing every recovery row (~1.3k rows, 1.6 MB JSON)
+   *  on each tick blocked the event loop for 10-14 ms while normally zero rows were waiting. */
+  listWaitingTurnRecoveryStates(): TurnRecoveryState[] {
+    const rows = this.db.prepare(`SELECT s.state_json FROM thread_recovery_state s
+      JOIN thread_owners o ON o.thread_id=s.thread_id AND o.user_id=s.user_id
+      WHERE json_extract(s.state_json, '$.job.status') = 'waiting'`).all() as Array<{ state_json: string }>;
     return rows.map(row => JSON.parse(row.state_json) as TurnRecoveryState);
   }
 

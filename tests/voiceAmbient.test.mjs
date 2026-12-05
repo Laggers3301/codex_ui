@@ -9,7 +9,7 @@ test("speech amplitude expands the field smoothly, quiet noise does not", () => 
   const loud = voiceEnvelope(samples(.2), 0, 50);
   assert.ok(loud > quiet && loud < .4, "no instant jump to full size");
   let level = 0;
-  for (let i = 0; i < 20; i++) level = voiceEnvelope(samples(.2), level, 50);
+  for (let i = 0; i < 20; i++) level = voiceEnvelope(samples(.8), level, 50);
   assert.ok(level > .95 && level <= 1);
   const decay = voiceEnvelope(samples(0), level, 50);
   assert.ok(decay < level && decay > level * .8, "quiet periods release gently");

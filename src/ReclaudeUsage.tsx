@@ -12,24 +12,30 @@ export function useReclaudeUsage(scope: string) {
     setSnapshot({scope:scopeRef.current,data});
   },[]);
   useEffect(()=>{
-    let disposed=false,inFlight=false;const controller=new AbortController();
+    let disposed=false,inFlight=false,lastReadAt=0,hasAccounts=true;const controller=new AbortController();
     revision.current++;
     // Share one reader across the page. The server deduplicates explicitly
     // enabled private native /usage queries and caches them for five minutes.
-    const read=async()=>{
+    // Native /usage is cached server-side for five minutes and Claude turns push
+    // runtime/reclaudeUsage over the socket, so a slow poll is enough.
+    const read=async(force=false)=>{
       if(document.visibilityState==="hidden"||inFlight)return;
-      inFlight=true;const startedAtRevision=revision.current;
+      if(!force&&Date.now()-lastReadAt<15_000)return;
+      inFlight=true;lastReadAt=Date.now();const startedAtRevision=revision.current;
       try {
         const result=await readReclaudeUsage(controller.signal);
+        hasAccounts=Array.isArray(result.data?.accounts)&&result.data.accounts.length>0;
         if(!disposed&&startedAtRevision===revision.current)setSnapshot({scope,data:result.data});
       } catch { /* Keep the last observation; a read failure is not zero usage. */ }
       finally { inFlight=false; }
     };
-    void read();const timer=window.setInterval(()=>void read(),30_000);
-    document.addEventListener("visibilitychange",read);
-    window.addEventListener("focus",read);
-    window.addEventListener("reclaude-authenticated",read);
-    return()=>{disposed=true;controller.abort();clearInterval(timer);document.removeEventListener("visibilitychange",read);window.removeEventListener("focus",read);window.removeEventListener("reclaude-authenticated",read);};
+    const wake=()=>void read();
+    const authenticated=()=>void read(true);
+    void read(true);const timer=window.setInterval(()=>{if(hasAccounts)void read();},120_000);
+    document.addEventListener("visibilitychange",wake);
+    window.addEventListener("focus",wake);
+    window.addEventListener("reclaude-authenticated",authenticated);
+    return()=>{disposed=true;controller.abort();clearInterval(timer);document.removeEventListener("visibilitychange",wake);window.removeEventListener("focus",wake);window.removeEventListener("reclaude-authenticated",authenticated);};
   },[scope]);
   return {status:snapshot?.scope===scope?snapshot.data:null,receive};
 }

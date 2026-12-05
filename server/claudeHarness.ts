@@ -5,7 +5,7 @@ import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 const execute=promisify(execFile);
 export function ownedClaudeFile(file:string,userId:string,cwd:string){
-  const real=fs.realpathSync(file),roots=[fs.realpathSync(cwd),path.resolve('/tmp/codex_remote_uploads',userId)];
+  const real=fs.realpathSync(file),roots=[fs.realpathSync(cwd),path.resolve((()=>{try{return fs.realpathSync('/tmp/codex_remote_uploads')}catch{return '/tmp/codex_remote_uploads'}})(),userId)];
   if(!roots.some(root=>real.startsWith(root+path.sep)))throw Error('附件不在当前用户的工作区或上传目录。');
   return real;
 }

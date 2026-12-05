@@ -14,7 +14,7 @@ process.env.CODEX_WEB_ACCOUNT_POOL_FILE = "";
 process.env.CODEX_WEB_PORT = "0";
 // The public repository is flat; the production host keeps frontend/backend
 // separately. Both layouts must run this isolated fixture without live APIs.
-const serverRoot = new URL(fs.existsSync(new URL('../server/db.ts', import.meta.url)) ? '../server/' : '../../backend/server/', import.meta.url);
+const serverRoot = new URL(fs.existsSync(new URL('../server/db.ts', import.meta.url)) ? '../server/' : '../server/', import.meta.url);
 const [{ ProjectStore }, { registerSideChatRoutes }, { attachSocketServer }, auth, { registerHostResourceRoutes }, { registerSessionCommunicationRoutes }, { registerBrowserRoutes }, { sanitizeMcpServerStatus }, { serverConfig }] = await Promise.all(
   ['db', 'sideChatRoutes', 'socket', 'auth', 'hostResources', 'sessionCommunicationRoutes', 'browserRoutes', 'routes', 'config'].map(name => import(new URL(name + '.js', serverRoot).href))
 );

@@ -1,16 +1,15 @@
 import { useEffect, useState } from "react";
 import type { ProviderQuotaPeriod, ProviderQuotaView } from "../shared/providerQuota";
 import "./providerQuota.css";
-import { cachedProviderQuota, mergeProviderQuotaCache } from "../shared/providerQuotaCache";
+import { mergeProviderQuotaCache } from "../shared/providerQuotaCache";
 import { exhaustedProviderPeriod, providerQuotaRestriction } from "../shared/providerQuota";
 import { providerFailureCopy, type ProviderFailureNotice } from "./providerFailure";
 
 export function loadProviderQuotaCache(userId: string): ProviderQuotaView[] {
-  try {
-    const raw = window.localStorage.getItem(`codex-provider-quota:v1:${userId}`);
-    const cached = raw && raw.length <= 16_384 ? cachedProviderQuota(JSON.parse(raw)) : null;
-    return cached ? [cached] : [];
-  } catch { return []; }
+  // Ark quota is retired from the UI. Old client caches must not resurrect it.
+  try { window.localStorage.removeItem(`codex-provider-quota:v1:${userId}`); }
+  catch { /* Storage may be disabled. */ }
+  return [];
 }
 
 export function useProviderQuotas(userId: string) {
@@ -27,8 +26,6 @@ export function useProviderQuotas(userId: string) {
         if (abort.signal.aborted) return;
         if (Array.isArray(body.data?.items)) {
           setItems(previous => mergeProviderQuotaCache(previous, body.data.items, Boolean(body.data.loading)));
-          const cached = cachedProviderQuota(body.data.items.find((item: ProviderQuotaView) => item.id === "ark"));
-          if (cached) try { window.localStorage.setItem(`codex-provider-quota:v1:${userId}`, JSON.stringify(cached)); } catch { /* Storage may be disabled. */ }
         }
         if (body.data?.loading && ++attempts < 25) timer = window.setTimeout(load, 1500);
         else timer = window.setTimeout(() => { attempts = 0; void load(); }, 60_000);
@@ -55,7 +52,7 @@ export function ProviderQuotaDetails({ item, formatPeriod }: { item: ProviderQuo
   const restriction = providerQuotaRestriction(item);
   const exhausted = exhaustedProviderPeriod(item);
   return <div className="providerQuotaDetails" role="tabpanel" aria-label={`${item.name} quota`}>
-    {restriction ? <p className="providerQuotaRestriction" role="status" title={restriction}>{item.stale ? "缓存 · " : ""}{({session:"五小时",weekly:"每周",monthly:"每月"} as Record<string,string>)[exhausted!.label] ?? "套餐"}额度已耗尽 · 当前不可用</p> : null}
+    {restriction ? <p className="providerQuotaRestriction" role="status" title={restriction}>{({session:"五小时",weekly:"每周",monthly:"每月"} as Record<string,string>)[exhausted!.label] ?? "套餐"}额度已耗尽 · 当前不可用</p> : null}
     <div className="quotaPopoverRows">{item.periods.map(period => <div key={period.label}>
       <span>{({ session: "5h", weekly: "Weekly", monthly: "Monthly" } as Record<string, string>)[period.label] ?? period.label}</span>
       <strong title={formatPeriod(period)}>
@@ -63,26 +60,22 @@ export function ProviderQuotaDetails({ item, formatPeriod }: { item: ProviderQuo
         {period.resetsAt ? <span className="providerQuotaReset">重置 {new Intl.DateTimeFormat("zh-CN",{timeZone:"Asia/Shanghai",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",hourCycle:"h23"}).format(new Date(period.resetsAt))}</span> : null}
       </strong>
     </div>)}
-    {item.updatedAt ? <div className="providerQuotaUpdated"><span>更新时间</span><strong>{item.stale ? "缓存 · " : ""}{new Date(item.updatedAt).toLocaleTimeString("zh-CN", { hour12: false })}</strong></div> : null}
+    {item.updatedAt ? <div className="providerQuotaUpdated"><span>更新时间</span><strong>{new Date(item.updatedAt).toLocaleString("zh-CN", { hour12: false })}</strong></div> : null}
     </div>
     {item.message ? <p>{item.message}</p> : !item.periods.length ? <p>正在读取官方套餐用量…</p> : null}
   </div>;
 }
 
-function ArkFailureSummary({ notice, userId }: { notice: ProviderFailureNotice; userId: string }) {
-  const quotas = useProviderQuotas(userId);
-  const item = quotas.find(q => q.id === "ark");
-  const fresh = item?.updatedAt && Date.now() - Date.parse(item.updatedAt) < 120_000 && item.status === "ready";
-  const restriction = item && fresh ? providerQuotaRestriction(item) : null;
+function ArkFailureSummary({ notice }: { notice: ProviderFailureNotice }) {
   const copy = providerFailureCopy(notice);
-  return <span>{restriction ? `${notice.model}：${restriction}（官方额度查询）` : `${copy.title}：${copy.message}`}</span>;
+  return <span>{`${copy.title}：${copy.message}`}</span>;
 }
 
-export function ProviderFailureSummary({ notice, userId }: { notice: ProviderFailureNotice; userId: string }) {
+export function ProviderFailureSummary({ notice }: { notice: ProviderFailureNotice; userId?: string }) {
   // Only corroborate unknown Ark limits. Never turn an auth/network/model error
   // into quota exhaustion, or infer exhaustion from a stale browser cache.
   if (notice.httpStatusCode === 429 && /^(kimi-|doubao-|glm-|deepseek-|minimax-)/.test(notice.model) && notice.kind === "limit" && notice.limitType !== "rate") {
-    return <ArkFailureSummary notice={notice} userId={userId} />;
+    return <ArkFailureSummary notice={notice} />;
   }
   const copy = providerFailureCopy(notice);
   return <span>{copy.title}：{copy.message}</span>;

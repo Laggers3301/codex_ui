@@ -2,19 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { serverConfig } from "./config.js";
 import { ensureProjectDirectory, PathPolicyError, resolveProjectPath } from "./pathPolicy.js";
-
-export interface DirectoryEntry {
-  name: string;
-  path: string;
-  relativePath: string;
-}
-
-export interface DirectoryListResponse {
-  rootPath: string;
-  currentPath: string;
-  parentPath: string | null;
-  directories: DirectoryEntry[];
-}
+import type { DirectoryEntry, DirectoryListResponse } from "../shared/apiTypes.js";
+export type { DirectoryEntry, DirectoryListResponse } from "../shared/apiTypes.js";
 
 function isInsideRoot(filePath: string, rootPath: string): boolean {
   const relative = path.relative(rootPath, filePath);

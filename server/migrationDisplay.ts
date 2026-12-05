@@ -47,7 +47,7 @@ async function buildDisplay(storage:ClaudeSessionStorage,transfer:Row,read:(befo
   const partial=file+'.partial';
   if(fs.existsSync(partial))fs.unlinkSync(partial);
   const db=new DatabaseSync(partial);fs.chmodSync(partial,0o600);
-  db.exec('CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT);CREATE TABLE items(seq INTEGER PRIMARY KEY,turn_id TEXT,item_id TEXT,header TEXT,body TEXT,bytes INTEGER,UNIQUE(turn_id,item_id));CREATE TABLE mappings(seq INTEGER PRIMARY KEY,last_user INTEGER);');
+  db.exec('CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT);CREATE TABLE items(seq INTEGER PRIMARY KEY,turn_id TEXT,item_id TEXT,header TEXT,body TEXT,bytes INTEGER,UNIQUE(turn_id,item_id));CREATE TABLE mappings(seq INTEGER PRIMARY KEY,last_user INTEGER);CREATE INDEX items_item_id ON items(item_id);');
   const ids=new Map<string,number>(),turns=new Map<string,number>();let lastUser=-1,maxSeq=-1;
   const insertMap=db.prepare('INSERT INTO mappings VALUES(?,?)');
   db.exec('BEGIN');
@@ -120,23 +120,44 @@ function projection(storage:ClaudeSessionStorage,transfer:Row,before:number,limi
   }
   return {turns:[...turns.values()],history:{totalItems:total,returnedItems:selected.length,before,nextBefore:before+selected.length,hasOlder:before+selected.length<total,nextCursor:null}};
 }
-export async function readMigrationDisplay(storage:ClaudeSessionStorage,transfer:Row,summary:Row,before:number,limit:number,nativeFile?:string,indexId?:string,maxEndOffset?:number){
+/** Search cursor into the frozen display history: base64url {v:1,t,ds} with ds = items.seq,
+ *  written by chatSearchStore.mjs searchDisplayHits. */
+function displayCursorSeq(cursor:string|undefined,threadId:string):number|null{
+  if(!cursor)return null;
+  try{const value=JSON.parse(Buffer.from(cursor,'base64url').toString('utf8'));return value?.v===1&&value.t===threadId&&Number.isSafeInteger(value.ds)?Number(value.ds):null;}catch{return null;}
+}
+// Newer display items kept above a search target, so the hit is not the page's last line.
+const displaySearchContext=8;
+export async function readMigrationDisplay(storage:ClaudeSessionStorage,transfer:Row,summary:Row,before:number,limit:number,nativeFile?:string,indexId?:string,maxEndOffset?:number,cursor?:string){
   const file=displayPath(storage,transfer.id);if(!ready(file))return null;
   const db=new DatabaseSync(file,{readOnly:true});
   try{
     const total=itemCount(db);
+    const targetSeq=displayCursorSeq(cursor,transfer.targetThreadId);
     let ownCount:number,own:any;
     if(transfer.sourceRuntime==='claude-code'){
       if(!nativeFile)throw Error('Migrated native history is missing');
       const last=db.prepare('SELECT last_user FROM mappings ORDER BY seq DESC LIMIT 1').get();
       const boundary=await indexedHistoryEnd(nativeFile,indexId??transfer.targetThreadId,`migration-${transfer.id}-${last!.last_user}`);
-      own=await readIndexedThreadPage(nativeFile,indexId??transfer.targetThreadId,{before,limit,minStartOffset:boundary,maxEndOffset,sessionsRoot:path.dirname(nativeFile)});
+      const ownOptions={minStartOffset:boundary,maxEndOffset,sessionsRoot:path.dirname(nativeFile)};
+      if(cursor&&targetSeq===null){
+        // A native index cursor (search hit, /position) addresses the live part after the import.
+        // Imported records have no native rendering here; those fall through to the newest page.
+        const hit=await readIndexedThreadPage(nativeFile,indexId??transfer.targetThreadId,{...ownOptions,cursor,limit});
+        if(hit.history.returnedItems)return {thread:{...summary,turns:hit.thread.turns},history:{...hit.history,totalItems:total+hit.history.totalItems,hasOlder:true}};
+      }
+      own=await readIndexedThreadPage(nativeFile,indexId??transfer.targetThreadId,{...ownOptions,before:targetSeq===null?before:0,limit:targetSeq===null?limit:1});
       ownCount=own.history.totalItems;
     }else{
       const boundary=importedTurnBoundary(storage,transfer);if(boundary===null)throw Error('Migration display boundary is missing');
       ownCount=storage.turnCount(transfer.targetThreadId,boundary);
-      const turns=before<ownCount?storage.turns(transfer.targetThreadId,Math.min(limit,ownCount-before),before,budget,boundary):[];
+      const turns=targetSeq===null&&before<ownCount?storage.turns(transfer.targetThreadId,Math.min(limit,ownCount-before),before,budget,boundary):[];
       own={thread:{turns},history:{nextBefore:before+turns.length,returnedItems:turns.length,nextCursor:null}};
+    }
+    if(targetSeq!==null){
+      // Rank the target when the page is read, so turns appended after the search cannot shift it out.
+      const newer=Number(db.prepare('SELECT COUNT(*) AS n FROM items WHERE seq>?').get(targetSeq)!.n);
+      before=ownCount+Math.max(0,newer-displaySearchContext);
     }
     if(before<ownCount)return {thread:{...summary,turns:own.thread.turns},history:{...own.history,totalItems:total+ownCount,hasOlder:true}};
     const p=projection(storage,transfer,Math.max(0,before-ownCount),limit,db);
@@ -145,5 +166,8 @@ export async function readMigrationDisplay(storage:ClaudeSessionStorage,transfer
 }
 export function migrationDisplayItem(storage:ClaudeSessionStorage,transfer:Row,itemId:string){
   const file=displayPath(storage,transfer.id);if(!ready(file))return null;
-  const db=new DatabaseSync(file,{readOnly:true});try{const row=db.prepare('SELECT body FROM items WHERE item_id=? LIMIT 1').get(itemId);return row?JSON.parse(String(row.body)):null;}finally{db.close();}
+  // items has no index on item_id; the old form scanned every body (480 MB file: 694 ms cold,
+  // 4756 ms in slow-sql on 12-05 18:49). Resolve seq through the covering UNIQUE(turn_id,item_id)
+  // index first (8-20 ms), then fetch the single body. New files also get items_item_id below.
+  const db=new DatabaseSync(file,{readOnly:true});try{const row=db.prepare('SELECT body FROM items WHERE seq=(SELECT seq FROM items WHERE item_id=? LIMIT 1)').get(itemId);return row?JSON.parse(String(row.body)):null;}finally{db.close();}
 }

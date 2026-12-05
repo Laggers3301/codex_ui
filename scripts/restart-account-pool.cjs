@@ -3,23 +3,38 @@
 // for explicit permission to interrupt it. --resume-current additionally requires
 // explicit permission to send a continuation to the protected conversation.
 // Snapshot before restarting, then resume the other interrupted conversations.
-const fs = require('node:fs');
 const path = require('node:path');
+const root = path.resolve(__dirname, '..');
+const { ensureIndependentSystemdService } = require('./restart-account-pool-guard.cjs');
+if (ensureIndependentSystemdService({ root, scriptPath: __filename })) process.exit(0);
+
+const fs = require('node:fs');
 const crypto = require('node:crypto');
 const { DatabaseSync } = require('node:sqlite');
 const { execFileSync } = require('node:child_process');
 const net = require('node:net');
 const { createRequire } = require('node:module');
 const { captureAuthFailures, persistAuthFailures } = require('./preserve-auth-failures.cjs');
-const root = path.resolve(__dirname, '..');
-const WebSocket = createRequire(path.join(root, 'package.json'))('ws');
+const { userStopped, interruptedByDeployment } = require('./deployment-resume-policy.cjs');
+const WebSocket = createRequire(path.join(root, 'backend/package.json'))('ws');
 const protectedThread = process.argv[process.argv.indexOf('--after-thread') + 1];
+// --now requires explicit authorization to interrupt and resume conversations.
+// --all-idle remains an opt-in when this deployment must not interrupt anyone.
 const allIdle = process.argv.includes('--all-idle');
 const resumeCurrent = process.argv.includes('--resume-current');
+const preserveAuthUntouched = process.argv.includes('--preserve-auth-untouched');
+const onlyInterruptIndex=process.argv.indexOf('--only-interrupt-user');
+const onlyInterruptUser=onlyInterruptIndex<0?null:process.argv[onlyInterruptIndex+1];
+if(onlyInterruptIndex>=0&&!/^[a-zA-Z0-9_-]+$/.test(onlyInterruptUser??''))throw new Error('Invalid interruption scope');
 if (resumeCurrent && !process.argv.includes('--now')) throw new Error('--resume-current requires an explicitly authorized --now deployment');
 const verificationIndex = process.argv.indexOf('--verify-authorization');
 const authorizationSession = verificationIndex < 0 ? null : process.argv[verificationIndex + 1];
 if (verificationIndex >= 0 && !/^[a-f0-9-]{36}$/i.test(authorizationSession ?? '')) throw new Error('Invalid authorization verification session');
+const replacementIndex=process.argv.indexOf('--replace-authorization');
+const replacementSession=replacementIndex<0?null:process.argv[replacementIndex+1];
+const argument=name=>process.argv[process.argv.indexOf(name)+1];
+const replacementFrom=argument('--from-account-hash'),replacementTo=argument('--to-account-hash');
+if(replacementIndex>=0&&(!/^[a-f0-9-]{36}$/.test(replacementSession??'') || !process.argv.includes('--from-account-hash') || !process.argv.includes('--to-account-hash') || !/^[a-f0-9]{64}$/.test(replacementFrom??'') || !/^[a-f0-9]{64}$/.test(replacementTo??'') || replacementFrom===replacementTo))throw new Error('Invalid explicit account replacement confirmation');
 if (!process.argv.includes('--after-thread') || !/^[a-f0-9-]{36}$/i.test(protectedThread ?? '')) {
   throw new Error('Required: --after-thread <current-thread-id> [--check] [--now] [--restart-ui]');
 }
@@ -48,13 +63,13 @@ function connect(user, action) {
 }
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 const log = (event, fields = {}) => console.log(JSON.stringify({ event, ...fields }));
-function authorizationStatus(sessionId) {
+function authorizationRequest(input) {
   return new Promise((resolve, reject) => {
     const socket = net.connect(path.join(root, 'data/backend/auth-control.sock'));
     let data = '';
     const fail = () => { socket.destroy(); reject(new Error('Authorization verification endpoint unavailable')); };
-    socket.setTimeout(5000, fail); socket.once('error', fail);
-    socket.once('connect', () => socket.write(JSON.stringify({ action: 'status', sessionId }) + '\n'));
+    socket.setTimeout(input.action==='replace'?35000:5000, fail); socket.once('error', fail);
+    socket.once('connect', () => socket.write(JSON.stringify(input) + '\n'));
     socket.on('data', chunk => {
       data += chunk;
       if (data.length > 8192) return fail();
@@ -64,12 +79,37 @@ function authorizationStatus(sessionId) {
     });
   });
 }
+const authorizationStatus=sessionId=>authorizationRequest({action:'status',sessionId});
 async function run() {
+  log('deployment_runtime', { nodeVersion: process.version, nodeExecutable: process.execPath });
   const db = new DatabaseSync(dbPath, { readOnly: true });
   try {
+    const recoveryState = threadId => {
+      const row = db.prepare('SELECT state_json FROM thread_recovery_state WHERE thread_id=?').get(threadId);
+      return row ? JSON.parse(row.state_json) : null;
+    };
     const owner = db.prepare('SELECT user_id FROM thread_owners WHERE thread_id=?').get(protectedThread);
     if (!owner) throw new Error('Protected conversation owner not found');
+    const deploymentUsers = () => {
+      const auth = JSON.parse(fs.readFileSync(path.join(root, 'data/auth/member-passwords.json'), 'utf8'));
+      const deleted = new Set(Object.keys(auth.deletedUsers ?? {}));
+      return db.prepare('SELECT id FROM users').all().filter(user => !deleted.has(user.id));
+    };
     const busy = async () => (await connect(owner.user_id)).some(t => t.threadId === protectedThread);
+    const readActive = async () => {
+      const result = new Map();
+      for (const { id: user } of deploymentUsers()) {
+        for (const turn of await connect(user)) {
+          if (turn.status !== 'running' || userStopped(turn, recoveryState(turn.threadId))) continue;
+          const actualOwner = db.prepare('SELECT user_id FROM thread_owners WHERE thread_id=?').get(turn.threadId);
+          if (actualOwner && actualOwner.user_id !== user) continue;
+          const thread = db.prepare('SELECT project_id FROM thread_owners WHERE thread_id=? AND user_id=?').get(turn.threadId, user);
+          if (!thread) throw new Error(`Active conversation ownership unavailable (${user}, ${turn.threadId}); no restart performed`);
+          if (turn.threadId !== protectedThread || resumeCurrent) result.set(turn.threadId, { threadId: turn.threadId, turnId: turn.turnId, user, projectId: thread.project_id });
+        }
+      }
+      return [...result.values()];
+    };
     if (process.argv.includes('--check')) {
       log('deployment_check', { protectedThread, waitingForCurrentTurn: await busy() }); return;
     }
@@ -86,13 +126,10 @@ async function run() {
         await pause(1500);
         if (await busy()) continue;
       }
-      active = [];
-      for (const { id: user } of db.prepare('SELECT id FROM users').all()) {
-        for (const turn of await connect(user)) {
-          const thread = db.prepare('SELECT project_id FROM thread_owners WHERE thread_id=? AND user_id=?').get(turn.threadId, user);
-          if (!thread) throw new Error('Active conversation ownership unavailable; no restart performed');
-          if (turn.threadId !== protectedThread || resumeCurrent) active.push({ ...turn, user, projectId: thread.project_id });
-        }
+      active = await readActive();
+      if(onlyInterruptUser&&active.some(turn=>turn.user!==onlyInterruptUser)){
+        log('waiting_for_other_users', { activeConversations:active.filter(turn=>turn.user!==onlyInterruptUser).length });
+        await pause(5000);continue;
       }
       if (allIdle && active.length) {
         log('waiting_for_all_conversations', { activeConversations: active.length });
@@ -100,38 +137,47 @@ async function run() {
       }
       if (immediate || !await busy()) break;
     }
-    // Resume the controlling conversation last, after the other users recover.
-    active.sort((a, b) => Number(a.threadId === protectedThread) - Number(b.threadId === protectedThread));
-    const snapshot = path.join(root, 'data/backend/deployment-active.json');
-    fs.writeFileSync(snapshot, JSON.stringify({ createdAt: new Date().toISOString(), protectedThread, active }), { mode: 0o600 });
     const pool = JSON.parse(fs.readFileSync(path.join(root, 'account-pool.json'), 'utf8'));
     const stateFile = path.resolve(root, pool.stateFile ?? 'account-pool-state.json');
     // The old backend only logged terminal failures. Carry that classification
     // across deployment without issuing account/read or forcing real renewal.
     let journal;
     try {
+      if (preserveAuthUntouched) journal = '';
+      else
       journal = execFileSync('journalctl', ['--user', '-u', 'codex-account-pool-4576.service', '--since', '7 days ago', '--grep', 'Account authentication requires device login', '-o', 'json', '--no-pager', '-n', '200'], { encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 });
     } catch (error) {
       // journalctl --grep exits 1 when no records match; that is not a deployment failure.
       if (error.status !== 1 || String(error.stdout ?? '').trim() || String(error.stderr ?? '').trim()) throw error;
       journal = '';
     }
-    const authFailures = captureAuthFailures(pool.accounts, journal);
+    const authFailures = preserveAuthUntouched ? [] : captureAuthFailures(pool.accounts, journal);
     // Validate state before stopping anything; it is re-read only after the old
     // process can no longer overwrite it.
     JSON.parse(fs.readFileSync(stateFile, 'utf8'));
     if (allIdle) {
       // Recheck after preparing state, not just before the (possibly slow)
       // journal read. A newly started conversation cancels this attempt.
-      for (const { id: user } of db.prepare('SELECT id FROM users').all()) {
+      for (const { id: user } of deploymentUsers()) {
         if ((await connect(user)).length) throw new Error('Deployment deferred: new active conversation detected; no restart performed');
       }
+    } else {
+      // Preparation may take time: exclude turns that finished meanwhile and
+      // capture newly active conversations immediately before stopping Node.
+      active = await readActive();
     }
+    // Resume the controlling conversation last, after the other users recover.
+    active.sort((a, b) => Number(a.threadId === protectedThread) - Number(b.threadId === protectedThread));
+    if(onlyInterruptUser&&active.some(turn=>turn.user!==onlyInterruptUser))throw new Error('Deployment deferred: another user has an active conversation; no restart performed');
+    const snapshot = path.join(root, 'data/backend/deployment-active.json');
+    const deploymentId = crypto.randomUUID();
+    fs.writeFileSync(snapshot, JSON.stringify({ createdAt: new Date().toISOString(), deploymentId, protectedThread, active }), { mode: 0o600 });
     log('restarting_backend', { interruptedConversations: active.length });
     execFileSync('systemctl', ['--user', 'stop', 'codex-account-pool-4576.service']);
     let authMigrationFailure = false;
     try {
-      log('auth_failure_state_preserved', { accounts: persistAuthFailures(stateFile, authFailures) });
+      if (preserveAuthUntouched) log('auth_credentials_untouched');
+      else log('auth_failure_state_preserved', { accounts: persistAuthFailures(stateFile, authFailures) });
     } catch {
       authMigrationFailure = true;
       log('auth_failure_state_migration_failed');
@@ -178,11 +224,31 @@ async function run() {
         log('frontend_restart_failed');
       }
     }
+    // Install a user-confirmed different account while the restarted runtime
+    // is still idle, before resuming its interrupted work. A lost reply is
+    // reconciled by status reads; the replacement request is never replayed.
+    let replacementFailure=false;
+    if(replacementSession){
+      try{await authorizationRequest({action:'replace',sessionId:replacementSession,fromAccountHash:replacementFrom,toAccountHash:replacementTo});}
+      catch{log('account_replacement_reply_pending');}
+      let status;
+      const deadline=Date.now()+120000;
+      while(Date.now()<deadline){
+        try{status=await authorizationStatus(replacementSession);}catch{break;}
+        if(['completed','failed'].includes(status.status))break;
+        await pause(2000);
+      }
+      replacementFailure=status?.status!=='completed';
+      log('account_replacement',{status:status?.status??'unknown',error:status?.error??null});
+    }
     const failures = [];
     for (const turn of active) {
       try {
       if ((await connect(turn.user)).some(t => t.threadId === turn.threadId)) {
         log('already_running', { threadId: turn.threadId }); continue;
+      }
+      if (!interruptedByDeployment(turn, recoveryState(turn.threadId))) {
+        log('recovery_skipped_not_interrupted_or_user_stopped', { threadId: turn.threadId }); continue;
       }
       // A WebSocket hello proves only that Node is listening. The account's
       // app-server may still be releasing/reacquiring its writer lease. Probe
@@ -200,7 +266,12 @@ async function run() {
       if ((await connect(turn.user)).some(t => t.threadId === turn.threadId)) {
         log('already_running', { threadId: turn.threadId }); continue;
       }
-      const reply = await connect(turn.user, { type: 'turn.start', requestId: 'deployment-resume-' + crypto.randomUUID(), projectId: turn.projectId, threadId: turn.threadId, prompt: '继续' });
+      if (!interruptedByDeployment(turn, recoveryState(turn.threadId))) {
+        log('recovery_skipped_state_changed', { threadId: turn.threadId }); continue;
+      }
+      // One deterministic id per deployment/thread. Do not resend after an
+      // unknown ack: preserve the failure for read-only reconciliation instead.
+      const reply = await connect(turn.user, { type: 'turn.start', requestId: `deployment-resume-${deploymentId}-${turn.threadId}`, projectId: turn.projectId, threadId: turn.threadId, prompt: '继续' });
       log('conversation_resume', { threadId: turn.threadId, accepted: reply.type === 'ack' && reply.ok === true });
       if (reply.type !== 'ack' || reply.ok !== true) failures.push(turn.threadId);
       } catch {
@@ -230,6 +301,7 @@ async function run() {
     if (failures.length) throw new Error('Some conversations could not resume; recovery snapshot retained');
     if (uiFailure) throw new Error('Conversations resumed, but frontend needs recovery');
     if (authMigrationFailure) throw new Error('Conversations resumed, but authentication state needs verification');
+    if (replacementFailure) throw new Error('Conversations resumed, but explicit account replacement needs verification');
   } finally { db.close(); }
 }
 run().catch(error => { console.error(error.message); process.exitCode = 1; });

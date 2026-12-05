@@ -2,9 +2,9 @@ import { chromium } from "@playwright/test";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 
-const evidence = new URL("../../data/backend/transfer-receipt-20261021/", import.meta.url).pathname;
+const evidence = new URL("../data/backend/transfer-receipt-20261021/", import.meta.url).pathname;
 await fs.mkdir(evidence, { recursive: true });
-const browser = await chromium.launch({ ...(process.env.QA_CHROMIUM_PATH ? { executablePath: process.env.QA_CHROMIUM_PATH } : {}), args: ["--no-sandbox", "--disable-dev-shm-usage"] });
+const browser = await chromium.launch({ executablePath: "/home/example-user/.cache/ms-playwright/chromium-1243/chrome-linux64/chrome", args: ["--no-sandbox", "--disable-dev-shm-usage"] });
 const errors = [], results = [];
 try {
   for (const mobile of [false, true]) {

@@ -1,0 +1,113 @@
+/* 左下角用户菜单：与左栏导航统一尺寸、配色和对齐（2026-12-05） */
+:root {
+  --account-menu-surface: rgb(33, 33, 33);
+  --account-menu-border: rgba(255, 255, 255, 0.08);
+  --account-menu-icon: rgb(205, 208, 202);
+  --account-menu-text: #e4e5e1;
+  --account-menu-hover: rgba(255, 255, 255, 0.07);
+}
+:root[data-theme="light"] {
+  --account-menu-surface: rgb(243, 244, 241);
+  --account-menu-border: rgba(20, 24, 18, 0.09);
+  --account-menu-icon: rgb(98, 107, 96);
+  --account-menu-text: #1c1d1b;
+  --account-menu-hover: rgba(20, 24, 18, 0.06);
+}
+
+/* 菜单面板：与左栏同色系的中性底色，取消偏绿的渐变玻璃 */
+:root[data-theme] .threadList .v2AccountDock .v2AccountMenu {
+  padding: 6px;
+  border: 1px solid var(--account-menu-border) !important;
+  /* 直接继承左栏底色：任何主题、任何宽度下都与左栏完全一致 */
+  background: inherit !important;
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.22) !important;
+  backdrop-filter: none !important;
+}
+:root[data-theme="light"] .threadList .v2AccountDock .v2AccountMenu {
+  box-shadow: 0 8px 22px rgba(20, 24, 18, 0.08) !important;
+}
+
+/* 菜单项：与左栏导航一致——图标列 20px、间距 8px、行高 36px、14px 字号 */
+:root[data-theme] .threadList .v2AccountDock .v2AccountMenu button {
+  display: grid;
+  grid-template-columns: 20px minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  margin: 0;
+  padding: 0 10px;
+  color: var(--account-menu-text);
+  font-size: 14px;
+}
+:root[data-theme] .threadList .v2AccountDock .v2AccountMenu button + button { margin-top: 1px; }
+:root[data-theme] .threadList .v2AccountDock .v2AccountMenu button:hover,
+:root[data-theme] .threadList .v2AccountDock .v2AccountMenu button:focus-visible {
+  background: var(--account-menu-hover) !important;
+}
+:root[data-theme] .threadList .v2AccountDock .v2MenuIcon {
+  display: grid;
+  width: 20px;
+  height: 20px;
+  place-items: center;
+  color: var(--account-menu-icon);
+}
+:root[data-theme] .threadList .v2AccountDock .v2MenuIcon svg {
+  width: 17px;
+  height: 17px;
+  stroke-width: 1.8;
+}
+/* 退出登录：去掉多余的上边距，用细分隔线区分；悬停时淡红提示 */
+:root[data-theme] .threadList .v2AccountDock .v2AccountMenu .accountMenuLogout {
+  margin-top: 5px;
+  position: relative;
+  border-top: 0 !important;
+  border-radius: var(--ui-radius-control, 8px) !important;
+}
+:root[data-theme] .threadList .v2AccountDock .v2AccountMenu .accountMenuLogout::before {
+  content: "";
+  position: absolute;
+  top: -3px;
+  left: 10px;
+  right: 10px;
+  height: 1px;
+  background: var(--account-menu-border);
+  pointer-events: none;
+}
+:root[data-theme] .threadList .v2AccountDock .v2AccountMenu .accountMenuLogout:hover { color: #e5736b; }
+:root[data-theme] .threadList .v2AccountDock .v2AccountMenu .accountMenuLogout:hover .v2MenuIcon { color: #e5736b; }
+
+/* 账户按钮：头像放大到 30px，名字 14px，与上方菜单左对齐 */
+:root[data-theme] .threadList .v2AccountDock .v2AccountTrigger {
+  height: 46px;
+  gap: 10px;
+  padding: 0 10px 0 8px;
+}
+:root[data-theme] .threadList .v2AccountDock .v2AccountTrigger strong {
+  font-size: 14px;
+  font-weight: 600;
+}
+:root[data-theme] .threadList .v2AccountDock .v2Avatar {
+  width: 30px;
+  height: 30px;
+  flex: 0 0 30px;
+  font-size: 11px;
+  letter-spacing: 0.02em;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.10) inset;
+}
+
+/* 底部账户区与左栏同色（浅色主题下原来略白一档） */
+:root[data-theme] .threadList .v2AccountDock { background: inherit !important; }
+
+/* 桌面端：与左栏导航同为 14px、行高 32px；手机端保留原有大字号 */
+@media (min-width: 721px) {
+  :root[data-theme] .threadList .v2AccountDock .v2AccountMenu button,
+  :root[data-theme] .threadList .v2AccountDock .v2AccountMenu button > span:nth-child(2),
+  :root[data-theme] .threadList .v2AccountDock .v2AccountTrigger strong {
+    font-size: 14px !important;
+    font-weight: 450 !important;
+  }
+  :root[data-theme] .threadList .v2AccountDock .v2AccountMenu button { min-height: 32px; }
+  :root[data-theme] .threadList .v2AccountDock .v2MenuIcon svg { width: 16px; height: 16px; }
+  :root[data-theme] .threadList .v2AccountDock .v2AccountTrigger { height: 44px; }
+  :root[data-theme] .threadList .v2AccountDock .v2Avatar { width: 28px; height: 28px; flex-basis: 28px; font-size: 10.5px; }
+}

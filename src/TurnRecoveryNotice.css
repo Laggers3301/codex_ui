@@ -25,3 +25,7 @@
 .turnStoppedNotice { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin: 0 12px 8px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel-strong); color: var(--text); font: inherit; font-size: 13px; }
 .turnStoppedNotice > .iconButton { margin-left: auto; }
 .turnStoppedNotice > button:not(.iconButton) { border: 0; padding: 0; background: transparent; color: inherit; font: inherit; text-decoration: underline; cursor: pointer; }
+
+/* Upstream warnings (model at capacity / stream retry): amber, same placement as model errors. */
+.errorBanner.upstreamWarningBanner { border-color: rgba(226, 170, 72, .38); background: rgba(118, 84, 22, .30); color: #efcd8c; }
+:root[data-theme="light"] .errorBanner.upstreamWarningBanner { border-color: rgba(196, 136, 20, .45); background: rgba(250, 224, 160, .55); color: #6b4a08; }

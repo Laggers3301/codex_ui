@@ -4,7 +4,7 @@ afterEach(()=>{history.replaceState(null,'','/');document.body.replaceChildren()
 async function setup(local=true,legacy=true){
  history.replaceState(null,'',legacy?'/?mobile-ui=legacy':'/');
  vi.resetModules();vi.useFakeTimers();const viewport=new EventTarget() as EventTarget&{height:number};viewport.height=800;
- vi.stubGlobal('visualViewport',viewport);const media=Object.assign(new EventTarget(),{matches:true}),phone=Object.assign(new EventTarget(),{matches:true});vi.stubGlobal('matchMedia',(query:string)=>query.includes('720')?phone:media);
+ vi.stubGlobal('visualViewport',viewport);const media=Object.assign(new EventTarget(),{matches:true}),phone=Object.assign(new EventTarget(),{matches:true});vi.stubGlobal('matchMedia',(query:string)=>query==='(max-width:720px)'?phone:media);
  vi.stubGlobal('CSS',{registerProperty:local?vi.fn():()=>{throw Error('unsupported');}});
  vi.stubGlobal('requestAnimationFrame',(cb:FrameRequestCallback)=>setTimeout(()=>cb(0),16));vi.stubGlobal('cancelAnimationFrame',clearTimeout);
  document.body.innerHTML='<div id="root"><div class="composer"><div class="composerBody"><div class="composerRichEditor"></div></div></div><p>ordinary transcript</p></div>';

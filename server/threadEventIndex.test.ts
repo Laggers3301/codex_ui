@@ -35,7 +35,7 @@ it('keeps fallback message IDs stable across page sizes and preserves repeated t
   }finally{vi.unstubAllEnvs();vi.resetModules();await fs.rm(root,{recursive:true,force:true});}
 });
 
-it('uses the selected completed turn, not the time the branch is created',async()=>{
+it('uses the selected completed or stopped turn, not the branch creation time',async()=>{
   const root=await fs.mkdtemp(path.join(os.tmpdir(),'branch-cutoff-'));
   vi.stubEnv('CODEX_THREAD_INDEX_DB',path.join(root,'index.sqlite'));vi.stubEnv('CODEX_WEB_CODEX_SESSION_ROOTS',root);vi.resetModules();
   try {
@@ -43,10 +43,15 @@ it('uses the selected completed turn, not the time the branch is created',async(
     await fs.writeFile(file,[{type:'session_meta',payload:{id:'source'}},
       {type:'event_msg',timestamp:'2026-10-01T00:00:00Z',payload:{type:'task_started',turn_id:'old'}},
       {type:'event_msg',timestamp:'2026-10-01T01:00:00Z',payload:{type:'task_complete',turn_id:'old'}},
+      {type:'event_msg',timestamp:'2026-10-01T03:00:00Z',payload:{type:'task_started',turn_id:'stopped'}},
+      {type:'event_msg',timestamp:'2026-10-01T04:00:00Z',payload:{type:'turn_aborted',turn_id:'stopped'}},
+      {type:'event_msg',timestamp:'2026-10-01T06:00:00Z',payload:{type:'task_started',turn_id:'unfinished'}},
       {type:'event_msg',timestamp:'2026-10-02T00:00:00Z',payload:{type:'task_started',turn_id:'new'}},
       {type:'event_msg',timestamp:'2026-10-02T01:00:00Z',payload:{type:'task_complete',turn_id:'new'}}].map(row=>JSON.stringify(row)).join('\n')+'\n');
     const {indexedBranchCutoffTime}=await import('./threadEventIndex.js');
     expect(await indexedBranchCutoffTime(file,'source','old')).toBe(Date.parse('2026-10-01T01:00:00Z'));
+    expect(await indexedBranchCutoffTime(file,'source','stopped')).toBe(Date.parse('2026-10-01T04:00:00Z'));
+    await expect(indexedBranchCutoffTime(file,'source','unfinished')).rejects.toThrow('分支轮次尚未结束');
     expect(await indexedBranchCutoffTime(file,'source')).toBe(Date.parse('2026-10-02T01:00:00Z'));
   } finally {vi.unstubAllEnvs();vi.resetModules();await fs.rm(root,{recursive:true,force:true});}
 });
@@ -208,3 +213,21 @@ it("loads a deferred parallel tool result by stable call id", async () => {
     await fs.rm(root, { recursive: true, force: true });
   }
 });
+
+it('keeps the event loop responsive while a large conversation is indexed for the first time',async()=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'big-index-loop-'));
+  vi.stubEnv('CODEX_THREAD_INDEX_DB',path.join(root,'index.sqlite'));vi.stubEnv('CODEX_WEB_CODEX_SESSION_ROOTS',root);vi.resetModules();
+  try{
+    const file=path.join(root,'big.jsonl');
+    const filler='lorem ipsum dolor sit amet consectetur '.repeat(30);
+    const lines=[JSON.stringify({type:'session_meta',payload:{id:'big'}}),JSON.stringify({type:'turn_context',payload:{turn_id:'t1'}})];
+    for(let i=0;i<12000;i++)lines.push(JSON.stringify({type:'response_item',payload:{type:'message',role:i%2?'assistant':'user',content:[{type:i%2?'output_text':'input_text',text:`${i} ${filler}`}]}}));
+    await fs.writeFile(file,lines.join('\n')+'\n');
+    const {warmThreadIndex}=await import('./threadEventIndex.js');
+    let last=performance.now(),worst=0;const timer=setInterval(()=>{const now=performance.now();worst=Math.max(worst,now-last);last=now;},2);
+    const started=performance.now();await warmThreadIndex(file,'big');clearInterval(timer);
+    console.log(`indexed 12000 records in ${Math.round(performance.now()-started)}ms; worst event-loop gap ${Math.round(worst)}ms`);
+    // A request arriving during indexing must not wait behind more than a short slice of work.
+    expect(worst).toBeLessThan(400);
+  }finally{vi.unstubAllEnvs();vi.resetModules();await fs.rm(root,{recursive:true,force:true});}
+},120000);

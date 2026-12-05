@@ -2,7 +2,7 @@ import { chromium } from "@playwright/test";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 const origin = process.env.QUESTION_TEST_ORIGIN ?? "http://127.0.0.1:4187";
-const output = process.env.QUESTION_TEST_OUTPUT ?? new URL("../../data/backend/ambient-glow-20261021/", import.meta.url).pathname;
+const output = process.env.QUESTION_TEST_OUTPUT ?? new URL("../data/backend/ambient-glow-20261021/", import.meta.url).pathname;
 await fs.mkdir(output, { recursive: true });
 const browser = await chromium.launch({ ...(process.env.QA_CHROMIUM_PATH ? { executablePath: process.env.QA_CHROMIUM_PATH } : {}), headless: true, args: ["--no-sandbox", "--disable-dev-shm-usage"] });
 const results = [];

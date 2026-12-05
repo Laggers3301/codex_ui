@@ -12,8 +12,8 @@ async function setup(){
  const root=path.join(home,'sessions');await fs.mkdir(path.join(root,'old'),{recursive:true});await fs.mkdir(path.join(root,'new'),{recursive:true});
  return {home,root,old:path.join(root,'old',`rollout-2026-10-26-${id}.jsonl`),latest:path.join(root,'new',`rollout-2026-10-29-${id}_${native}.jsonl`)};
 }
-function lines(thread:string,turn:string,text:string,base?:object){return [
- {type:'session_meta',payload:{id:thread,...(base?{history_mode:'paginated',history_base:base}:{})}},
+function lines(thread:string,turn:string,text:string,base?:object,forkSource?:string){return [
+ {type:'session_meta',payload:{id:thread,...(base?{history_mode:'paginated',history_base:base}:{}),...(forkSource?{forked_from_id:forkSource}:{})}},
  {type:'turn_context',payload:{turn_id:turn}},
  {type:'response_item',payload:{type:'message',role:'user',id:`${turn}-user`,content:[{type:'input_text',text}]}},
  {type:'response_item',payload:{type:'message',role:'assistant',id:`${turn}-answer`,content:[{type:'output_text',text:`answer ${text}`}]}},
@@ -58,5 +58,35 @@ describe('rotated native rollout history',()=>{
   await fs.writeFile(f.latest,lines(id,'new','latest text',{thread_id:id,end_byte_offset:Buffer.byteLength(old)}));
   const {readBranchHistoryPage}=await import('./branchHistory.js');
   await expect(readBranchHistoryPage(f.latest,id,{limit:1},()=>false)).rejects.toThrow('无权');
+ });
+ it('resolves nested native segments through the owned logical source without widening access',async()=>{
+  const f=await setup();
+  const mid='33333333-3333-4333-8333-333333333333';
+  const child='44444444-4444-4444-8444-444444444444';
+  const foreign='55555555-5555-4555-8555-555555555555';
+  const midFile=path.join(f.root,'new',`rollout-2026-10-30-${id}_${mid}.jsonl`);
+  const childFile=path.join(f.root,'new',`rollout-2026-10-31-${child}.jsonl`);
+  const old=lines(id,'old','original predecessor');
+  const first=lines(id,'first','first continuation',{thread_id:id,end_byte_offset:Buffer.byteLength(old)});
+  const second=lines(id,'second','second continuation',{thread_id:native,end_byte_offset:Buffer.byteLength(first)});
+  await fs.writeFile(f.old,old);await fs.utimes(f.old,1,1);
+  await fs.writeFile(f.latest,first);await fs.utimes(f.latest,2,2);
+  await fs.writeFile(midFile,second+lines(id,'future','after fork'));
+  await fs.writeFile(childFile,lines(child,'child','branch message',{thread_id:mid,end_byte_offset:Buffer.byteLength(second)},id));
+  const {readBranchHistoryPage,readBranchHistoryItem}=await import('./branchHistory.js');
+  const owned=(threadId:string)=>threadId===id||threadId===child;
+  const page=await readBranchHistoryPage(childFile,child,{limit:2,before:2},owned);
+  expect(JSON.stringify(page.thread.turns)).toContain('second continuation');
+  expect((await readBranchHistoryItem(childFile,child,'first-answer',owned))?.text).toBe('answer first continuation');
+  expect((await readBranchHistoryItem(childFile,child,'old-answer',owned))?.text).toBe('answer original predecessor');
+  expect(await readBranchHistoryItem(childFile,child,'future-answer',owned)).toBeNull();
+  const childOnly=(threadId:string)=>threadId===child;
+  await expect(readBranchHistoryPage(childFile,child,{limit:1},childOnly)).rejects.toThrow('无权');
+  await expect(readBranchHistoryItem(childFile,child,'second-answer',childOnly)).rejects.toThrow('无权');
+
+  // An identically named segment whose header identifies another session
+  // must not be read using the authorized ID in the filename.
+  await fs.writeFile(midFile,lines(foreign,'second','unowned data'));
+  await expect(readBranchHistoryPage(childFile,child,{limit:1},owned)).rejects.toThrow('暂不可用');
  });
 });

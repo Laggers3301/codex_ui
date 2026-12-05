@@ -1,14 +1,13 @@
 import type { LiveStateUpdate } from "./liveState.js";
 import { isContextCompactionItem } from "./contextRecovery.js";
+import { couldBeInternalAgentMessage } from "../shared/internalAgentMessage.js";
 
 type Item = Record<string, unknown>;
 
 export function journalItem(update: LiveStateUpdate): Item {
-  const item = update.item;
-  if (update.kind === "reasoning") return { id: update.item.itemId, type: "reasoning", text: update.item.text, summary: [update.item.text], completed: item.completed, timelineAt: item.startedAt, timelineOrder: item.sequence };
-  return update.kind === "tool"
-    ? { id: item.itemId, callId: item.itemId, sourceItemId: update.item.sourceItemId, type: "toolCall", tool: update.item.tool, description: update.item.description, collaboration: update.item.collaboration, input: (update.historyItem ?? update.item).input, aggregatedOutput: (update.historyItem ?? update.item).output, completed: item.completed, timelineAt: item.startedAt, timelineOrder: item.sequence }
-    : { id: update.item.sourceItemId, type: "agentMessage", text: update.item.text, completed: item.completed, streamState: update.item.streamState ?? (item.completed ? "completed" : "streaming"), timelineAt: item.startedAt, timelineOrder: item.sequence };
+  if (update.kind === "reasoning") return { id: update.item.itemId, type: "reasoning", text: update.item.text, summary: [update.item.text], completed: update.item.completed, timelineAt: update.item.startedAt, timelineOrder: update.item.sequence };
+  if (update.kind === "tool") return { id: update.item.itemId, callId: update.item.itemId, sourceItemId: update.item.sourceItemId, type: "toolCall", tool: update.item.tool, description: update.item.description, collaboration: update.item.collaboration, input: (update.historyItem ?? update.item).input, aggregatedOutput: (update.historyItem ?? update.item).output, completed: update.item.completed, timelineAt: update.item.startedAt, timelineOrder: update.item.sequence };
+  return { id: update.item.sourceItemId, type: "agentMessage", text: update.item.text, phase: update.item.phase, completed: update.item.completed, streamState: update.item.streamState ?? (update.item.completed ? "completed" : "streaming"), timelineAt: update.item.startedAt, timelineOrder: update.item.sequence };
 }
 
 /** Enrich only the loaded history interval, not unseen pages of a long turn. */
@@ -28,7 +27,9 @@ export function overlayJournal(thread: Item, read: (turnId: string) => Item[], i
     }
     const merged: Item[] = items.map((item) => ({ ...item, ...(item.type === "agentMessage" ? { streamState: "completed", completed: true } : {}) }));
     for (const entry of read(String(turn.id))) {
-      if (isContextCompactionItem(entry)) {
+      if (isContextCompactionItem(entry)
+        || (entry.type === "agentMessage" && entry.streamState === "streaming" && entry.phase !== "commentary"
+          && typeof entry.text === "string" && couldBeInternalAgentMessage(entry.text))) {
         continue;
       }
       if (entry.source === "turnDiff" && items.some((item) => item.type === "fileChange"

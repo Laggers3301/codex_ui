@@ -11,6 +11,7 @@ export function exhaustedAccountSuggestion(
   pool: CodexAccountPool,
   threadId: string
 ): ExhaustedAccountSuggestion | null {
+  if (pool.currentThreadHasBranchNotice) return null;
   const source = pool.accounts.find((account) => account.id === pool.currentThreadAccountId);
   if (!threadId || !source) return null;
   const remaining = codexRemainingPercent(source.quota.rateLimits);

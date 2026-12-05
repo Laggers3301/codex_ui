@@ -76,6 +76,16 @@ it("checks the logged-in user before starting a control-plane query", async () =
   } finally { await app.close(); }
 });
 
+it("returns no provider quotas by default and never launches the retired Ark CLI", async () => {
+  const app = Fastify();
+  registerProviderQuotaRoutes(app, () => null);
+  try {
+    const result = await app.inject({ url: "/api/codex/provider-quotas", headers: { "x-user": "member" } });
+    expect(result.statusCode).toBe(200);
+    expect(result.json().data).toEqual({ items: [], loading: false });
+  } finally { await app.close(); }
+});
+
 it("runs native quota maintenance without viewers, with one in-flight request and clean shutdown", async () => {
   vi.useFakeTimers();
   let finish!: (value:unknown)=>void;

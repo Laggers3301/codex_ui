@@ -87,7 +87,7 @@ export function useThreadSchedules(projectId: string, threadId: string) {
     };
     setResult({scope, schedules: [], error: ""}); setLoadedScope("");
     void load();
-    const timer = window.setInterval(() => { if (!document.hidden && !disposed) void refresh(); }, 15000);
+    const timer = window.setInterval(() => { if (!document.hidden && !disposed) void refresh(); }, 60_000);
     return () => { disposed = true; initial.abort(); ++requestId.current; window.clearInterval(timer); };
   }, [scope, projectId, threadId, refresh]);
   return { projectId, threadId, schedules, loading, error, refresh, setError };

@@ -1,7 +1,6 @@
 import type { RuntimeModelMetadata } from "../shared/agentRuntime";
-export type SandboxMode = "read-only" | "workspace-write" | "danger-full-access";
-export type ApprovalPolicy = "untrusted" | "on-request" | "never";
-export type ReasoningEffort = "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
+import type { ApprovalPolicy, LiveReasoningMessage, ReasoningEffort, SandboxMode, ThreadContextConfig, ThreadContextPin, ThreadContextProfile, ThreadContextScope } from "../shared/apiTypes";
+export type { ApprovalPolicy, DirectoryEntry, DirectoryListResponse, LiveReasoningMessage, LocalSendSettings, Project, ReasoningEffort, SandboxMode, ThreadContextConfig, ThreadContextPin, ThreadContextProfile, ThreadContextScope, UserProfile } from "../shared/apiTypes";
 
 export interface ModelProfile extends RuntimeModelMetadata {
   id: string;
@@ -55,15 +54,19 @@ export interface CodexAccountPoolAccount {
   kind?: "codex-account" | "api-provider";
   health: "ready" | "degraded" | "starting";
   selectedForNewThreads: boolean;
+  routingBlocked?: boolean;
+  quotaLogout?: "pending" | "complete";
   assignedThreadCount: number;
   activeRequests: number;
   lastError: string | null;
   lastCheckedAt: string | null;
+  limitsUpdatedAt?: string | null;
   quota: CodexQuota;
 }
 
 export interface CodexAccountPool {
   strategy: "single-account" | "highest-remaining-sticky-thread";
+  currentThreadHasBranchNotice?: boolean;
   currentThreadAccountId?: string | null;
   currentThreadAccountLabel?: string | null;
   accounts: CodexAccountPoolAccount[];
@@ -173,16 +176,6 @@ export interface CodexSkillsResponse {
 }
 
 
-export interface LocalSendSettings {
-  sshHost: string;
-  sshPort: number;
-  sshUser: string;
-  destinationPath: string;
-  identityFile: string;
-  outputPath: string;
-  updatedAt: string | null;
-}
-
 export interface LocalSendTestResult {
   sshHost: string;
   sshUser: string;
@@ -229,39 +222,6 @@ export interface SessionMigrationResult {
   skippedThreadIds: string[];
 }
 
-export interface UserProfile {
-  id: string;
-  name: string;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface Project {
-  id: string;
-  userId: string;
-  name: string;
-  rootPath: string;
-  defaultModel: string;
-  defaultReasoningEffort: ReasoningEffort;
-  defaultSandbox: SandboxMode;
-  defaultApprovalPolicy: ApprovalPolicy;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface DirectoryEntry {
-  name: string;
-  path: string;
-  relativePath: string;
-}
-
-export interface DirectoryListResponse {
-  rootPath: string;
-  currentPath: string;
-  parentPath: string | null;
-  directories: DirectoryEntry[];
-}
-
 export interface ThreadSummary {
   runtimeCapabilities?:{model:string;tools:string[];skills:string[];mcpServers:Array<{name:string;status:string}>}|null;
   runtimeFeatures?:{steer?:boolean;[key:string]:boolean|undefined};
@@ -295,7 +255,8 @@ export interface ThreadSearchMatch {
   query: string;
   snippet: string;
   cursor: string;
-  ordinal: number;
+  /** Absent for hits in migrated display history; `cursor` then addresses that page. */
+  ordinal?: number;
 }
 
 export type { SideChat, SideChatChange, SideChatStatus } from "../shared/sideChat";
@@ -306,24 +267,6 @@ export interface ThreadPresentation {
   manualOrder: number | null;
   model: string | null;
   reasoningEffort: ReasoningEffort | null;
-}
-
-export interface ThreadContextPin {
-  threadId: string;
-  text: string;
-  updatedAt: string | null;
-}
-
-export type ThreadContextProfile = "default" | "balanced" | "long" | "maximum" | "custom";
-export type ThreadContextScope = "total" | "body_after_prefix";
-
-export interface ThreadContextConfig {
-  threadId: string;
-  profile: ThreadContextProfile;
-  contextWindow: number | null;
-  compactTokenLimit: number | null;
-  scope: ThreadContextScope;
-  updatedAt: string | null;
 }
 
 export interface ThreadContextStatus {
@@ -449,21 +392,11 @@ export interface LiveAgentMessage {
   sourceItemId?: string;
   threadId: string | null;
   turnId: string | null;
+  phase?: "commentary" | "final_answer";
   text: string;
   completed: boolean;
   streamState?: "streaming" | "completed" | "interrupted" | "superseded";
   sequence?: number;
-  startedAt: string;
-  updatedAt: string;
-}
-
-export interface LiveReasoningMessage {
-  itemId: string;
-  threadId: string | null;
-  turnId: string | null;
-  text: string;
-  completed: boolean;
-  sequence: number;
   startedAt: string;
   updatedAt: string;
 }

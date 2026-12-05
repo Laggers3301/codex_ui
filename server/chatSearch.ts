@@ -14,7 +14,8 @@ export interface ChatSearchResponse {
 }
 
 export interface ChatThreadHitsResponse {
-  data: Array<{ threadId: string; turnId: string; itemId: string; ordinal: number; query: string; snippet: string; cursor: string }>;
+  // Display hits of migrated history have no native ordinal; their cursor addresses display.sqlite.
+  data: Array<{ threadId: string; turnId: string; itemId: string; ordinal?: number; query: string; snippet: string; cursor: string }>;
   total: number;
   indexing: boolean;
 }
@@ -76,7 +77,7 @@ export function searchChatThreads(owners: ThreadOwner[], query: string, options:
   });
 }
 
-export function searchChatThreadHits(threadId: string, query: string, limit = 1000): Promise<ChatThreadHitsResponse> {
+function askWorker<T>(message: Record<string, unknown>): Promise<T> {
   const instance = startChatSearch();
   const id = ++sequence;
   return new Promise((resolve, reject) => {
@@ -85,6 +86,15 @@ export function searchChatThreadHits(threadId: string, query: string, limit = 10
       resolve: value => { clearTimeout(timer); pending.delete(id); resolve(value); },
       reject: error => { clearTimeout(timer); pending.delete(id); reject(error); }
     });
-    instance.postMessage({ id, type: "threadHits", threadId, query, limit });
+    instance.postMessage({ ...message, id });
   });
+}
+
+export function searchChatThreadHits(threadId: string, query: string, limit = 1000): Promise<ChatThreadHitsResponse> {
+  return askWorker({ type: "threadHits", threadId, query, limit });
+}
+
+/** Scans a migrated thread's display.sqlite in the search worker, off the request thread. */
+export function searchMigrationDisplayHits(file: string, threadId: string, transferId: string, query: string, limit = 1000): Promise<{ data: ChatThreadHitsResponse["data"]; total: number }> {
+  return askWorker({ type: "displayHits", file, threadId, transferId, query, limit });
 }

@@ -99,7 +99,7 @@ export class ReclaudeUsageMonitor {
         }
       }
       this.cacheError = undefined;
-    } catch { this.cacheError = "ReClaude 本地用量缓存暂不可读；保留已知停用状态，继续监听正常响应中的用量。"; }
+    } catch { this.cacheError = "ReClaude 用量暂未更新；保留已知停用状态。"; }
   }
   windows(key: string): ReclaudeUsageWindow[] {
     return (this.db.prepare("SELECT body FROM reclaude_usage WHERE account_key=?").all(key) as Array<{body:string}>)

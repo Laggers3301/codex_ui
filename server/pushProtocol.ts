@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { parseQuestionTool, readLiveQuestionNotification } from "../src/questionTool.js";
+import { parseQuestionTool, readLiveQuestionNotification } from "../shared/questionTool.js";
 
 export function validatePushEndpoint(endpoint: string): void {
   const url = new URL(endpoint);

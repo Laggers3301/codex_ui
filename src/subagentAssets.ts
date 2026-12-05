@@ -29,3 +29,13 @@ export function extractImageTargetsFromText(text: string, allowRelative = false)
   }
   return Array.from(found).slice(0, 12);
 }
+
+/** Explicit Markdown images are rendered by the Markdown component itself. */
+export function extractExplicitMarkdownImageTargets(text: string): string[] {
+  const found = new Set<string>();
+  for (const match of text.matchAll(/!\[[^\]]*\]\(\s*(?:<([^>]+)>|([^\s)]+))(?:\s+[^)]*)?\)/g)) {
+    const target = match[1] ?? match[2];
+    if (target) found.add(target);
+  }
+  return Array.from(found);
+}

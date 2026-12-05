@@ -10,6 +10,8 @@ import Fastify from "fastify";
 import { CodexBridge } from "./codexBridge.js";
 import { AccountPoolBridge, isAccountPoolBridge } from "./accountPoolBridge.js";
 import { authenticatedUserFromHeaders, changeUserPassword, clearSessionCookie, createSessionCookie, verifyCredentials } from "./auth.js";
+import { drainRouteStats, recordRouteTiming, shouldLogRequest } from "./requestLogging.js";
+import { installSqlDiagnostics } from "./dbDiagnostics.js";
 import { serverConfig } from "./config.js";
 import { ProjectStore } from "./db.js";
 import { invalidateModelCatalogCache, registerRoutes } from "./routes.js";
@@ -27,6 +29,8 @@ import { registerHostResourceRoutes } from "./hostResources.js";
 import { registerSessionCommunicationRoutes } from "./sessionCommunicationRoutes.js";
 import {AuthDiagnosticLog,type AuthDiagnostic} from "./authDiagnostics.js";
 import {DeviceAuthorization,startAuthorizationControl} from "./deviceAuthorization.js";
+import { registerAdminDiagnosticsRoutes } from "./adminDiagnostics.js";
+import { diagnosticLogSink } from "./diagnosticsRecorder.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
@@ -63,8 +67,23 @@ function gzipVariant(filePath: string): string {
   return gzipPath;
 }
 
-const app = Fastify({ logger: { serializers: { req(req) { return { method: req.method, url: req.url?.startsWith("/api/feishu/callback") ? "/api/feishu/callback" : req.url, hostname: req.hostname, remoteAddress: req.ip }; } } } });
+// Slow SQL statements and event-loop stalls are logged (silent otherwise): the database is synchronous, so one slow statement stalls every request.
+installSqlDiagnostics({ log: diagnosticLogSink });
+
+const app = Fastify({ disableRequestLogging: true, logger: { serializers: { req(req) { return { method: req.method, url: req.url?.startsWith("/api/feishu/callback") ? "/api/feishu/callback" : req.url, hostname: req.hostname, remoteAddress: req.ip }; } } } });
 await app.register(compress, { global: true, threshold: 1024 });
+// Routine requests are not logged (see requestLogging.ts); errors and slow responses still are.
+app.addHook("onResponse", async (request, reply) => {
+  recordRouteTiming(request.method, request.routeOptions?.url, reply.statusCode, reply.elapsedTime);
+  if (shouldLogRequest(reply.statusCode, reply.elapsedTime)) request.log.info({ req: request, res: { statusCode: reply.statusCode }, responseTime: reply.elapsedTime }, "request completed");
+});
+// One summary line per 15 minutes instead of one line per request.
+const routeStatsTimer = setInterval(() => {
+  const routes = drainRouteStats();
+  if (routes.length) app.log.info({ routes }, "route timing summary");
+}, 15 * 60_000);
+routeStatsTimer.unref();
+app.addHook("onClose", async () => { clearInterval(routeStatsTimer); });
 
 function requestPath(url: string | undefined): string {
   return new URL(url ?? "/", "http://localhost").pathname;
@@ -163,6 +182,7 @@ registerSpeechRoutes(app);
 registerFeishuRoutes(app);
 registerHostResourceRoutes(app);
 registerSessionCommunicationRoutes(app, store);
+registerAdminDiagnosticsRoutes(app, { dataDir: serverConfig.dataDir, poolFile: serverConfig.accountPoolFile || undefined });
 app.addHook("onClose", async () => { await browserService.dispose(); });
 
 function escapeHtml(value: string): string {

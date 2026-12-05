@@ -1,14 +1,9 @@
-import { execFile } from "node:child_process";
 import path from "node:path";
-import { promisify } from "node:util";
 import { readFileSync, statSync } from "node:fs";
 import { mkdir, writeFile, rename, unlink } from "node:fs/promises";
-import { serverConfig } from "./config.js";
 import { cachedProviderQuota } from "../shared/providerQuotaCache.js";
 import type { FastifyInstance } from "fastify";
 import type { ProviderQuotaPeriod, ProviderQuotaView } from "../shared/providerQuota.js";
-const exec = promisify(execFile);
-
 /** Classify the native CLI's bounded error text; never expose its argv, raw
  * response, headers or credentials to a browser/log. */
 export function providerQuotaFailure(error: unknown): { status: "auth_required" | "unavailable"; code: string; message: string } {
@@ -17,7 +12,7 @@ export function providerQuotaFailure(error: unknown): { status: "auth_required" 
   if (/invalid_grant|refresh[_ -]?token.{0,60}(?:expired|revoked|invalid)|SSO token expired|not logged in/i.test(text)) {
     return {status:"auth_required",code:/invalid_grant/i.test(text)?"sso_invalid_grant":"sso_reauthorization_required",message:"Ark 官方 CLI 的 SSO 授权已失效，原生自动续签未成功；需要重新授权。保留上次额度，模型 API Key 未被修改。"};
   }
-  if (row.killed === true || /ETIMEDOUT|timed?\s*out|timeout/i.test(text)) return {status:"unavailable",code:"query_timeout",message:"Ark 官方额度查询超时，正在后台重试；暂时显示缓存。"};
+  if (row.killed === true || /ETIMEDOUT|timed?\s*out|timeout/i.test(text)) return {status:"unavailable",code:"query_timeout",message:"Ark 官方额度查询超时，正在后台重试。"};
   if (/ENOTFOUND|EAI_AGAIN|ECONNRESET|ECONNREFUSED|TLS handshake|network is unreachable/i.test(text)) return {status:"unavailable",code:"query_network_error",message:"Ark 官方额度查询连接失败，正在后台重试；不代表账号授权失效。"};
   return {status:"unavailable",code:"query_failed",message:"Ark 官方额度查询暂不可用，正在后台重试；保留上次成功值。"};
 }
@@ -98,15 +93,8 @@ export class ProviderQuotaCache {
 }
 
 export function registerProviderQuotaRoutes(app: FastifyInstance, authorize: (request: { headers: Record<string, unknown> }) => unknown, cache?: ProviderQuotaCache) {
-  const cli = process.env.CODEX_WEB_ARKCLI_BIN || path.resolve(process.cwd(), "../../scratch/volc-coding-quota/arkcli");
-  const quota = cache ?? new ProviderQuotaCache(async () => {
-    const { stdout } = await exec(cli, ["usage", "plan", "--product", "coding-plan", "--format", "json"], { timeout: 30_000, maxBuffer: 1024 * 1024, windowsHide: true });
-    return JSON.parse(stdout);
-  }, Date.now, path.join(serverConfig.dataDir, "provider-quota-cache.json"), event => app.log.warn(event, "Provider quota maintenance"));
-  if (!cache) {
-    app.addHook("onReady", async () => { quota.start(); });
-    app.addHook("onClose", async () => { quota.stop(); });
-  }
+  // Ark quota is retired from the UI; never launch its native control-plane CLI.
+  const quota = cache ?? { snapshot: () => ({ items: [] as ProviderQuotaView[], loading: false }) };
   app.get("/api/codex/provider-quotas", async (request, reply) => {
     authorize(request);
     reply.header("Cache-Control", "no-store");

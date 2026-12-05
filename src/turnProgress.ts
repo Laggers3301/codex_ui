@@ -3,17 +3,26 @@ export interface TurnProgress {
   turnId: string;
   state: string;
   silentForMs: number;
+  /** Server-written explanation (e.g. upstream "model at capacity" retry); shown verbatim. */
+  message?: string;
 }
 
 export function readTurnProgress(value: unknown): TurnProgress | null {
   if (!value || typeof value !== "object") return null;
   const row = value as Record<string, unknown>;
   if (typeof row.threadId !== "string" || typeof row.turnId !== "string" || typeof row.state !== "string") return null;
-  return { threadId: row.threadId, turnId: row.turnId, state: row.state, silentForMs: typeof row.silentForMs === "number" && Number.isFinite(row.silentForMs) ? Math.max(0, row.silentForMs) : 0 };
+  return { threadId: row.threadId, turnId: row.turnId, state: row.state, silentForMs: typeof row.silentForMs === "number" && Number.isFinite(row.silentForMs) ? Math.max(0, row.silentForMs) : 0,
+    ...(typeof row.message === "string" && row.message.trim() ? { message: row.message.trim().slice(0, 400) } : {}) };
+}
+
+/** Upstream/model-service warnings belong in the thread notice banner, not the composer. */
+export function isWarningProgress(progress: TurnProgress | undefined): boolean {
+  return progress?.state === "upstream_retry" || progress?.state === "stream_retrying";
 }
 
 export function turnProgressText(progress: TurnProgress | undefined): string {
   if (!progress) return "";
+  if (progress.message) return progress.message;
   if (progress.state === "stream_retrying") return "模型连接中断，正在自动重试；已完成的工具操作会保留。";
   if (progress.state === "waiting_approval") return "正在等待操作批准。";
   if (progress.state === "waiting_user_input") return "正在等待你回答问题，回答后会继续。";

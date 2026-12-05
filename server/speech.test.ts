@@ -6,7 +6,7 @@ import { registerSpeechRoutes } from "./speech.js";
 import http from 'node:http';
 
 const recognized={text:'你好 Codex',elapsedMs:20,durationSeconds:1,model:'Qwen3-ASR-1.7B'};
-const ownerHeaders={cookie:createSessionCookie('qa-user').split(';')[0]};
+const ownerHeaders={cookie:createSessionCookie('gyj').split(';')[0]};
 const audioPrefix='--speech\r\nContent-Disposition: form-data; name="audio"; filename="recording"\r\nContent-Type: audio/webm\r\n\r\naudio bytes';
 const audioBody=audioPrefix+'\r\n--speech--\r\n';
 async function lifetimeFixture(uploadTimeoutMs=500,transcriptionTimeoutMs=1000){
@@ -34,7 +34,7 @@ describe("authenticated dictation", () => {
     const ready=vi.fn().mockImplementation(()=>new Promise<boolean>(resolve=>{release=resolve;}));
     registerSpeechRoutes(app,{ready,healthCacheMs:20});
     try{
-      const requests=[ownerHeaders,{cookie:createSessionCookie('sample-user').split(';')[0]},ownerHeaders].map(headers=>app.inject({url:'/api/speech/status',headers}));
+      const requests=[ownerHeaders,{cookie:createSessionCookie('lzc').split(';')[0]},ownerHeaders].map(headers=>app.inject({url:'/api/speech/status',headers}));
       const results=Promise.all(requests);
       await vi.waitFor(()=>expect(ready).toHaveBeenCalledTimes(1));release(true);
       expect((await results).every(response=>response.json().ready===true)).toBe(true);
@@ -64,7 +64,7 @@ describe("authenticated dictation", () => {
     const f=await lifetimeFixture(5000),slow=f.open();slow.client.write(audioPrefix);
     try{
       await vi.waitFor(async()=>expect((await f.status()).busy).toBe(true),{interval:10});
-      expect((await f.send({cookie:createSessionCookie('sample-user').split(';')[0]})).statusCode).toBe(200);
+      expect((await f.send({cookie:createSessionCookie('lzc').split(';')[0]})).statusCode).toBe(200);
       slow.client.destroy();
       await vi.waitFor(async()=>expect((await f.status()).busy).toBe(false),{interval:10});
       expect((await f.send()).statusCode).toBe(200);expect(f.transcribe).toHaveBeenCalledTimes(2);
@@ -125,14 +125,14 @@ describe("authenticated dictation", () => {
     registerSpeechRoutes(app, { ready: async () => true });
     try {
       expect((await app.inject({ url: "/api/speech/status" })).statusCode).toBe(401);
-      expect((await app.inject({ url: "/api/speech/status", headers: { cookie: createSessionCookie("qa-user").split(";")[0] } })).json()).toMatchObject({ ready: true, model: "Qwen3-ASR-1.7B" });
+      expect((await app.inject({ url: "/api/speech/status", headers: { cookie: createSessionCookie("gyj").split(";")[0] } })).json()).toMatchObject({ ready: true, model: "Qwen3-ASR-1.7B" });
     } finally { await app.close(); }
   });
   it("transcribes only audio, preserves Chinese/English, and safely reports upstream failure", async () => {
     const app = Fastify(); await app.register(multipart);
     const transcribe = vi.fn().mockResolvedValue({ text: "你好 Codex", elapsedMs: 120, durationSeconds: 2, model: "Qwen3-ASR-1.7B" });
     registerSpeechRoutes(app, { transcribe });
-    const send = (mime: string) => app.inject({ method: "POST", url: "/api/speech/transcribe", headers: { cookie: createSessionCookie("qa-user").split(";")[0], "content-type": "multipart/form-data; boundary=speech" }, payload: `--speech\r\nContent-Disposition: form-data; name="audio"; filename="recording"\r\nContent-Type: ${mime}\r\n\r\naudio bytes\r\n--speech--\r\n` });
+    const send = (mime: string) => app.inject({ method: "POST", url: "/api/speech/transcribe", headers: { cookie: createSessionCookie("gyj").split(";")[0], "content-type": "multipart/form-data; boundary=speech" }, payload: `--speech\r\nContent-Disposition: form-data; name="audio"; filename="recording"\r\nContent-Type: ${mime}\r\n\r\naudio bytes\r\n--speech--\r\n` });
     try {
       expect((await send("text/plain")).statusCode).toBe(415);
       expect(transcribe).not.toHaveBeenCalled();
@@ -148,8 +148,8 @@ describe("authenticated dictation", () => {
     const app = Fastify(); await app.register(multipart);
     const transcribe = vi.fn().mockResolvedValue({ text: "你好 Codex", elapsedMs: 50, durationSeconds: 8, model: "Qwen3-ASR-1.7B" });
     registerSpeechRoutes(app, { transcribe });
-    const headers = { cookie: createSessionCookie("qa-user").split(";")[0] };
-    const other = { cookie: createSessionCookie("sample-user").split(";")[0] };
+    const headers = { cookie: createSessionCookie("gyj").split(";")[0] };
+    const other = { cookie: createSessionCookie("lzc").split(";")[0] };
     const create = () => app.inject({ method: "POST", url: "/api/speech/uploads", headers, payload: { mime: "audio/mp4" } });
     const part = (id: string, index: number, text: string, owner = headers) => app.inject({ method: "POST", url: `/api/speech/uploads/${id}/${index}`, headers: { ...owner, "content-type": "multipart/form-data; boundary=speech" }, payload: `--speech\r\nContent-Disposition: form-data; name="audio"; filename="fragment"\r\nContent-Type: audio/mp4\r\n\r\n${text}\r\n--speech--\r\n` });
     try {

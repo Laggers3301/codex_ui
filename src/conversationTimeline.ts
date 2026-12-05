@@ -1,5 +1,24 @@
+import { agentMessageDisplay } from "./liveAgentUpdates";
 import type { ThreadItem } from "./types";
 import { parseQuestionToolItem } from "./questionTool";
+
+export function isAsyncUserNotice(item: Partial<Pick<ThreadItem, "tool" | "toolName" | "name">>): boolean {
+  return [item.tool, item.toolName, item.name].some(name =>
+    typeof name === "string" && /(?:^|\.)send_message_to_user_async$/.test(name.trim()));
+}
+
+/** These are progress messages, not questions or tool output for the user. */
+export function asyncUserNoticeText(item: Partial<Pick<ThreadItem, "input" | "arguments" | "command">>): string {
+  for (let value of [item.input, item.arguments, item.command]) {
+    if (typeof value === "string") {
+      try { value = JSON.parse(value); } catch { continue; }
+    }
+    if (value && typeof value === "object" && "message" in value && typeof value.message === "string") {
+      return value.message.trim();
+    }
+  }
+  return "";
+}
 
 export function correlationId(item: ThreadItem): string {
   return String(item.callId ?? item.call_id ?? item.toolCallId ?? item.tool_call_id ?? "");
@@ -55,7 +74,9 @@ export function coalesceToolOutputs(items: ThreadItem[], preserveRetired = false
   const copies = items.filter(item => preserveRetired || item.streamState !== "superseded").map((item) => {
     const copy = { ...item };
     const type = item.type.toLowerCase().replace(/_/g, "");
-    if (["functioncall", "customtoolcall", "dynamictoolcall", "agentmessage"].includes(type) && parseQuestionToolItem(item)) {
+    const question = ["functioncall", "customtoolcall", "dynamictoolcall", "agentmessage"].includes(type) && parseQuestionToolItem(item);
+    const notice = ["functioncall", "customtoolcall", "dynamictoolcall"].includes(type) && isAsyncUserNotice(item);
+    if (question || notice) {
       copy.type = "toolCall";
       const nativeAsync = type === "agentmessage" && item.delivery === "async" && Array.isArray(item.questions);
       copy.tool = nativeAsync ? "request_user_input_async" : String(item.tool ?? item.toolName ?? item.name ?? "");
@@ -123,15 +144,27 @@ export function collapseCodeModeWrappers(items: ThreadItem[]): ThreadItem[] {
     const boundaryAt = nextBoundary ? timelineTime(nextBoundary) : Infinity;
     const end = Number.isFinite(completedAt) ? completedAt : boundaryAt || Infinity;
     if (!start) continue;
-    const hasConcreteChild = items.some((item, index) => index > wrapperIndex && nested(item) && timelineTime(item) >= start && timelineTime(item) <= end);
-    if (hasConcreteChild) hidden.add(wrapper);
+    const concreteChildren = items.filter((item, index) => index > wrapperIndex && nested(item) && timelineTime(item) >= start && timelineTime(item) <= end);
+    if (concreteChildren.length) {
+      const historyImages = wrapper.aggregatedOutput?.match(/__codex_history_image__:\d+:\d+:(?:png|jpeg|webp|gif)/g) ?? [];
+      // The wrapper owns the durable image bytes in JSONL. Move their markers
+      // to the concrete view_image calls before hiding that wrapper.
+      if (historyImages.length && historyImages.length !== concreteChildren.length) continue;
+      concreteChildren.forEach((child, index) => {
+        const marker = historyImages[index];
+        if (marker && !child.aggregatedOutput?.includes(marker)) {
+          child.aggregatedOutput = [child.aggregatedOutput, marker].filter(Boolean).join("\n");
+        }
+      });
+      hidden.add(wrapper);
+    }
   }
   return items.filter((item) => !hidden.has(item));
 }
 
 export function liveTimelineItems(entries: Array<{
   id: string; kind: "agent" | "tool" | "reasoning"; sourceItemId?: string; startedAt: string; sequence: number;
-  text?: string; tool?: string; description?: string; input?: string; output?: string; completed?: boolean; streamState?: string; collaboration?: Record<string, unknown>;
+  text?: string; phase?: "commentary" | "final_answer"; tool?: string; description?: string; input?: string; output?: string; completed?: boolean; streamState?: string; collaboration?: Record<string, unknown>;
 }>): ThreadItem[] {
   const items: ThreadItem[] = [];
   const agents = new Map<string, ThreadItem>();
@@ -143,15 +176,19 @@ export function liveTimelineItems(entries: Array<{
     } else {
       const id = entry.sourceItemId ?? entry.id;
       const existing = agents.get(id);
-      if (existing) existing.text = `${existing.text ?? ""}${entry.text ?? ""}`;
+      if (existing) {
+        existing.text = `${existing.text ?? ""}${entry.text ?? ""}`;
+        existing.phase = entry.phase ?? existing.phase;
+      }
       else {
-        const item: ThreadItem = { id, type: "agentMessage", text: entry.text, completed: entry.completed, streamState: entry.streamState, timelineAt: entry.startedAt, timelineOrder: entry.sequence, timelineLive: true };
+        const item: ThreadItem = { id, type: "agentMessage", text: entry.text, phase: entry.phase, completed: entry.completed, streamState: entry.streamState, timelineAt: entry.startedAt, timelineOrder: entry.sequence, timelineLive: true };
         items.push(item);
         agents.set(id, item);
       }
     }
   }
-  return items;
+  return items.filter(item => item.type !== "agentMessage" ||
+    agentMessageDisplay(item.phase, String(item.text ?? ""), item.timelineLive === true && item.completed !== true && item.streamState === "streaming") !== "pending");
 }
 
 export function mergeTimelineItems(history: ThreadItem[], updates: ThreadItem[]): ThreadItem[] {
@@ -181,6 +218,7 @@ export function mergeTimelineItems(history: ThreadItem[], updates: ThreadItem[])
         ? (previousTime <= incomingTime ? previous.timelineAt : item.timelineAt)
         : previous.timelineAt ?? item.timelineAt;
       const merged: ThreadItem = { ...previous, ...item, id: previous.id, sourceItemId: previous.sourceItemId, timelineAt };
+      if (item.type === "agentMessage" && previous.type === "agentMessage") merged.phase = item.phase ?? previous.phase;
       if (item.type === "reasoning") {
         const text = (value: ThreadItem) => Array.isArray(value.summary)
           ? value.summary.map(p => typeof p === "string" ? p : String((p as Record<string, unknown>)?.text ?? "")).join("\n\n") : String(value.text ?? "");

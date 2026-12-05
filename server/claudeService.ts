@@ -230,7 +230,7 @@ export class ClaudeService {
     const activityCursor=cursor?.match(/^claude-activity:([a-f0-9-]{36}):(\d+)$/i);
     const itemCursor=cursor?.match(/^claude-items:([a-f0-9-]{36}):(\d+)$/i),cursorMatch=activityCursor??itemCursor;
     if(cursor&&!cursorMatch)throw new AppError('invalid_cursor','历史分页位置无效，请重新打开会话。');
-    const columns="rowid,id,created_at,length(CAST(body AS BLOB)) AS bytes,json_array_length(body,'$.items') AS item_count,json_extract(body,'$.status') AS status,json_extract(body,'$.items[0]') AS user_item";
+    const columns="rowid,id,created_at,octet_length(body) AS bytes,json_array_length(body,'$.items') AS item_count,json_extract(body,'$.status') AS status,json_extract(body,'$.items[0]') AS user_item";
     // Locate the turn with small index metadata first. Imported prompt bodies
     // are not the typed UI history and must not be JSON-decoded just to discard
     // them, especially during the first open of a long cross-runtime branch.
@@ -280,7 +280,12 @@ export class ClaudeService {
     const root=this.row(id);let row:ClaudeConversation|null=root,limit=-1;
     for(let depth=0;row&&depth<8;depth++){
       if(row.userId!==root.userId)break;
-      const found=this.storage.db.prepare("SELECT item.value FROM (SELECT body FROM turns WHERE thread_id=? ORDER BY created_at,rowid LIMIT ?) t, json_each(t.body,'$.items') item WHERE json_extract(item.value,'$.id')=? AND length(CAST(item.value AS BLOB))<=8388608 LIMIT 1").get(row.id,limit,itemId);
+      // Own thread (limit<0): walk turns_thread_time newest-first so a recent item stops after a few
+      // turns (1282 ms -> 1.4 ms on the 91k-turn/506 MB thread). No rowid tie-breaker: it adds a
+      // sorter that must drain the whole thread before LIMIT 1 can return.
+      const found=(limit<0
+        ?this.storage.db.prepare("SELECT item.value FROM turns t, json_each(t.body,'$.items') item WHERE t.thread_id=? AND json_extract(item.value,'$.id')=? AND length(CAST(item.value AS BLOB))<=8388608 ORDER BY t.created_at DESC LIMIT 1").get(row.id,itemId)
+        :this.storage.db.prepare("SELECT item.value FROM (SELECT body FROM turns WHERE thread_id=? ORDER BY created_at,rowid LIMIT ?) t, json_each(t.body,'$.items') item WHERE json_extract(item.value,'$.id')=? AND length(CAST(item.value AS BLOB))<=8388608 LIMIT 1").get(row.id,limit,itemId));
       if(found)return JSON.parse(String(found.value));
       const migrated=depth===0?await migratedHistoryItem(this.storage,row,itemId):null;if(migrated)return migrated;
       limit=row.inheritedTurnCount??0;row=row.parentThreadId&&limit?this.storage.get(row.parentThreadId):null;

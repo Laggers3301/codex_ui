@@ -7,10 +7,11 @@ import {rolloutSourcePath} from './rolloutStorage.js';
  * and yielded. The test runs on the raw bytes, so the multi-megabyte tool-output lines that
  * billing never looks at are not materialised as JS strings at all. Without it every line is
  * yielded exactly as before. */
-export async function* billingLines(file:string,needles?:readonly string[]){
+export async function* billingLines(file:string,needles?:readonly string[],startOffset=0){
   const wanted=needles?.map(needle=>Buffer.from(needle,'utf8'));
   const keep=(line:Buffer)=>!wanted||wanted.some(needle=>line.includes(needle));
-  const source=await rolloutSourcePath(file),input=createReadStream(source);
+  const source=await rolloutSourcePath(file);
+  const input=createReadStream(source,startOffset>0&&!source.endsWith('.zst')?{start:startOffset}:undefined);
   const stream=source.endsWith('.zst')?input.pipe(createZstdDecompress()):input;
   if(stream!==input)input.on('error',error=>stream.destroy(error));
   let chunks:Buffer[]=[],bytes=0,oversized=false;

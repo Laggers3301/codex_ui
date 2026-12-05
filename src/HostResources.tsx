@@ -5,7 +5,7 @@ import { ComposerGlassMaterial } from "./ComposerGlassMaterial";
 import type { HostNetworkProbeResult, HostResources } from "../shared/hostResources";
 import "./hostResources.css";
 
-export const RESOURCE_REFRESH_MS = 10_000;
+export const RESOURCE_REFRESH_MS = 30_000;
 const NETWORK_SUMMARY_MS = 8_000;
 
 export function useHostResources(userId: string) {

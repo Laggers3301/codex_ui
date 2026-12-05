@@ -30,5 +30,5 @@ test('launcher repairs style even when old language/delegation rules are already
  }finally{fs.rmSync(home,{recursive:true,force:true});}
 });
 test('style is a chat default with independent parent summaries, not a forced document format or hidden certainty',()=>{
- for(const text of ['父项本身概括','必要时三层','代码、命令、日志、论文、邮件','用户明确要求其他格式','未核实的事实','子代理'])assert(responseStyleInstructions.includes(text));
+ for(const text of ['连贯的段落','列表只用于真正并列','代码、命令、日志、论文、邮件','用户明确要求其他格式','未核实的事实','子代理'])assert(responseStyleInstructions.includes(text));
 });

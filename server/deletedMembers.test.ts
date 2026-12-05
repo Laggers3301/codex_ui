@@ -62,12 +62,12 @@ describe("deleted Web members", () => {
 
   it("reads saved names for both cached leaderboard periods and applies later edits immediately", () => {
     const auth = JSON.parse(fs.readFileSync(authPath, "utf8"));
-    auth.users.bob = { ...auth.users.kept, displayName: "用户确认姓名" };
+    auth.users.wxr = { ...auth.users.kept, displayName: "用户确认姓名" };
     fs.writeFileSync(authPath, JSON.stringify(auth));
-    const scope = { totalTokens: 1, users: [{ userId: "bob", totalTokens: 1, quotaPercent: 10, models: [] }] };
+    const scope = { totalTokens: 1, users: [{ userId: "wxr", totalTokens: 1, quotaPercent: 10, models: [] }] };
     const board = { quotaAccountCount: 4, currentCycle: scope, lifetime: scope } as never;
     expect(presentLeaderboard(board).currentCycle.users[0].displayName).toBe("用户确认姓名");
-    auth.users.bob.displayName = "新姓名";
+    auth.users.wxr.displayName = "新姓名";
     fs.writeFileSync(authPath, JSON.stringify(auth));
     const presented = presentLeaderboard(board);
     expect(presented.currentCycle.users[0].displayName).toBe("新姓名");

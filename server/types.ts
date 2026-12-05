@@ -1,26 +1,5 @@
-export type SandboxMode = "read-only" | "workspace-write" | "danger-full-access";
-export type ApprovalPolicy = "untrusted" | "on-request" | "never";
-export type ReasoningEffort = "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
-
-export interface UserProfile {
-  id: string;
-  name: string;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface Project {
-  id: string;
-  userId: string;
-  name: string;
-  rootPath: string;
-  defaultModel: string;
-  defaultReasoningEffort: ReasoningEffort;
-  defaultSandbox: SandboxMode;
-  defaultApprovalPolicy: ApprovalPolicy;
-  createdAt: string;
-  updatedAt: string;
-}
+import type { ApprovalPolicy, ReasoningEffort, SandboxMode } from "../shared/apiTypes.js";
+export type { ApprovalPolicy, LocalSendSettings, Project, ReasoningEffort, SandboxMode, UserProfile } from "../shared/apiTypes.js";
 
 export interface CreateProjectInput {
   name: string;
@@ -39,16 +18,6 @@ export interface UpdateProjectInput {
   defaultReasoningEffort?: ReasoningEffort;
   defaultSandbox?: SandboxMode;
   defaultApprovalPolicy?: ApprovalPolicy;
-}
-
-export interface LocalSendSettings {
-  sshHost: string;
-  sshPort: number;
-  sshUser: string;
-  destinationPath: string;
-  identityFile: string;
-  outputPath: string;
-  updatedAt: string | null;
 }
 
 export interface UpdateLocalSendSettingsInput {

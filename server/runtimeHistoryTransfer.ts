@@ -293,6 +293,7 @@ export class RuntimeHistoryTransfer {
         if(p.type==="reasoning"){skippedInternal++;continue;}
         const message=portableCodexItem(p);
         if(!message){if(p.type!=="message")skippedInternal++;continue;}
+        message.text=sanitizeTransferText(message.text);
         if(p.id&&seen.has(p.id))continue;if(p.id)seen.add(p.id);
         const body=JSON.stringify(message);
         if(batch.add([row.id,rawMessages++,turnId,body],Buffer.byteLength(body))){row.messageCount=rawMessages;this.checkpoint(row);await yieldToRequests();}
@@ -307,6 +308,7 @@ export class RuntimeHistoryTransfer {
         if(raw.uuid&&seen.has(raw.uuid))continue;if(raw.uuid)seen.add(raw.uuid);
         const message=portableClaudeMessage(raw);
         if(!message){skippedInternal++;continue;}
+        message.text=sanitizeTransferText(message.text);
         const body=JSON.stringify(message);
         if(batch.add([row.id,rawMessages++,null,body],Buffer.byteLength(body))){row.messageCount=rawMessages;this.checkpoint(row);await yieldToRequests();}
         if(raw.type==='assistant'&&raw.sessionId===selectedNativeSession&&(
@@ -385,7 +387,7 @@ export class RuntimeHistoryTransfer {
     row.phase="importing";this.save(row);
     // No turn/start is issued. inject_items only appends local model history.
     let turnId = `migration-${row.id}-0`;
-    for(const message of this.messages(row.id)) {
+    for(const message of boundCodexMigration([...this.messages(row.id)], row.sourceName)) {
       if (message.role === "user") turnId = `migration-${row.id}-${row.importedCount}`;
       await this.bridge.request("thread/inject_items",{threadId:row.targetThreadId,items:[{type:"message",role:message.role,
         // Native injection updates prompt history, not thread/read's turns.
@@ -394,6 +396,7 @@ export class RuntimeHistoryTransfer {
         content:[{type:message.role==="assistant"?"output_text":"input_text",text:message.text}]}]},60_000);
       row.importedCount++;this.save(row);
     }
+    row.importedCount=Math.max(row.importedCount,row.messageCount);this.save(row); // omitted messages count as handled
     await this.bridge.request("thread/name/set",{threadId:row.targetThreadId,name:`${row.sourceName} · 迁移`});
     this.store.registerThreadOwner({threadId:row.targetThreadId,userId:row.userId,projectId:row.projectId,rootPath:project.rootPath,model:row.targetModel,reasoningEffort:row.targetReasoningEffort??"medium"});
   }
@@ -402,6 +405,36 @@ export class RuntimeHistoryTransfer {
 /** Runtime-specific tools, signatures and hidden reasoning are never replayed
  * as executable native operations in a different engine. Their visible data
  * is kept verbatim as quoted history; the original JSONL is archived too. */
+// Migrated tool results used to carry base64 screenshots verbatim: one ReClaude
+// migration produced a 380 MB Codex thread that could never be sampled or compacted.
+const TRANSFER_MESSAGE_MAX_CHARS = 40_000;
+/** Rough token estimate: CJK ~1 token/char, other text ~4 chars/token. */
+export function estimateTransferTokens(text: string): number {
+  const cjk = (text.match(/[　-鿿＀-￯]/g) ?? []).length;
+  return cjk + Math.ceil((text.length - cjk) / 4);
+}
+export function sanitizeTransferText(text: string): string {
+  const stripped = text
+    .replace(/data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]+/gi, "[图片已省略]")
+    .replace(/"data":"[A-Za-z0-9+/=]{200,}"/g, '"data":"[图片已省略]"');
+  return stripped.length > TRANSFER_MESSAGE_MAX_CHARS ? `${stripped.slice(0, TRANSFER_MESSAGE_MAX_CHARS)}\n…（迁移时已截断，原文 ${stripped.length} 字符）` : stripped;
+}
+const isTransferToolNoise = (text: string) => /^\[历史(工具调用|工具结果|附件记录)/.test(text);
+/** Keep the newest messages within an estimated-token budget (the target model's context is
+ * finite); older ones stay in the source thread and are listed in a leading note. */
+export function boundCodexMigration(messages: TransferMessage[], sourceName: string, budgetTokens = 150_000): TransferMessage[] {
+  const clean = messages.map((message) => ({ ...message, text: sanitizeTransferText(message.text) }));
+  let used = 0, start = clean.length;
+  while (start > 0 && used + estimateTransferTokens(clean[start - 1].text) <= budgetTokens) used += estimateTransferTokens(clean[--start].text);
+  if (start === 0) return clean;
+  const earlier = clean.slice(0, start).filter((message) => message.role === "user" && !isTransferToolNoise(message.text))
+    .map((message) => `- ${message.text.replace(/\s+/g, " ").slice(0, 90)}`);
+  let index = earlier.join("\n");
+  if (index.length > 20_000) index = "（更早的请求已省略）\n" + index.slice(-20_000);
+  const note = [`[迁移说明] 原会话「${sourceName}」共 ${clean.length} 条历史消息，超出模型上下文。较早的 ${start} 条未注入本会话，完整内容仍保留在原会话中；下面只保留最近的对话。`,
+    earlier.length ? `较早的用户请求索引：\n${index}` : ""].filter(Boolean).join("\n\n");
+  return [{ role: "user", text: note }, ...clean.slice(start)];
+}
 export function portableCodexItem(p:Row):TransferMessage|null {
   if(p.type==="message") {
     const role=p.role==="assistant"?"assistant":"user";

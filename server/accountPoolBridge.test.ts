@@ -71,6 +71,52 @@ function candidate(
 }
 
 describe("account-pool routing policy", () => {
+  it("logs out only the configured account on live zero allowance, even with Credits, and keeps the latch across restart", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "quota-logout-"));
+    const homes = ["cutoff", "other"].map(id => fs.mkdtempSync(path.join(root, id)));
+    const files = homes.map(home => path.join(home, "auth.json"));
+    for (const file of files) fs.writeFileSync(file, "{}");
+    let used = 99.95, fail = false, reset = Date.now() / 1000 + 600, logoutCount = 0;
+    class LiveBridge extends QuotaCodexBridge {
+      override async request(method: string, params?: unknown): Promise<unknown> {
+        if (method === "account/rateLimits/read") {
+          if (fail) throw new Error("network unavailable");
+          return { rateLimits: { limitId: "codex", primary: { usedPercent: used, resetsAt: reset }, credits: { hasCredits: true, balance: "1000" } } };
+        }
+        if (method === "account/logout") { logoutCount++; fs.unlinkSync(files[0]); return {}; }
+        if (method === "account/read" && !fs.existsSync(files[0])) return { account: null };
+        return super.request(method, params);
+      }
+    }
+    const bridge = new LiveBridge();
+    const config = { accounts: [
+      { id: "cutoff", label: "cutoff", codexHome: homes[0], logoutOnQuotaExhaustion: true },
+      { id: "other", label: "other", codexHome: homes[1] }
+    ] };
+    const fake = (_home: string, id: string) => (id === "cutoff" ? bridge : new QuotaCodexBridge()) as unknown as CodexBridge;
+    const pool = new AccountPoolBridge(config, root, fake);
+    try {
+      await pool.checkQuotaLogout();
+      used = 100; fail = true;
+      await pool.checkQuotaLogout();
+      fail = false; reset = Date.now() / 1000 - 60;
+      await pool.checkQuotaLogout();
+      expect(logoutCount).toBe(0);
+      reset = Date.now() / 1000 + 600;
+      await pool.checkQuotaLogout();
+      expect(logoutCount).toBe(1);
+      expect(bridge.stopped).toBe(true);
+      expect(files.map(file => fs.existsSync(file))).toEqual([false, true]);
+      expect((await pool.refreshAccountData(true)).find(a => a.id === "cutoff")).toMatchObject({ quotaLogout: "complete", routingBlocked: true, limits: {} });
+      expect(pool.getNewThreadAccount("gpt-6.2-sol", null).id).toBe("other");
+      pool.assignThreadsToAccount(["historical"], "cutoff");
+      await expect(pool.request("turn/start", { threadId: "historical" })).rejects.toMatchObject({ code: "account_quota_logged_out" });
+      await expect(pool.request("thread/read", { threadId: "historical" })).resolves.toEqual({});
+      const restarted = new AccountPoolBridge(config, root, fake);
+      try { expect(() => restarted.getNewThreadAccount("gpt-6.2-sol", null, "cutoff")).toThrow(/额度已用尽/); }
+      finally { restarted.stop(); }
+    } finally { pool.stop(); fs.rmSync(root, { recursive: true, force: true }); }
+  });
   it("allows native quota detail fallback time without extending ordinary account reads", async () => {
     const temporary=fs.mkdtempSync(path.join(os.tmpdir(), 'quota-fallback-budget-'));
     const budgets=new Map<string,number | undefined>();
@@ -181,13 +227,47 @@ describe("account-pool routing policy", () => {
     try {
       await pool.refreshAccountData(true);
       for (let i = 0; i < 3; i++) {
-        vi.setSystemTime(Date.now() + 6_000);
+        // Step past the 30 s forced-refresh cooldown so every call reaches the account.
+        vi.setSystemTime(Date.now() + 31_000);
         await pool.refreshAccountData(true);
       }
       expect(fake.requests.filter(r => r.method === "account/read").map(r => r.params)).toEqual([
         { refreshToken: false }, { refreshToken: false }, { refreshToken: false }, { refreshToken: false }
       ]);
     } finally { pool.stop(); fs.rmSync(temporary, { recursive: true, force: true }); }
+  });
+
+  it("shares one forced quota wave per 30 s cooldown but re-reads an account whose credentials changed", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-10-01T00:00:00Z"));
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-force-cooldown-"));
+    const homes = ["a", "b"].map(id => fs.mkdtempSync(path.join(root, `${id}-`)));
+    homes.forEach((home, index) => fs.writeFileSync(path.join(home, "auth.json"), JSON.stringify({ tokens: { refresh_token: `fixture-${index}` } }), { mode: 0o600 }));
+    const runtimes = [new QuotaCodexBridge(), new QuotaCodexBridge()];
+    const pool = new AccountPoolBridge({ accounts: homes.map((codexHome, index) => ({ id: ["a", "b"][index], label: ["a", "b"][index], codexHome })), stateFile: "state.json" },
+      root, (_home, id) => runtimes[id === "a" ? 0 : 1] as unknown as CodexBridge);
+    const reads = () => runtimes.map(runtime => runtime.requests.filter(r => r.method === "account/read").length);
+    try {
+      await pool.refreshAccountData(true);
+      expect(reads()).toEqual([1, 1]);
+      vi.setSystemTime(Date.now() + 29_000);
+      await pool.refreshAccountData(true);
+      expect(reads()).toEqual([1, 1]);
+      // A device re-login inside the window is visible on the next explicit refresh.
+      const changed = path.join(homes[1], "auth.json");
+      fs.writeFileSync(changed, JSON.stringify({ tokens: { refresh_token: "fixture-relogin" } }), { mode: 0o600 });
+      const stamp = fs.statSync(changed).mtimeMs / 1000 + 5;
+      fs.utimesSync(changed, stamp, stamp);
+      await pool.refreshAccountData(true);
+      expect(reads()).toEqual([1, 2]);
+      // Ordinary readers never trigger it, and once read it is cooled down again.
+      await pool.refreshAccountData(false);
+      await pool.refreshAccountData(true);
+      expect(reads()).toEqual([1, 2]);
+      vi.setSystemTime(Date.now() + 31_000);
+      await pool.refreshAccountData(true);
+      expect(reads()).toEqual([2, 3]);
+    } finally { pool.stop(); fs.rmSync(root, { recursive: true, force: true }); }
   });
 
   it("keeps last known credits across restart and labels failed reads as cached", async () => {
@@ -242,6 +322,7 @@ describe("account-pool routing policy", () => {
       expect(fake.requests.filter(r => r.method === "account/read").at(-1)?.params).toEqual({ refreshToken: false });
       fake.signedIn = true;
       fs.writeFileSync(path.join(temporary, "auth.json"), JSON.stringify({ tokens: { refresh_token: "fixture-new" } }), { mode: 0o600 });
+      // Still inside the 30 s forced-refresh cooldown: the changed auth.json alone makes the account due.
       vi.setSystemTime(Date.now() + 6_000);
       const recovered = await pool.refreshAccountData(true);
       expect(fake.requests.filter(r => r.method === "account/read").at(-1)?.params).toEqual({ refreshToken: false });
@@ -568,15 +649,15 @@ describe("account-pool routing policy", () => {
     try {
       const pool = new AccountPoolBridge({
         accounts: [
-          { id: "100001", label: "100001", codexHome: accountA },
-          { id: "100003", label: "100003", codexHome: accountB }
+          { id: "260803", label: "260803", codexHome: accountA },
+          { id: "260901", label: "260901", codexHome: accountB }
         ],
         stateFile: "state.json"
       }, temporary, () => bridges[nextBridge++] as unknown as CodexBridge);
-      await pool.startThreadOnAccount("100003", { model: "gpt-6-sol" });
+      await pool.startThreadOnAccount("260901", { model: "gpt-6-sol" });
       expect(bridges[0].requests).toHaveLength(0);
       expect(bridges[1].requests).toContainEqual({ method: "thread/start", params: { model: "gpt-6-sol", config: guardConfig } });
-      expect(pool.getKnownThreadAccount("new-thread")?.id).toBe("100003");
+      expect(pool.getKnownThreadAccount("new-thread")?.id).toBe("260901");
       pool.stop();
     } finally {
       fs.rmSync(temporary, { recursive: true, force: true });
@@ -846,10 +927,108 @@ describe("account-pool routing policy", () => {
 
   it("always gives a new thread to the healthy account with more remaining quota", () => {
     const selected = selectAccountCandidate([
-      candidate("100001", 65, { activeRequests: 8, assignedThreadCount: 100 }),
-      candidate("100004", 53)
+      candidate("260803", 65, { activeRequests: 8, assignedThreadCount: 100 }),
+      candidate("260707", 53)
     ]);
-    expect(selected.id).toBe("100001");
+    expect(selected.id).toBe("260803");
+  });
+
+  it("prefers an opted-in account for new threads while both quota windows allow it", async () => {
+    vi.useFakeTimers();
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-preferred-route-"));
+    const standardHome = fs.mkdtempSync(path.join(root, "standard-"));
+    const preferredHome = fs.mkdtempSync(path.join(root, "preferred-"));
+    let weeklyUsed = 58;
+    const standard = new QuotaCodexBridge();
+    class PreferredBridge extends QuotaCodexBridge {
+      override async request(method: string, params?: unknown): Promise<unknown> {
+        if (method === "account/rateLimits/read" && !this.failLimits) {
+          return { rateLimits: { primary: { usedPercent: 0 }, secondary: { usedPercent: weeklyUsed } } };
+        }
+        return super.request(method, params);
+      }
+    }
+    const preferred = new PreferredBridge();
+    const pool = new AccountPoolBridge({
+      accounts: [
+        { id: "standard", label: "Standard", codexHome: standardHome },
+        { id: "preferred", label: "Preferred", codexHome: preferredHome, preferForNewThreads: true }
+      ]
+    }, root, (_home, id) => (id === "preferred" ? preferred : standard) as unknown as CodexBridge);
+    try {
+      pool.assignThreadsToAccount(["existing"], "standard");
+      const snapshots = await pool.refreshAccountData(true);
+      expect(snapshots.find(account => account.selectedForNewThreads)?.id).toBe("preferred");
+      expect(pool.getNewThreadAccount("gpt-6.2-sol", "fast").id).toBe("preferred");
+      expect(pool.getNewThreadAccount("gpt-6.2-sol", "fast", "standard").id).toBe("standard");
+      await pool.request("thread/start", { model: "gpt-6.2-sol", serviceTier: "fast" });
+      expect(pool.getKnownThreadAccount("new-thread")?.id).toBe("preferred");
+      expect(pool.getKnownThreadAccount("existing")?.id).toBe("standard");
+      expect(pool.getBranchRoutingDecision("existing").targetAccount.id).toBe("standard");
+
+      // Past the 30 s forced-refresh cooldown, so the refresh reaches both accounts.
+      weeklyUsed = 100;
+      vi.setSystemTime(Date.now() + 31_000);
+      expect((await pool.refreshAccountData(true)).find(account => account.selectedForNewThreads)?.id).toBe("standard");
+      expect(pool.getNewThreadAccount("gpt-6.2-sol", "fast").id).toBe("standard");
+      await pool.request("thread/start", { model: "gpt-6.2-sol", serviceTier: "fast" });
+      expect(pool.getKnownThreadAccount("new-thread")?.id).toBe("standard");
+      weeklyUsed = 58;
+      preferred.failLimits = true;
+      vi.setSystemTime(Date.now() + 31_000);
+      expect((await pool.refreshAccountData(true)).find(account => account.selectedForNewThreads)?.id).toBe("standard");
+    } finally {
+      pool.stop();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    { plan: "plus", routingPaused: false, message: "Plus 套餐", code: "plus_routing_disabled" },
+    { plan: "pro", routingPaused: true, message: "已暂停分配", code: "account_routing_paused" }
+  ])("keeps history and quota readable for blocked routing ($code)", async ({ plan, routingPaused, message, code }) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-plus-routing-"));
+    const proHome = fs.mkdtempSync(path.join(root, "pro-"));
+    const plusHome = fs.mkdtempSync(path.join(root, "plus-"));
+    const claims = Buffer.from(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_plan_type: plan } })).toString("base64url");
+    fs.writeFileSync(path.join(plusHome, "auth.json"), JSON.stringify({ tokens: { access_token: `x.${claims}.x` } }));
+    class PlusBridge extends QuotaCodexBridge {
+      override async request(method: string, params?: unknown): Promise<unknown> {
+        if (method === "account/rateLimits/read") return { rateLimits: { planType: plan, primary: { usedPercent: 0 } } };
+        return super.request(method, params);
+      }
+    }
+    const plus = new PlusBridge();
+    const pro = new QuotaCodexBridge();
+    const pool = new AccountPoolBridge({
+      accounts: [
+        { id: "plus", label: "Plus", codexHome: plusHome, preferForNewThreads: true, routingPaused },
+        { id: "pro", label: "Pro", codexHome: proHome }
+      ]
+    }, root, (_home, id) => (id === "plus" ? plus : pro) as unknown as CodexBridge);
+    try {
+      expect(pool.getNewThreadAccount("gpt-6.2-sol", "fast").id).toBe("pro");
+      pool.assignThreadsToAccount(["old-plus"], "plus");
+      const snapshots = await pool.refreshAccountData(true);
+      expect(snapshots.find(account => account.id === "plus")).toMatchObject({ health: "ready", selectedForNewThreads: false, routingBlocked: true });
+      await pool.request("thread/start", { model: "gpt-6.2-sol", serviceTier: "fast" });
+      expect(pool.getKnownThreadAccount("new-thread")?.id).toBe("pro");
+      expect(() => pool.getNewThreadAccount("gpt-6.2-sol", null, "plus")).toThrow(message);
+      expect(pool.getBranchRoutingDecision("old-plus", "gpt-6.2-sol").targetAccount.id).toBe("pro");
+      expect(() => pool.getBranchRoutingDecision("old-plus", "gpt-6.2-sol", "plus")).toThrow(message);
+      await expect(pool.startThreadOnAccount("plus", {})).rejects.toMatchObject({ code });
+      await expect(pool.forkThreadOnAccount("plus", { threadId: "old-plus" })).rejects.toMatchObject({ code });
+      for (const method of ["turn/start", "turn/steer", "thread/queue/add", "thread/queue/start"]) {
+        await expect(pool.request(method, { threadId: "old-plus" })).rejects.toMatchObject({ code });
+      }
+      await pool.request("thread/read", { threadId: "old-plus" });
+      expect(plus.requests).toContainEqual({ method: "thread/read", params: { threadId: "old-plus" } });
+      expect(pool.getKnownThreadAccount("old-plus")?.id).toBe("plus");
+      expect(plus.requests.every(request => request.method.startsWith("account/") || request.method === "thread/read")).toBe(true);
+    } finally {
+      pool.stop();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("routes a new thread only to an account whose catalog lists the requested model", async () => {
@@ -878,6 +1057,9 @@ describe("account-pool routing policy", () => {
         return fake as unknown as CodexBridge;
       });
 
+      expect(pool.getNewThreadAccount("gpt-6-sol", null).id).toBe("account-b");
+      expect(() => pool.getNewThreadAccount("gpt-6-sol", null, "account-a")).toThrow(/does not support/);
+      expect(() => pool.getNewThreadAccount("no-such-model", null)).toThrow(/No configured Codex account/);
       await pool.request("thread/start", { model: "gpt-6-sol" });
 
       expect(bridges[0].requests).toHaveLength(0);
@@ -1037,9 +1219,42 @@ describe("account-pool routing policy", () => {
       const second = await pool.refreshAccountData(true);
       expect(second[0].limits).toEqual(first[0].limits);
       expect(second[0].errors.join(" ")).toContain("temporary usage endpoint failure");
+      expect(first[0].limitsUpdatedAt).toBe("2026-08-31T00:00:00.000Z");
+      expect(second[0].limitsUpdatedAt).toBe(first[0].limitsUpdatedAt);
+      expect(second[0].lastCheckedAt).not.toBe(second[0].limitsUpdatedAt);
     } finally {
       fs.rmSync(temporary, { recursive: true, force: true });
     }
+  });
+
+  it("deduplicates targeted retries, preserves successful accounts and profiles, and persists the real observation time", async () => {
+    vi.useFakeTimers();
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "quota-targeted-"));
+    const runtimes = [new QuotaCodexBridge(), new QuotaCodexBridge()];
+    const config = { accounts: runtimes.map((_, i) => ({ id: String(i), label: String(i), codexHome: path.join(root, String(i)) })), stateFile:"state.json" };
+    config.accounts.forEach(a=>fs.mkdirSync(a.codexHome));
+    const make = () => new AccountPoolBridge(config, root, (_,id) => runtimes[Number(id)] as unknown as CodexBridge);
+    const pool = make();
+    try {
+      const t = Date.now();
+      const first = await pool.refreshAccountData(true);
+      runtimes[0].failLimits = true;
+      vi.setSystemTime(t + 31_000);
+      const failed = await pool.refreshAccountData(true);
+      expect(failed[0].limitsUpdatedAt).toBe(first[0].limitsUpdatedAt);
+      runtimes.forEach(b=>b.requests.length=0);
+      runtimes[0].failLimits = false;
+      await pool.refreshAccountData(false,true);
+      expect(runtimes[0].requests).toHaveLength(0);
+      vi.setSystemTime(t + 47_000);
+      const [recovered] = await Promise.all(Array.from({length:6},()=>pool.refreshAccountData(false,true)));
+      expect(runtimes[0].requests.map(r=>r.method)).toEqual(["account/read","account/rateLimits/read"]);
+      expect(runtimes[1].requests).toHaveLength(0);
+      expect(recovered[0].errors).toEqual([]);
+      expect(recovered[0].limitsUpdatedAt).toBe(new Date(t+47_000).toISOString());
+      expect(recovered[1].limitsUpdatedAt).toBe(failed[1].limitsUpdatedAt);
+      expect(JSON.parse(fs.readFileSync(path.join(root,"state.json"),"utf8")).quotaSnapshots["0"].limitsUpdatedAt).toBe(recovered[0].limitsUpdatedAt);
+    } finally {pool.stop();fs.rmSync(root,{recursive:true,force:true});}
   });
 
   it("keeps startup, timers, changed credentials, and twenty forced quota reads non-rotating", async () => {

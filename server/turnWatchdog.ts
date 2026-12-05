@@ -109,7 +109,11 @@ export class TurnWatchdog {
     // Super-agent's bounded background scheduling principle: observations must
     // not fan out without limit and compete with interactive work. Oldest
     // unobserved turns go first; users sharing one runtime share its one slot.
-    const active = [...this.turns.values()].filter(turn => turn.probeToken !== null);
+    // A probe whose read never settled (e.g. a wedged runtime) expires after
+    // probeTimeoutMs so it cannot hold a slot or block its turn forever.
+    const probeTimeoutMs = 60_000;
+    const outstanding = (turn: WatchdogTurn) => turn.probeToken !== null && turn.lastProbeAt !== null && now - turn.lastProbeAt < probeTimeoutMs;
+    const active = [...this.turns.values()].filter(outstanding);
     const busyAccounts = new Set(active.map(turn => turn.accountId));
     const available = Math.max(0, 2 - active.length);
     const candidates = [...this.turns.values()].sort((a, b) =>
@@ -117,7 +121,7 @@ export class TurnWatchdog {
     for (const turn of candidates) {
       if (claims.length >= available) break;
       if (busyAccounts.has(turn.accountId)) continue;
-      if (now - turn.lastProgressAt < staleAfterMs || turn.probeToken !== null) continue;
+      if (now - turn.lastProgressAt < staleAfterMs || outstanding(turn)) continue;
       if (turn.lastProbeAt !== null && now - turn.lastProbeAt < probeEveryMs) continue;
       const shouldDiagnose = !turn.diagnosed;
       turn.diagnosed = true;
@@ -160,6 +164,10 @@ export class TurnWatchdog {
     if (!turn || turn.turnId !== turnId) return null;
     this.turns.delete(key);
     return turn;
+  }
+
+  all(): WatchdogTurn[] {
+    return [...this.turns.values()];
   }
 
   activeForAccount(accountId?: string | null): WatchdogTurn[] {

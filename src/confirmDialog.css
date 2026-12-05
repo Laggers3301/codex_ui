@@ -1,0 +1,46 @@
+/* In-app confirmation (ConfirmDialog.tsx). Base look comes from .modalScrim and .confirmDialog. */
+.modalScrim.appConfirmScrim {
+  z-index: 13000;
+}
+
+.confirmDialog.appConfirmDialog {
+  width: min(420px, calc(100vw - 32px));
+  min-height: 0;
+  resize: none;
+  padding: 18px 18px 14px;
+}
+
+.appConfirmDialog p {
+  white-space: pre-line;
+}
+
+.appConfirmDialog .dialogActions .iconTextButton {
+  min-height: 34px;
+  padding: 0 14px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--ui-content-muted);
+}
+
+.appConfirmDialog .dialogActions .iconTextButton:hover:not(:disabled) {
+  background: var(--ui-control-active-bg);
+  color: var(--ui-control-active-text);
+}
+
+.appConfirmDialog .dialogActions .iconTextButton.primary {
+  border-color: #5f625d;
+  background: var(--ui-action-primary-bg, #e0e2dd);
+  color: var(--ui-action-primary-text, #202120);
+}
+
+.appConfirmDialog .dialogActions .iconTextButton.danger {
+  border-color: rgba(181, 68, 68, 0.32);
+  background: rgba(181, 68, 68, 0.14);
+  color: var(--red);
+}
+
+.appConfirmDialog .dialogActions .iconTextButton:focus-visible {
+  outline: 2px solid rgba(224, 226, 221, 0.52);
+  outline-offset: 2px;
+}

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { extractImageTargetsFromText, resolveRelativeAssetTarget } from "./subagentAssets";
+import { extractExplicitMarkdownImageTargets, extractImageTargetsFromText, resolveRelativeAssetTarget } from "./subagentAssets";
 
 describe("resolveRelativeAssetTarget", () => {
   it("anchors ordinary relative asset paths to the child cwd", () => {
@@ -31,6 +31,14 @@ describe("resolveRelativeAssetTarget", () => {
 
   it("does not extract relative paths without a cwd or URL path fragments", () => {
     expect(extractImageTargetsFromText("https://example.test/assets/remote.png decoded/waving.png", false)).toEqual([]);
+  });
+
+  it("identifies explicit Markdown images so inferred previews do not duplicate them", () => {
+    const text = "![上传图](/tmp/codex_remote_uploads/gyj/run/image.png) and ![relative](<assets/my image.webp>)";
+    expect(extractExplicitMarkdownImageTargets(text)).toEqual([
+      "/tmp/codex_remote_uploads/gyj/run/image.png",
+      "assets/my image.webp"
+    ]);
   });
 
   it("never joins adjacent filenames quoted in the real repair report", () => {

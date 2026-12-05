@@ -2,9 +2,9 @@ import { chromium, webkit } from "@playwright/test";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 
-const evidence = process.env.AMBIENT_QA_DIR || new URL("../../data/backend/ambient-glow-20261021/", import.meta.url).pathname;
+const evidence = process.env.AMBIENT_QA_DIR || new URL("../data/backend/ambient-glow-20261021/", import.meta.url).pathname;
 await fs.mkdir(evidence, { recursive: true });
-const browser = await chromium.launch({ ...(process.env.QA_CHROMIUM_PATH ? { executablePath: process.env.QA_CHROMIUM_PATH } : {}), headless: true, args: ["--no-sandbox", "--disable-dev-shm-usage"] });
+const browser = await chromium.launch({ executablePath: "/home/example-user/.cache/ms-playwright/chromium-1243/chrome-linux64/chrome", headless: true, args: ["--no-sandbox", "--disable-dev-shm-usage"] });
 const results = [];
 const context = await browser.newContext({ viewport: { width: 1000, height: 900 }, reducedMotion: "no-preference" });
 const page = await context.newPage();

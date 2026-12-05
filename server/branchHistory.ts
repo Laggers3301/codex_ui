@@ -7,6 +7,7 @@ type Options = { cursor?: string; before?: number; limit: number; backgroundRefr
 const prefix = 'branch-v1:';
 const olderSourceIndexId = (file:string,id:string) => `${id}:source:${createHash('sha256').update(file).digest('hex').slice(0,16)}`;
 type BranchCursor = { segment: 'child' | 'parent'; cursor?: string };
+type ParentReference = { id: string; end: number; logicalSource: string | null };
 function encode(value: BranchCursor): string { return prefix + Buffer.from(JSON.stringify(value)).toString('base64url'); }
 function decode(cursor?: string): BranchCursor | undefined {
   if (!cursor?.startsWith(prefix)) return undefined;
@@ -16,7 +17,7 @@ function decode(cursor?: string): BranchCursor | undefined {
     return value;
   } catch { throw new Error('Invalid branch history cursor'); }
 }
-async function parentReference(file: string): Promise<{id:string;end:number}|null> {
+async function parentReference(file: string, logicalId: string): Promise<ParentReference | null> {
   const handle = await openReadableRollout(file);
   try {
     const buffer = Buffer.alloc(1024 * 1024), {bytesRead} = await handle.read(buffer, 0, buffer.length, 0);
@@ -25,27 +26,45 @@ async function parentReference(file: string): Promise<{id:string;end:number}|nul
     const base = row?.payload?.history_base;
     if (!base) return null;
     if (row.type !== 'session_meta' || row.payload.history_mode !== 'paginated' || typeof base.thread_id !== 'string' || !/^[a-f0-9-]{36}$/i.test(base.thread_id) || !Number.isSafeInteger(base.end_byte_offset) || base.end_byte_offset < 0) throw Error('Invalid branch history reference');
-    return { id: base.thread_id, end: base.end_byte_offset };
+    const forkSource = row.payload.forked_from_id;
+    const logicalSource = row.payload.id === logicalId
+      ? (typeof forkSource === 'string' && /^[a-f0-9-]{36}$/i.test(forkSource) ? forkSource : logicalId)
+      : null;
+    return { id: base.thread_id, end: base.end_byte_offset, logicalSource };
   } finally { await handle.close(); }
+}
+
+async function resolveParent(reference: ParentReference, file: string, id: string, canRead: (parentId: string) => boolean) {
+  const direct = canRead(reference.id);
+  const parentId = direct ? reference.id : reference.logicalSource;
+  if (!parentId || (!direct && !canRead(parentId))) throw Error('无权读取此分支的来源会话');
+
+  // A native fork can point to a physical segment ID that has no owner row.
+  // Look up that exact segment only under its authorized logical conversation.
+  const parentFile = await findThreadJsonlPathById(parentId, undefined,
+    !direct ? { historySegmentId: reference.id } : parentId === id ? { beforeFile: file } : {});
+  if (!parentFile) throw Error('分支来源历史暂不可用，原始记录未修改');
+  if ((await rolloutLogicalStat(parentFile)).size < reference.end) throw Error('分支来源历史不完整，原始记录未修改');
+  const indexId = !direct || parentId === id ? olderSourceIndexId(parentFile, parentId) : parentId;
+  return { parentId, parentFile, indexId };
 }
 
 /** Read one bounded page, traversing native inherited histories without copying
  * or hydrating them. Parent access must be authorized independently. */
 export async function readBranchHistoryPage(file: string, id: string, options: Options, canRead: (parentId:string)=>boolean, ancestry: string[] = []): Promise<any> {
   if (ancestry.length >= 16 || ancestry.includes(`${id}:${file}`)) throw Error('Branch history ancestry is cyclic or too deep');
-  const reference = await parentReference(file);
+  const reference = await parentReference(file, id);
   if (!reference) return readIndexedThreadPage(file, options.indexThreadId ?? id, options);
-  if (!canRead(reference.id)) throw Error('无权读取此分支的来源会话');
-  const parentFile = await findThreadJsonlPathById(reference.id, undefined, reference.id === id ? {beforeFile:file} : {});
-  if (!parentFile) throw Error('分支来源历史暂不可用，原始记录未修改');
-  if ((await rolloutLogicalStat(parentFile)).size < reference.end) throw Error('分支来源历史不完整，原始记录未修改');
-  const branchCursor = decode(options.cursor);
+  const { parentId, parentFile, indexId } = await resolveParent(reference, file, id, canRead);
+  // Search hits and /position return plain index cursors of this thread's own
+  // records (the child segment). Dropping them silently served the newest page.
+  const branchCursor = decode(options.cursor) ?? (options.cursor ? { segment: 'child' as const, cursor: options.cursor } : undefined);
   const local = await readIndexedThreadPage(file, options.indexThreadId ?? id, { ...options, cursor: branchCursor?.segment === 'child' ? branchCursor.cursor : undefined, before: branchCursor ? 0 : options.before });
   const parentNeeded = branchCursor?.segment === 'parent' || (!branchCursor && (options.before ?? 0) >= local.history.totalItems) || (!branchCursor && local.history.totalItems === 0);
   if (parentNeeded) {
-    const parent = await readBranchHistoryPage(parentFile, reference.id, {
+    const parent = await readBranchHistoryPage(parentFile, parentId, {
       limit: options.limit, maxEndOffset: reference.end, backgroundRefresh: options.backgroundRefresh,
-      indexThreadId: reference.id === id ? olderSourceIndexId(parentFile,reference.id) : undefined,
+      indexThreadId: indexId,
       cursor: branchCursor?.segment === 'parent' ? branchCursor.cursor : undefined,
       before: branchCursor ? 0 : Math.max(0, (options.before ?? 0) - local.history.totalItems)
     }, canRead, [...ancestry,`${id}:${file}`]);
@@ -65,10 +84,8 @@ export async function readBranchHistoryItem(file:string,id:string,itemId:string,
   if (ancestry.length >= 16 || ancestry.includes(`${id}:${file}`)) throw Error('Branch history ancestry is cyclic or too deep');
   const own = await readIndexedThreadItem(file,indexThreadId,itemId,{maxEndOffset});
   if (own) return own;
-  const reference=await parentReference(file);
+  const reference=await parentReference(file,id);
   if (!reference) return null;
-  if (!canRead(reference.id)) throw Error('无权读取此分支的来源会话');
-  const parentFile=await findThreadJsonlPathById(reference.id,undefined,reference.id===id?{beforeFile:file}:{});
-  if (!parentFile || (await rolloutLogicalStat(parentFile)).size < reference.end) throw Error('分支来源历史暂不可用，原始记录未修改');
-  return readBranchHistoryItem(parentFile,reference.id,itemId,canRead,reference.end,[...ancestry,`${id}:${file}`],reference.id===id?olderSourceIndexId(parentFile,reference.id):reference.id);
+  const { parentId, parentFile, indexId } = await resolveParent(reference,file,id,canRead);
+  return readBranchHistoryItem(parentFile,parentId,itemId,canRead,reference.end,[...ancestry,`${id}:${file}`],indexId);
 }

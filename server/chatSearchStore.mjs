@@ -1,5 +1,9 @@
 import { DatabaseSync } from 'node:sqlite';
-import { setImmediate as yieldTurn } from 'node:timers/promises';
+import { setImmediate as yieldTurn, setTimeout as pause } from 'node:timers/promises';
+
+// After each batch the indexer rests as long as the batch took (within these bounds). A huge first-time index then
+// uses about half of the disk instead of all of it, so interactive reads sharing the disk are not starved.
+const MIN_PAUSE_MS = 5, MAX_PAUSE_MS = 150;
 
 // Hex tokens keep punctuation, Chinese and surrogate pairs literal. A small
 // unigram/bigram index handles short substrings; every candidate is verified
@@ -25,6 +29,7 @@ export class ChatSearchStore {
       PRAGMA journal_mode=WAL;
       PRAGMA busy_timeout=5000;
       PRAGMA synchronous=NORMAL;
+      PRAGMA journal_size_limit=268435456;
       PRAGMA cache_size=-8192;
       CREATE TABLE IF NOT EXISTS documents (
         id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, ordinal INTEGER NOT NULL,
@@ -50,6 +55,20 @@ export class ChatSearchStore {
     this.ready = false;
     this.error = null;
     this.generation = 0;
+  }
+
+  /** Upserts the thread row. A finished thread records the version it was indexed at; an unfinished one records
+   *  source_updated=-1, which never equals a real version, so the next pass resumes from last_ordinal rather than
+   *  skipping the thread as up to date (or starting over after a restart). */
+  writeThreadRow(file, metadata, ordinal, lastId, preview, sourceSize, sourceUpdated) {
+    this.db.prepare(`INSERT INTO threads(thread_id,inode,file_path,source_size,source_updated,last_ordinal,last_record_id,preview,created_at,updated_at,source_generation)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(thread_id) DO UPDATE SET
+      inode=excluded.inode,file_path=excluded.file_path,source_size=excluded.source_size,source_updated=excluded.source_updated,
+      last_ordinal=excluded.last_ordinal,last_record_id=excluded.last_record_id,preview=excluded.preview,
+      created_at=excluded.created_at,updated_at=excluded.updated_at,source_generation=excluded.source_generation`).run(
+      file.thread_id, file.inode, file.file_path, sourceSize, sourceUpdated, ordinal, lastId, preview,
+      Date.parse(metadata.timestamp ?? '') / 1000 || file.mtime_ms / 1000, file.mtime_ms / 1000, file.index_generation ?? 0
+    );
   }
 
   clearThread(threadId) {
@@ -115,6 +134,7 @@ export class ChatSearchStore {
           const rows = this.source.prepare(`SELECT ordinal, record_id, turn_id, kind, search_text FROM thread_records
             WHERE thread_id=? AND ordinal>? AND kind IN ('user','agent') ORDER BY ordinal LIMIT 64`).iterate(file.thread_id, ordinal);
           let rowCount = 0;
+          const batchStarted = performance.now();
           this.db.exec('BEGIN');
           try {
             for (const row of rows) {
@@ -130,19 +150,14 @@ export class ChatSearchStore {
               ordinal = row.ordinal;
               lastId = row.record_id;
             }
+            // Save progress with the batch it covers, atomically, so an interruption loses at most one batch.
+            if (rowCount) this.writeThreadRow(file, metadata, ordinal, lastId, preview, 0, -1);
             this.db.exec('COMMIT');
           } catch (error) { this.db.exec('ROLLBACK'); throw error; }
           if (!rowCount) break;
-          await yieldTurn();
+          await pause(Math.min(MAX_PAUSE_MS, Math.max(MIN_PAUSE_MS, performance.now() - batchStarted)));
         }
-        this.db.prepare(`INSERT INTO threads(thread_id,inode,file_path,source_size,source_updated,last_ordinal,last_record_id,preview,created_at,updated_at,source_generation)
-          VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(thread_id) DO UPDATE SET
-          inode=excluded.inode,file_path=excluded.file_path,source_size=excluded.source_size,source_updated=excluded.source_updated,
-          last_ordinal=excluded.last_ordinal,last_record_id=excluded.last_record_id,preview=excluded.preview,
-          created_at=excluded.created_at,updated_at=excluded.updated_at,source_generation=excluded.source_generation`).run(
-          file.thread_id, file.inode, file.file_path, file.indexed_offset, file.updated_at, ordinal, lastId, preview,
-          Date.parse(metadata.timestamp ?? '') / 1000 || file.mtime_ms / 1000, file.mtime_ms / 1000, file.index_generation ?? 0
-        );
+        this.writeThreadRow(file, metadata, ordinal, lastId, preview, file.indexed_offset, file.updated_at);
         this.generation++;
         await yieldTurn();
       }
@@ -225,6 +240,35 @@ export class ChatSearchStore {
         query, snippet: row.snippet.replace(/\s+/g, ' '),
         cursor: Buffer.from(JSON.stringify({ v: 1, t: threadId, o: row.ordinal + 1 })).toString('base64url') };
     }), total: rows[0]?.hit_count ?? 0, indexing: !this.ready };
+  }
+
+  /** Hits in a migrated thread's frozen display history (reclaude transfers/<id>/display.sqlite). The native rollout
+   *  keeps a model-input copy of that transcript under other record and turn IDs which the page never renders, so
+   *  native hits there cannot be located; search what is displayed instead. Message items only, like the native
+   *  index (user/agent). turnId mirrors projection() in migrationDisplay.ts for claude-code sources; the cursor
+   *  ({v,t,ds}) is resolved by readMigrationDisplay. */
+  searchDisplayHits(file, threadId, transferId, rawQuery, limit = 1000) {
+    const query = String(rawQuery).trim().toLowerCase();
+    if (!query) return { data: [], total: 0 };
+    const display = new DatabaseSync(file, { readOnly: true });
+    try {
+      display.exec('PRAGMA busy_timeout=1000');
+      const mapping = display.prepare('SELECT last_user FROM mappings WHERE seq=?');
+      const rows = display.prepare(`SELECT seq, turn_id, item_id, json_extract(header,'$.portableSeq') AS portable,
+        json_extract(body,'$.text') AS text FROM items
+        WHERE json_extract(body,'$.type') IN ('agentMessage','userMessage') AND instr(lower(json_extract(body,'$.text')),?)>0
+        ORDER BY seq ASC LIMIT ?`).all(query, Math.min(2000, Math.max(1, limit)));
+      return { data: rows.map(row => {
+        const last = Number.isSafeInteger(row.portable) ? mapping.get(row.portable) : undefined;
+        const turnId = last && Number(last.last_user) >= 0
+          ? `migration-${transferId}-${last.last_user}` : `migration-history:${transferId}:${row.turn_id}`;
+        const text = String(row.text ?? '');
+        const at = Math.max(0, text.toLowerCase().indexOf(query));
+        return { threadId, turnId, itemId: row.item_id, query,
+          snippet: text.slice(Math.max(0, at - 50), at + query.length + 160).replace(/\s+/g, ' '),
+          cursor: Buffer.from(JSON.stringify({ v: 1, t: threadId, ds: row.seq })).toString('base64url') };
+      }), total: rows.length };
+    } finally { display.close(); }
   }
 
   close() { this.db.close(); this.source.close(); }

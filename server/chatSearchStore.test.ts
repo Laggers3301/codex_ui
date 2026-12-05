@@ -52,6 +52,37 @@ describe('message-only chat search', () => {
     expect(checkpoint.log).toBeGreaterThan(0);
     expect(checkpoint.checkpointed).toBe(checkpoint.log);
   });
+  it('saves progress with every batch, so an interrupted index resumes instead of starting over', async () => {
+    thread('big', Array.from({ length: 200 }, (_, i) => `message ${i}`));
+    const db = (search as any).db;
+    const realExec = db.exec.bind(db);
+    let begins = 0;
+    db.exec = (sql: string) => { if (sql === 'BEGIN' && ++begins === 3) throw new Error('simulated crash'); return realExec(sql); };
+    await expect(search.sync()).rejects.toThrow('simulated crash');
+    db.exec = realExec;
+    // Two full batches of 64 were committed together with their progress marker (-1: not finished).
+    expect(db.prepare('SELECT last_ordinal, source_updated FROM threads WHERE thread_id=?').get('big')).toMatchObject({ last_ordinal: 128, source_updated: -1 });
+    expect(db.prepare('SELECT count(*) AS n FROM documents').get().n).toBe(128);
+    expect(search.search([owner('big')], 'message 100').total).toBe(1); // what is indexed is already searchable
+    // The next pass reads the source from the saved position, not from the start.
+    const starts: number[] = [];
+    const source = (search as any).source, realPrepare = source.prepare.bind(source);
+    source.prepare = (sql: string) => {
+      const statement = realPrepare(sql);
+      if (/FROM thread_records/.test(sql) && /LIMIT 64/.test(sql)) { const iterate = statement.iterate.bind(statement); statement.iterate = (...args: unknown[]) => { starts.push(Number(args[1])); return iterate(...args); }; }
+      return statement;
+    };
+    await search.sync();
+    source.prepare = realPrepare;
+    expect(starts[0]).toBe(128);
+    expect(db.prepare('SELECT count(*) AS n FROM documents').get().n).toBe(200);
+    expect(db.prepare('SELECT last_ordinal, source_updated FROM threads WHERE thread_id=?').get('big')).toMatchObject({ last_ordinal: 200, source_updated: 1 });
+    expect(search.search([owner('big')], 'message 199').total).toBe(1);
+    // Finished and unchanged: the following pass skips it.
+    starts.length = 0; source.prepare = (sql: string) => { const st = realPrepare(sql); if (/LIMIT 64/.test(sql)) starts.push(-1); return st; };
+    await search.sync(); source.prepare = realPrepare;
+    expect(starts).toEqual([]);
+  });
   it('groups before pagination; a large thread cannot crowd out other threads', async () => {
     thread('long', Array.from({length:120}, () => 'Markdown result'));
     thread('short', ['Markdown other']);

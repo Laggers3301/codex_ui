@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 export function needsFeishuAuthorization(item: unknown): boolean {
   if (!item || typeof item !== "object") return false;
@@ -12,8 +12,11 @@ export function needsFeishuAuthorization(item: unknown): boolean {
 }
 
 /** Small authenticated local query; never contacts Feishu or executes a write. */
-export function useFeishuAttention(userId: string, threadId: string | undefined, onOpen: () => void) {
+export function useFeishuAttention(userId: string, threadId: string | undefined, onOpen: () => void, turnActive = false) {
   const [count, setCount] = useState(0);
+  const turnActiveRef = useRef(turnActive);
+  turnActiveRef.current = turnActive;
+  const kickRef = useRef<() => void>(() => {});
   useEffect(() => {
     setCount(0);
     if (!threadId) return;
@@ -35,10 +38,19 @@ export function useFeishuAttention(userId: string, threadId: string | undefined,
       } catch { /* A temporary disconnect must not interrupt the conversation. */ }
       finally { inFlight = false; }
     };
-    const poll = async () => { await refresh(); if (!disposed) timer = setTimeout(poll, 5000); };
+    // Proposals are created by Feishu tool calls inside a running turn: poll fast only then.
+    const poll = async () => {
+      await refresh();
+      if (disposed) return;
+      clearTimeout(timer);
+      timer = setTimeout(poll, turnActiveRef.current ? 5000 : 60_000);
+    };
+    kickRef.current = () => { if (!disposed) { clearTimeout(timer); void poll(); } };
     const activate = () => void refresh();
     void poll(); window.addEventListener("focus", activate); document.addEventListener("visibilitychange", activate);
     return () => { disposed = true; controller.abort(); clearTimeout(timer); window.removeEventListener("focus", activate); document.removeEventListener("visibilitychange", activate); };
   }, [userId, threadId, onOpen]);
+  // A turn starting or ending switches cadence and checks once right away.
+  useEffect(() => { kickRef.current(); }, [turnActive]);
   return count;
 }

@@ -65,5 +65,5 @@
 .hostResourcesPanel .hostResourceWarning { padding: 8px; border: 1px solid var(--ui-divider); border-radius: 8px; }
 .hostNetworkResult summary { cursor: pointer; color: var(--ui-content-muted); }
 .hostNetworkResult pre { margin: 8px 0 0; max-height: 220px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 11px; line-height: 1.6; user-select: text; }
-@media (min-width: 901px) { .threadList.collapsed .hostResourceDock {grid-template-columns:1fr}.threadList.collapsed .hostNetworkButton,.threadList.collapsed .hostResourceTile:not(:first-child) { display: none; } }
+@media (min-width: 721px) { .threadList.collapsed .hostResourceDock {grid-template-columns:1fr}.threadList.collapsed .hostNetworkButton,.threadList.collapsed .hostResourceTile:not(:first-child) { display: none; } }
 @media (prefers-reduced-motion: reduce) { .hostResourceMeter > span { transition: none; } }

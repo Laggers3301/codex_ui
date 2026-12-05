@@ -1,6 +1,9 @@
 import type { RpcEnvelope } from "./types.js";
 import { toolDescription } from "../shared/toolDescription.js";
-import { isQuestionToolName, readLiveQuestionNotification } from "../src/questionTool.js";
+import { isQuestionToolName, readLiveQuestionNotification } from "../shared/questionTool.js";
+import { isInternalAgentMessageText } from "./contextRecovery.js";
+import type { LiveReasoningMessage } from "../shared/apiTypes.js";
+export type { LiveReasoningMessage } from "../shared/apiTypes.js";
 
 type LiveTurnStatus = "running" | "completed";
 
@@ -17,20 +20,10 @@ export interface LiveAgentMessage {
   sourceItemId: string;
   threadId: string | null;
   turnId: string | null;
+  phase?: "commentary" | "final_answer";
   text: string;
   completed: boolean;
   streamState?: "streaming" | "completed" | "interrupted" | "superseded";
-  sequence: number;
-  startedAt: string;
-  updatedAt: string;
-}
-
-export interface LiveReasoningMessage {
-  itemId: string;
-  threadId: string | null;
-  turnId: string | null;
-  text: string;
-  completed: boolean;
   sequence: number;
   startedAt: string;
   updatedAt: string;
@@ -187,6 +180,7 @@ export class LiveStateStore {
   private readonly reasoningParts = new Map<string, Map<number, string>>();
   private readonly agentMessages = new Map<string, LiveAgentMessage>();
   private readonly activeAgentSegments = new Map<string, string>();
+  private readonly commentaryAgentItems = new Set<string>();
   private readonly toolItems = new Map<string, LiveToolItem>();
   private readonly activeTurns = new Map<string, LiveTurnState>();
   private nextSequence = 0;
@@ -224,6 +218,30 @@ export class LiveStateStore {
   recordNotification(envelope: RpcEnvelope): LiveStateUpdate | null {
     const params = asRecord(envelope.params);
     const method = envelope.method ?? "";
+    const item = asRecord(params.item);
+    const itemId = stringOrNull(params.itemId) ?? stringOrNull(item.id);
+    if (item.type === "agentMessage" && item.phase === "commentary" && itemId) {
+      this.commentaryAgentItems.add(itemId);
+    }
+    if (itemId && this.commentaryAgentItems.has(itemId)) {
+      if (method === "item/agentMessage/delta") {
+        const reasoning = this.recordReasoning("item/reasoning/summaryTextDelta", params);
+        return reasoning ? { kind: "reasoning", item: reasoning } : null;
+      }
+      if (/^item\/(?:agentMessage\/)?(?:started|completed)$/.test(method)) {
+        const completed = method.endsWith("completed");
+        const content = Array.isArray(item.content) ? item.content.map(value => {
+          const part = asRecord(value);
+          return ["text", "output_text"].includes(String(part.type)) && typeof part.text === "string" ? part.text : "";
+        }).join("") : "";
+        const text = typeof item.text === "string" ? item.text : content;
+        const reasoning = this.recordReasoning(completed ? "item/reasoning/completed" : "item/reasoning/started", {
+          ...params,
+          item: { ...item, id: itemId, type: "reasoning", summary: text ? [text] : [] }
+        });
+        return reasoning ? { kind: "reasoning", item: reasoning } : null;
+      }
+    }
     const reasoning = this.recordReasoning(method, params);
     if (reasoning) return { kind: "reasoning", item: reasoning };
     if (method === "item/agentMessage/delta") {
@@ -260,7 +278,20 @@ export class LiveStateStore {
         let agent = existing;
         if (!agent && fullText) agent = this.recordAgentMessageDelta({ ...params, itemId: id, delta: fullText }) ?? undefined;
         if (!agent) return null;
-        const next: LiveAgentMessage = { ...agent, text: fullText || agent.text, completed: eventPhase === "completed", streamState: eventPhase === "completed" ? "completed" : "streaming", updatedAt: new Date().toISOString() };
+      const phase = item.phase === "commentary" ? "commentary" : item.phase === "final_answer" ? "final_answer" : agent.phase;
+      const text = fullText || agent.text;
+      const internal = phase !== "commentary" && isInternalAgentMessageText(text, phase);
+      if (internal) {
+        this.commentaryAgentItems.add(id);
+        this.agentMessages.delete(id);
+        this.activeAgentSegments.delete(id);
+        const reasoning = this.recordReasoning("item/reasoning/completed", {
+          ...params,
+          item: { ...item, id, type: "reasoning", summary: text ? [text] : [] }
+        });
+        return reasoning ? { kind: "reasoning", item: reasoning } : null;
+      }
+      const next: LiveAgentMessage = { ...agent, phase, text, completed: eventPhase === "completed", streamState: eventPhase === "completed" ? "completed" : "streaming", updatedAt: new Date().toISOString() };
         this.agentMessages.set(id, next);
         return { kind: "agent", item: next };
       }
@@ -323,6 +354,7 @@ export class LiveStateStore {
     this.reasoningParts.clear();
     this.agentMessages.clear();
     this.activeAgentSegments.clear();
+    this.commentaryAgentItems.clear();
     this.toolItems.clear();
     this.activeTurns.clear();
     this.nextSequence = 0;
@@ -398,18 +430,21 @@ export class LiveStateStore {
     const resolvedTurnId = turnId ?? inferredTurn?.turnId ?? null;
     const activeSegmentId = this.activeAgentSegments.get(sourceItemId);
     const activeSegment = activeSegmentId ? this.agentMessages.get(activeSegmentId) : undefined;
+  const phase = item.phase === "commentary" ? "commentary" : item.phase === "final_answer" ? "final_answer" : activeSegment?.phase;
     if (activeSegment?.completed || activeSegment?.streamState === "superseded") return null;
     // A streamed message keeps its identity and first-seen position even when
     // an asynchronous tool completion arrives between two text deltas.
     const sequence = activeSegment?.sequence ?? ++this.nextSequence;
     const itemId = sourceItemId;
     const existing = activeSegment;
+    const nextText = `${existing?.text ?? ""}${delta}`;
     const next: LiveAgentMessage = {
       itemId,
       sourceItemId,
       threadId: resolvedThreadId ?? existing?.threadId ?? null,
       turnId: resolvedTurnId ?? existing?.turnId ?? null,
-      text: `${existing?.text ?? ""}${delta}`,
+      phase: phase ?? (isInternalAgentMessageText(nextText, phase) ? "commentary" : undefined),
+      text: nextText,
       completed: existing?.completed ?? false,
       streamState: existing?.streamState ?? "streaming",
       sequence,

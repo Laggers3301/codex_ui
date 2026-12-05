@@ -5,10 +5,17 @@ import type * as Api from "./api";
 // Node 25 ships its own incomplete localStorage global; give api.ts a plain one before it loads.
 const store = new Map<string, string>();
 vi.stubGlobal("localStorage", { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v), removeItem: (k: string) => void store.delete(k) });
-const { listModels, readReclaudeUsage, savePushSubscription } = await import("./api") as typeof Api;
+const { isWebSessionExpired, listModels, readReclaudeUsage, savePushSubscription } = await import("./api") as typeof Api;
 
 afterEach(() => vi.unstubAllGlobals());
 const response = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+
+it("redirects only for an expired web session, not unrelated 401 responses", () => {
+  expect(isWebSessionExpired(401, { error: "Authentication required." })).toBe(true);
+  expect(isWebSessionExpired(401, { error: "Unauthorized." })).toBe(false);
+  expect(isWebSessionExpired(401, { error: "用户名或密码不正确。" })).toBe(false);
+  expect(isWebSessionExpired(500, { error: "Authentication required." })).toBe(false);
+});
 
 it("shares one request between identical concurrent reads and hands every caller an independent copy", async () => {
   const fetchMock = vi.fn(async () => { await new Promise(r => setTimeout(r, 5)); return response({ data: [{ id: "m" }] }); });

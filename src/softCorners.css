@@ -65,7 +65,7 @@
   :root .conversation > .composer::before { corner-shape: inherit; }
   :root :is(.mobileUiComposerSurface,.mobileUiQueuedSubmissionStrip)::before { corner-shape: var(--ui-corner-shape, superellipse(1.6)); }
 }
-@media (max-width: 900px) { :root { --ui-radius-composer: 23px; --ui-radius-dialog: 22px; } }
+@media (max-width: 720px) { :root { --ui-radius-composer: 23px; --ui-radius-dialog: 22px; } }
 
 /* Images use one smoother, continuous corner (Gemini/iOS-like) on desktop and
    phone. Chromium draws it natively; WebKit (iPhone Safari has no corner-shape)
@@ -98,3 +98,35 @@
 :root :is(.inlineImageButton,.pendingUserImagePreview) {transition:box-shadow .18s ease,background-color .18s ease;}
 :root :is(.inlineImageButton,.pendingUserImagePreview):hover {border-color:transparent!important;box-shadow:inset 0 0 0 100vmax color-mix(in srgb,var(--ui-content) 6%,transparent)!important;}
 :root .messageItem.kind-user .pendingUserImagePreview:hover {background:#202120;} /* keep its base fill; only the tint changes */
+
+/* The image is the rounded surface itself. Any preceding card/background,
+   light-theme fill or hover tint belongs to the old tile and must not come back. */
+:root :is(
+  .messageMarkdown .inlineImageButton,
+  .inlineImagePreviewGrid .inlineImageButton,
+  .toolImagePreviewGrid .inlineImageButton,
+  .messageItem.kind-user .inlineImageButton,
+  .messageItem.kind-user .persistedUserAttachment.image
+) {
+  padding: 0 !important;
+  border: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  -webkit-mask-box-image: none !important;
+}
+:root :is(
+  .messageMarkdown .inlineImageButton,
+  .inlineImagePreviewGrid .inlineImageButton,
+  .toolImagePreviewGrid .inlineImageButton,
+  .messageItem.kind-user .inlineImageButton,
+  .messageItem.kind-user .persistedUserAttachment.image
+):is(:hover,:active,:focus-visible) {
+  padding: 0 !important;
+  border: 0 !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  -webkit-mask-box-image: none !important;
+}
+:root :is(.inlineMessageImage,.persistedUserAttachmentThumbnail) {
+  -webkit-mask-box-image: none !important;
+}

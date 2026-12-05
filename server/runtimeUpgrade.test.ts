@@ -18,12 +18,20 @@ describe("automatic runtime update safety",()=>{
   it("defers active, unknown, queued, goal-running and terminal sessions",async()=>{
     for(const override of [
       {"thread/read":{thread:{status:{type:"active"}}}},
-      {"thread/read":{thread:{status:{type:"systemError"}}}},
+      {"thread/read":{thread:{status:{type:"notLoaded"}}}},
+      {"thread/read":{thread:{}}},
       {"thread/goal/get":{goal:{status:"active"}}},
       {"thread/queue/list":{data:[{id:"queued"}]}},
       {"thread/backgroundTerminals/list":{data:[{id:"terminal"}]}},
       {"thread/queue/list":{}},
     ])expect(await runtimeIsIdle(bridge(override))).toBe(false);
+  });
+  it("an errored thread with nothing running does not block upgrades forever",async()=>{
+    const errored={"thread/read":{thread:{status:{type:"systemError"}}}};
+    expect(await runtimeIsIdle(bridge(errored))).toBe(true);
+    expect(await runtimeIsIdle(bridge({...errored,"thread/backgroundTerminals/list":{data:[{id:"terminal"}]}}))).toBe(false);
+    expect(await runtimeIsIdle(bridge({...errored,"thread/goal/get":{goal:{status:"active"}}}))).toBe(false);
+    expect(await runtimeIsIdle(bridge({...errored,"thread/queue/list":{data:[{id:"queued"}]}}))).toBe(false);
   });
   it("failed status reads never treat the account as idle",async()=>{
     const b=bridge();b.request=async()=>{throw new Error("offline");};

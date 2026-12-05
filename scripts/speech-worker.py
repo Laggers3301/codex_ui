@@ -36,6 +36,9 @@ gate = threading.BoundedSemaphore(1)
 
 
 class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    timeout = 20
+
     def log_message(self, *args):
         pass  # Do not log transcripts, headers or user recordings.
 
@@ -44,6 +47,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(payload)))
+        if status >= 400:
+            # Early rejections may leave an unread request body. Never reuse
+            # that connection as if its next bytes started a new request.
+            self.close_connection = True
+            self.send_header("Connection", "close")
         self.end_headers()
         try:
             self.wfile.write(payload)

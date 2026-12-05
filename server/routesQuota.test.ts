@@ -11,7 +11,7 @@ import { registerRoutes } from "./routes.js";
 
 class NativeFixture extends EventEmitter {
   requests: Array<{ method: string; params: unknown }> = [];
-  constructor(private readonly used: number, private readonly tokens: number) { super(); }
+  constructor(public used: number, private readonly tokens: number) { super(); }
   async request(method: string, params?: unknown): Promise<unknown> {
     this.requests.push({ method, params });
     // Keep the refresh in flight while the other HTTP readers join it.
@@ -52,8 +52,13 @@ describe("legacy quota endpoint in an account pool", () => {
         expect(native.requests.filter(request => request.method === "account/usage/read")).toHaveLength(1);
       }
       const currentTime = Date.now();
-      vi.spyOn(Date, "now").mockReturnValue(currentTime + 6000);
+      const preview = () => app.inject({ method: "GET", url: "/api/codex/new-thread-route?model=gpt-6.2-sol&serviceTier=fast" });
+      expect((await preview()).json().data?.id).toBe("a");
+      expect(natives.flatMap(native => native.requests)).toHaveLength(6);
+      vi.spyOn(Date, "now").mockReturnValue(currentTime + 31_000);
+      natives[0].used = 100;
       await app.inject({ method: "GET", url: "/api/codex/quota?refresh=true" });
+      expect((await preview()).json().data?.id).toBe("b");
       for (const native of natives) {
         expect(native.requests.filter(request => request.method === "account/read").at(-1)?.params).toEqual({ refreshToken: false });
       }

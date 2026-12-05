@@ -19,20 +19,22 @@ describe("browser routes and MCP scope", () => {
     const root = path.join(temporary, "workspace");
     fs.mkdirSync(path.join(root, "nested"), { recursive: true });
     const visibleThreads = new Set(["thread-1"]);
+    let approvalPolicy = "on-request";
     const store = {
+      getThreadExecutionSettings: () => ({ approvalPolicy }),
       getProject: (id: string, userId: string) => id === "p" && userId === "alice" ? { id, rootPath: root } : null,
       getThreadOwner: (threadId: string) => threadId === "thread-1" && visibleThreads.has(threadId)
         ? { threadId, userId: "alice", projectId: "p", rootPath: path.join(root, "nested") }
         : null,
       userCanAccessThread: (threadId: string, userId: string) => threadId === "thread-1" && userId === "alice" && visibleThreads.has(threadId)
     };
-    const calls: Array<{ userId: string; threadId: string; actor: string }> = [];
+    const calls: Array<{ userId: string; threadId: string; actor: string; noAsk?: boolean }> = [];
     const service = {
       get: () => null,
       open: async () => ({ id: "browser", status: "ready" }),
       control: async () => ({ id: "browser", status: "ready" }),
-      action: async (userId: string, threadId: string, _args: unknown, actor: string) => {
-        calls.push({ userId, threadId, actor });
+      action: async (userId: string, threadId: string, _args: unknown, actor: string, noAsk?: boolean) => {
+        calls.push({ userId, threadId, actor, noAsk });
         return { state: { id: "browser" }, text: "snapshot text" };
       },
       approve: () => undefined,
@@ -81,14 +83,22 @@ describe("browser routes and MCP scope", () => {
       });
       expect(firstCall.statusCode).toBe(200);
       expect(firstCall.json().result.content[0].text).toBe("snapshot text");
-      expect(calls).toEqual([{ userId: "alice", threadId: "thread-1", actor: "agent" }]);
+      expect(calls).toEqual([{ userId: "alice", threadId: "thread-1", actor: "agent", noAsk: false }]);
+
+      approvalPolicy = "never";
+      const afterPolicyChange = await app.inject({
+        method: "POST", url: "/api/browser/mcp", headers: { "x-codex-browser-token": tokenA },
+        payload: { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "browser_action", arguments: { action: "snapshot" } } }
+      });
+      expect(afterPolicyChange.json().result.isError).toBe(false);
+      expect(calls.at(-1)?.noAsk).toBe(true);
 
       const stillUnbound = await app.inject({
         method: "POST", url: "/api/browser/mcp", headers: { "x-codex-browser-token": tokenB },
         payload: { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "browser_action", arguments: { action: "snapshot" } } }
       });
       expect(stillUnbound.json().result.isError).toBe(true);
-      expect(calls).toHaveLength(1);
+      expect(calls).toHaveLength(2);
 
       const initialized = await app.inject({
         method: "POST", url: "/api/browser/mcp", headers: { "x-codex-browser-token": tokenA },

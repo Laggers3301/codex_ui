@@ -15,6 +15,7 @@ import "./toolTypography.css";
 import "./globalDialogs.css";
 import "./dialogControlScale.css";
 import "./drawerMotion.css";
+import "./accountMenuPolish.css";
 installClientDiagnostics();
 observePhoneViewport();
 

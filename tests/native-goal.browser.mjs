@@ -8,11 +8,11 @@ import { chromium, expect } from "@playwright/test";
 import WebSocket from "ws";
 
 const url = process.env.NATIVE_GOAL_QA_URL || "http://127.0.0.1:4575";
-const username = process.env.DOCUMENT_QA_USER || "qa-user";
+const username = process.env.DOCUMENT_QA_USER || "gyj";
 if (!process.env.DOCUMENT_QA_PASSWORD) throw new Error("Set the authorized QA login password.");
-const root = await fs.mkdtemp(`/srv/codex-ui/data/users/${username}/goal-kickoff-qa-`);
+const root = await fs.mkdtemp(`/srv/codex_zerotier_remote/users/${username}/goal-kickoff-qa-`);
 const screenshots = await fs.mkdtemp("/tmp/codex-native-goal-");
-const browser = await chromium.launch({ executablePath: process.env.DOCUMENT_QA_CHROMIUM || "/home/example/.cache/ms-playwright/chromium-1243/chrome-linux64/chrome", headless: true, args: ["--no-sandbox", "--disable-dev-shm-usage"] });
+const browser = await chromium.launch({ executablePath: process.env.DOCUMENT_QA_CHROMIUM || "/home/example-user/.cache/ms-playwright/chromium-1243/chrome-linux64/chrome", headless: true, args: ["--no-sandbox", "--disable-dev-shm-usage"] });
 let ws;
 let threadId;
 const messages = [];
@@ -85,10 +85,8 @@ try {
   const page = await context.newPage();
   const errors = []; page.on("pageerror", error => errors.push(error.message));
   await page.goto(`${url}/?project=${encodeURIComponent(project.id)}&thread=${encodeURIComponent(threadId)}`, { waitUntil: "domcontentloaded" });
-  await expect(page.locator(".goalProgressStatus")).toHaveText("持续目标 · 已完成", { timeout: 60_000 });
-  await expect(page.locator(".goalProgressStatus")).toBeVisible();
-  await expect(page.locator(".goalProgress .threadActivityIcon svg").first()).toHaveAttribute("viewBox", "0 0 48 48");
-  await expect(page.locator(".goalProgress .threadActivityIcon").first()).toHaveCSS("width", "16px");
+  await expect(page.locator(".composerThreadActivity").first()).toBeAttached({ timeout: 60_000 });
+  await expect(page.locator(".composerThreadActivity .goalProgress")).toHaveCount(0);
   await page.waitForTimeout(350); // Capture the settled reveal, not its zero-height first frame.
   await page.screenshot({ path: path.join(screenshots, "mobile-native-goal.png") });
   assert.deepEqual(errors, []);

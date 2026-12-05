@@ -93,6 +93,36 @@ describe.skipIf(process.env.BROWSER_INTEGRATION !== "1")("isolated browser inter
     expect(await caught).toMatch(/未获批准/);
     expect(page.url()).toBe(before);
   });
+  it("honors no-ask only after handoff and only on the handed-off HTTPS origin", async () => {
+    const thread = "thread-handoff";
+    await service.open("alice", thread);
+    const fixture = (service as any).sessions.get(`alice\0${thread}`).page;
+    try {
+      await fixture.route("https://*.example/**", (route: any) => route.fulfill({ contentType: "text/html", body: '<input id="draft"><input type="password" id="pw"><button id="ok">OK</button>' }));
+      const reject = async (action: Parameters<BrowserService["action"]>[2], kind: string, noAsk: boolean) => {
+        const pending = service.action("alice", thread, action, "agent", noAsk).catch(e => e.message);
+        const approval = service.get("alice", thread)!.pendingApproval!;
+        expect(approval.kind).toBe(kind);
+        service.approve("alice", thread, approval.id, false);
+        expect(await pending).toMatch(/未获批准/);
+      };
+      await reject({ action: "navigate", url: "https://selected.example/" }, "navigate", true);
+      await service.control("alice", thread, "human");
+      await service.action("alice", thread, { action: "navigate", url: "https://other.example/" }, "human");
+      await service.action("alice", thread, { action: "navigate", url: "https://selected.example/" }, "human");
+      await service.control("alice", thread, "agent");
+      await reject({ action: "click", selector: "#ok" }, "action", false);
+      const result = await service.action("alice", thread, { action: "type", selector: "#draft", text: "授权后可输入" }, "agent", true);
+      expect(result.state.pendingApproval).toBeUndefined();
+      expect(await fixture.locator("#draft").inputValue()).toBe("授权后可输入");
+      await expect(service.action("alice", thread, { action: "type", selector: "#pw", text: "fixture" }, "agent", true)).rejects.toThrow(/密码请由用户接管/);
+      await reject({ action: "navigate", url: "https://third.example/" }, "navigate", true);
+      await service.action("alice", thread, { action: "navigate", url: "https://other.example/" }, "agent", true);
+      await reject({ action: "click", selector: "#ok" }, "action", true);
+      await service.control("alice", thread, "human");
+      await expect(service.action("alice", thread, { action: "press", key: "Enter" }, "agent", true)).rejects.toThrow(/接管/);
+    } finally { await service.close("alice", thread); }
+  }, 30_000);
   it("keeps independent tab DOM, scroll and screenshots, with exact tab scope", async () => {
     await service.control("alice", "thread-a", "human");
     const firstId = service.get("alice", "thread-a")!.activeTabId;

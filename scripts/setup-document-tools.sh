@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT=/home/example/codex_zerotier_remote/runtime/document-tools
-DOWNLOAD_ROOT=/home/example/codex_zerotier_remote/runtime/document-tools-install-cache
+ROOT=/srv/codex_zerotier_remote/runtime/document-tools
+DOWNLOAD_ROOT=/srv/codex_zerotier_remote/runtime/document-tools-install-cache
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 DOWNLOADS="$DOWNLOAD_ROOT/downloads"
 mkdir -p "$DOWNLOADS" "$ROOT/bin" "$ROOT/pandoc"

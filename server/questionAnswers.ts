@@ -1,4 +1,4 @@
-import { parseQuestionToolItem } from "../src/questionTool.js";
+import { parseQuestionToolItem } from "../shared/questionTool.js";
 import type { ProjectStore } from "./db.js";
 import { findThreadJsonlPathById } from "./threadFallback.js";
 import { readIndexedThreadItem } from "./threadEventIndex.js";

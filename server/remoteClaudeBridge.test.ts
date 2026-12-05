@@ -7,8 +7,8 @@ it('keeps remote validation fail-closed and does not follow redirects',()=>{
 import importlib.util,json,base64,tempfile,pathlib,types
 spec=importlib.util.spec_from_file_location('bridge', ${JSON.stringify(path.resolve(__dirname, '../scripts/remote-claude-bridge.py'))})
 b=importlib.util.module_from_spec(spec);spec.loader.exec_module(b)
-scope={'userId':'qa-user','sourceThreadId':'source','allowedModels':['claude-opus-fixture']}
-row={'userId':'qa-user','sourceThreadId':'source','method':'POST','path':'/v1/messages','body':base64.b64encode(json.dumps({'model':'claude-opus-fixture'}).encode()).decode(),'headers':{}}
+scope={'userId':'gyj','sourceThreadId':'source','allowedModels':['claude-opus-fixture']}
+row={'userId':'gyj','sourceThreadId':'source','method':'POST','path':'/v1/messages','body':base64.b64encode(json.dumps({'model':'claude-opus-fixture'}).encode()).decode(),'headers':{}}
 assert b.validate_request(scope,row)
 for changes in [{'userId':'other'},{'sourceThreadId':'other'},{'path':'/admin/login'},{'headers':{'accept':'x\ny'}},{'body':base64.b64encode(b'{"model":"claude-sonnet-fixture"}').decode()}]:
  try:b.validate_request(scope,{**row,**changes})

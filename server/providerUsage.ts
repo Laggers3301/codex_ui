@@ -26,6 +26,8 @@ export function normalizeProviderUsage(value: unknown): ProviderUsage {
  * new work; equal last-usage values without totals may be distinct requests. */
 export class ProviderUsageTracker {
   private previous: ProviderUsage | undefined;
+  constructor(initial?: ProviderUsage) { this.previous = initial ? { ...initial } : undefined; }
+  snapshot(): ProviderUsage | undefined { return this.previous ? { ...this.previous } : undefined; }
   consume(value: unknown): ProviderUsage | null {
     const info = record(value), last = record(info.last_token_usage ?? info.lastTokenUsage);
     const cumulative = record(info.total_token_usage ?? info.totalTokenUsage);

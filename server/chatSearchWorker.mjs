@@ -8,7 +8,9 @@ parentPort.on('message', message => {
     if (message.type === 'sync') { sync(); return; }
     const result = message.type === 'threadHits'
       ? store.searchThreadHits(message.threadId, message.query, message.limit)
-      : store.search(message.owners, message.query, message.options);
+      : message.type === 'displayHits'
+        ? store.searchDisplayHits(message.file, message.threadId, message.transferId, message.query, message.limit)
+        : store.search(message.owners, message.query, message.options);
     parentPort.postMessage({ id: message.id, result });
   } catch (error) { parentPort.postMessage({ id: message.id, error: String(error) }); }
 });
