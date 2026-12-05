@@ -29,6 +29,22 @@ export function pushPublicKey(): string {
   return keys().publicKey;
 }
 
+/**
+ * Pushes leave through the local proxy; a dropped connection ("socket hang up"),
+ * a push-service 5xx or 429 says nothing about the subscription. One delayed
+ * retry keeps a "回答完成" notification from being lost to a blip, while 4xx
+ * answers (404/410 gone, 400/403/413 rejected) are final and not retried.
+ */
+function isTransientPushFailure(error: unknown): boolean {
+  const statusCode = (error as { statusCode?: unknown }).statusCode;
+  return typeof statusCode !== "number" || statusCode === 429 || statusCode >= 500;
+}
+
+function pushRetryDelayMs(): number {
+  const configured = Number(process.env.CODEX_WEB_PUSH_RETRY_DELAY_MS);
+  return Number.isFinite(configured) && configured >= 0 ? Math.min(configured, 30_000) : 2_000;
+}
+
 export async function sendUserPush(
   store: ProjectStore,
   userId: string,
@@ -46,7 +62,14 @@ export async function sendUserPush(
         message.title = `${name} · ${payload.type === "question" ? "等待回答" : payload.type === "completed" ? "回答完成" : payload.type === "approval" ? "等待批准" : payload.type === "failed" ? payload.title : "通知测试"}`;
         message.body = pushPreviewText(preview || payload.body);
       }
-      await webpush.sendNotification(subscription, JSON.stringify(message), { TTL: 3600, timeout: 10_000, urgency: payload.type === "completed" ? "normal" : "high" });
+      const deliver = () => webpush.sendNotification(subscription, JSON.stringify(message), { TTL: 3600, timeout: 10_000, urgency: payload.type === "completed" ? "normal" : "high" });
+      try {
+        await deliver();
+      } catch (error) {
+        if (!isTransientPushFailure(error)) throw error;
+        await new Promise(resolve => setTimeout(resolve, pushRetryDelayMs()));
+        await deliver();
+      }
       return true;
     } catch (error) {
       const statusCode = (error as { statusCode?: number }).statusCode;

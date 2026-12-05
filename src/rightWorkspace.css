@@ -78,6 +78,14 @@
   .topbar .projectTitle { padding-right: 34px; }
   .topbar .controls > .rightWorkspaceToggle { position: absolute; top: max(6px,env(safe-area-inset-top)); right: max(10px,env(safe-area-inset-right)); width: 28px; min-width: 28px; max-width: 28px; height: 28px; min-height: 28px; margin: 0; padding: 0; }
   .rightWorkspace .dockedDocumentViewer { width: 100%; height: 100%; max-width: 100%; }
+  /* Windows open below .rightWorkspaceBar, which already clears the status bar:
+     their own headers must not add the top inset again. Their bottom edge is the
+     screen edge, so the last control stays above the home indicator. */
+  .rightWorkspacePane :is(.diffReviewPanelHeader,.subagentPanelHeader) { padding-top: 10px; }
+  .rightWorkspacePane .browserPanelHeader { padding-top: 7px; }
+  .rightWorkspacePane .webTerminalCommandLine { margin-bottom: max(10px,env(safe-area-inset-bottom)); }
+  .rightWorkspacePane .remoteFoldersFooter { padding-bottom: max(10px,env(safe-area-inset-bottom)); }
+  .rightWorkspacePane .threadSchedulesPanel { padding-bottom: max(12px,env(safe-area-inset-bottom)); }
 }
 @media (prefers-reduced-motion: reduce) { .rightWorkspacePane,.rightWorkspaceTabGroup { animation: none; transition-duration: .01ms; } }
 

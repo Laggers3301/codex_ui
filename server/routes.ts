@@ -200,7 +200,16 @@ async function saveMultipartFile(projectRoot: string, batchDirectory: string, pa
 }> {
   const target = uniqueUploadTarget(projectRoot, batchDirectory, part.filename || "upload");
   fs.mkdirSync(path.dirname(target.filePath), { recursive: true, mode: 0o700 });
-  await pipeline(part.file, fs.createWriteStream(target.filePath, { flags: "wx", mode: 0o600 }));
+  const writer = fs.createWriteStream(target.filePath, { flags: "wx", mode: 0o600 });
+  let created = false;
+  writer.once("open", () => { created = true; });
+  try {
+    await pipeline(part.file, writer);
+  } catch (error) {
+    // "wx" failing with EEXIST means another request owns that file.
+    if (created) fs.rmSync(target.filePath, { force: true });
+    throw error;
+  }
   const stat = fs.statSync(target.filePath);
   return {
     name: path.basename(target.filePath),
@@ -210,6 +219,19 @@ async function saveMultipartFile(projectRoot: string, batchDirectory: string, pa
     mime: part.mimetype || mimeTypeForPath(target.filePath),
     rawUrl: ""
   };
+}
+
+/** Mirrors the client-side check in frontend/src/api.ts (uploadLimitError). */
+const UPLOAD_MAX_FILE_BYTES = 64 * 1024 * 1024;
+const UPLOAD_MAX_FILES = 12;
+
+/** Multipart limits surface as plugin errors with English text and used to become HTTP 500. */
+function uploadLimitMessage(error: unknown): string | null {
+  const code = error instanceof Error && "code" in error ? String(error.code) : "";
+  if (code === "FST_REQ_FILE_TOO_LARGE") return `单个文件不能超过 ${UPLOAD_MAX_FILE_BYTES / 1024 / 1024} MB，本次没有上传任何文件。`;
+  if (code === "FST_FILES_LIMIT") return `一次最多上传 ${UPLOAD_MAX_FILES} 个文件，本次没有上传任何文件，请分批上传。`;
+  if (code === "FST_PARTS_LIMIT") return "上传内容过多，本次没有上传任何文件，请分批上传。";
+  return null;
 }
 
 function errorStatus(error: unknown): number {
@@ -345,6 +367,25 @@ export function applyThreadPresentation(
   };
 }
 
+/**
+ * Thread lists render `name` (first line, at most 80 characters) or a one-line
+ * snippet, but `preview` carried the whole first prompt. A pasted document or a
+ * branch handoff summary then rode along in every list response (the page
+ * re-reads the list each time a phone app returns to the foreground) and in
+ * the browser's localStorage list cache. The full prompt stays in the history.
+ */
+const THREAD_LIST_PREVIEW_CHARS = 280;
+function listPreview(preview: string): string {
+  if (preview.length <= THREAD_LIST_PREVIEW_CHARS) return preview;
+  let characters = 0, end = 0;
+  for (const character of preview) {
+    if (characters === THREAD_LIST_PREVIEW_CHARS) return `${preview.slice(0, end)}…`;
+    characters += 1;
+    end += character.length;
+  }
+  return preview;
+}
+
 function sortThreadsForUser(store: ProjectStore, userId: string, items: unknown[]): unknown[] {
   const preferences = store.getThreadPresentation(userId, items.map(threadIdFromListItem).filter((threadId): threadId is string => Boolean(threadId)));
   return items
@@ -357,6 +398,7 @@ function sortThreadsForUser(store: ProjectStore, userId: string, items: unknown[
         item: threadId
           ? {
               ...record,
+              ...(typeof record.preview === "string" ? { preview: listPreview(record.preview) } : {}),
         name: presentation?.displayName ?? record.name,
               pinned: presentation?.pinned === true,
               configuredModel: modelPresentation?.model ?? null,
@@ -1740,22 +1782,30 @@ export function registerRoutes(app: FastifyInstance, bridge: CodexBridge, store:
       return reply.code(404).send({ error: "Project not found." });
     }
 
+    const saved: Array<Awaited<ReturnType<typeof saveMultipartFile>> & { uploadDir: string }> = [];
     try {
-      const saved = [];
       const batchDirectory = uploadBatchDirectory(userId);
-      for await (const part of request.files({ limits: { fileSize: 64 * 1024 * 1024, files: 12 } })) {
-        const file = await saveMultipartFile(project.rootPath, batchDirectory, part);
-        saved.push({
-          ...file,
-          uploadDir: batchDirectory,
-          rawUrl: rawFileUrl(project.id, file.relativePath)
-        });
+      try {
+        for await (const part of request.files({ limits: { fileSize: UPLOAD_MAX_FILE_BYTES, files: UPLOAD_MAX_FILES } })) {
+          const file = await saveMultipartFile(project.rootPath, batchDirectory, part);
+          saved.push({
+            ...file,
+            uploadDir: batchDirectory,
+            rawUrl: rawFileUrl(project.id, file.relativePath)
+          });
+        }
+      } catch (error) {
+        // The client reports the whole batch as failed: do not leave its earlier or truncated files behind.
+        for (const file of saved) fs.rmSync(file.path, { force: true });
+        throw error;
       }
       if (!saved.length) {
         return reply.code(400).send({ error: "No files were uploaded." });
       }
       return reply.code(201).send({ data: saved });
     } catch (error) {
+      const limit = uploadLimitMessage(error);
+      if (limit) return reply.code(413).send({ error: limit });
       return reply.code(errorStatus(error)).send({ error: error instanceof Error ? error.message : String(error) });
     }
   });

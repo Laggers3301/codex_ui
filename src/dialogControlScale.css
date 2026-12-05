@@ -41,6 +41,14 @@
 @media(max-width:720px) {
   :root {--dialog-text-size:16px;--dialog-text-line:24px;--dialog-title-size:16px;--dialog-title-line:24px;--dialog-control-height:44px;--dialog-control-pad-y:10px;--dialog-control-pad-x:14px;--dialog-control-radius:12px;}
   :root .directoryDialog .directoryRow {min-height:44px;padding-block:11px;}
+  :root :is(.newThreadProjectList button,.newThreadCreateProject) {min-height:var(--dialog-control-height);}
+  /* Footer actions of the other dialogs share the phone control height too
+     (they were 32-34px); the quota dialog keeps its own layout. */
+  :root :is(.settingsDialog:not(.trackedQuotaDialog),.renameThreadDialog,.confirmDialog,.workspaceFeatureDialog) .dialogActions button {min-height:var(--dialog-control-height);}
+  /* Close buttons keep their 25-34px look but get a control-height hit square,
+     centred on the glyph (the notification dialogs' close is already 44px). */
+  :root :is(.settingsDialog:not(.trackedQuotaDialog) .dialogHeader>.iconButton,.petPicker header>button,.skillPickerClose,.workspaceFeatureDialog header>button,.globalSearchInputRow>button) {position:relative;}
+  :root :is(.settingsDialog:not(.trackedQuotaDialog) .dialogHeader>.iconButton,.petPicker header>button,.skillPickerClose,.workspaceFeatureDialog header>button,.globalSearchInputRow>button)::after {content:"";position:absolute;top:50%;left:50%;width:var(--dialog-control-height);height:var(--dialog-control-height);translate:-50% -50%;}
   :root .skillPickerFooter {padding-bottom:max(12px,env(safe-area-inset-bottom));gap:8px;}
   :root .exhaustedAccountNotice {left:12px;right:12px;width:auto;max-width:none;gap:8px;padding:8px 10px;}
   :root .exhaustedAccountNoticeCopy {font-size:14px;line-height:20px;}

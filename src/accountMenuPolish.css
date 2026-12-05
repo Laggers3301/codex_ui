@@ -18,10 +18,11 @@
 :root[data-theme] .threadList .v2AccountDock .v2AccountMenu {
   padding: 6px;
   border: 1px solid var(--account-menu-border) !important;
-  /* 直接继承左栏底色：任何主题、任何宽度下都与左栏完全一致 */
-  background: inherit !important;
+  /* 桌面端直接继承左栏底色；手机端左栏是半透明的，底色见文件末尾 */
+  background: var(--account-menu-fill, inherit) !important;
   box-shadow: 0 10px 26px rgba(0, 0, 0, 0.22) !important;
-  backdrop-filter: none !important;
+  -webkit-backdrop-filter: var(--account-menu-optics, none);
+  backdrop-filter: var(--account-menu-optics, none) !important;
 }
 :root[data-theme="light"] .threadList .v2AccountDock .v2AccountMenu {
   box-shadow: 0 8px 22px rgba(20, 24, 18, 0.08) !important;
@@ -110,4 +111,19 @@
   :root[data-theme] .threadList .v2AccountDock .v2MenuIcon svg { width: 16px; height: 16px; }
   :root[data-theme] .threadList .v2AccountDock .v2AccountTrigger { height: 44px; }
   :root[data-theme] .threadList .v2AccountDock .v2Avatar { width: 28px; height: 28px; flex-basis: 28px; font-size: 10.5px; }
+}
+
+/* 手机端：左栏是半透明磨砂底（深色 78% 黑），继承会让菜单透出后面的会话行；改为同材质的高不透明度玻璃 */
+@media (max-width: 720px) {
+  :root[data-theme] .threadList .v2AccountDock .v2AccountMenu {
+    --account-menu-fill: rgba(30, 30, 30, 0.88);
+    --account-menu-optics: blur(24px) saturate(1.2);
+    --account-menu-border: rgba(255, 255, 255, 0.1);
+  }
+  /* 手指点按：菜单项与左栏其他行一样 44px 高 */
+  :root[data-theme] .threadList .v2AccountDock .v2AccountMenu button { min-height: 44px; }
+  :root[data-theme="light"] .threadList .v2AccountDock .v2AccountMenu {
+    --account-menu-fill: rgba(252, 252, 252, 0.9);
+    --account-menu-border: rgba(20, 24, 18, 0.09);
+  }
 }

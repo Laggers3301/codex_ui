@@ -5880,9 +5880,9 @@ body[data-shell-file-preview] .threadListRestoreButton {
 @media (max-width: 720px) {
   .filePreviewDialog:has(.fileImagePreview) {
     width: calc(100dvw - 20px) !important;
-    height: calc(var(--phone-viewport-height, 100dvh) - 20px);
+    height: calc(var(--phone-viewport-height, 100dvh) - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 20px);
     max-width: calc(100dvw - 20px) !important;
-    max-height: calc(var(--phone-viewport-height, 100dvh) - 20px) !important;
+    max-height: calc(var(--phone-viewport-height, 100dvh) - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 20px) !important;
   }
 
   .filePreviewDialog:has(.fileImagePreview) .filePreviewHeader {
@@ -8808,8 +8808,11 @@ body[data-shell-search] .v2AccountDock {
   background: rgba(255, 255, 255, .07);
   color: #f0f1ed;
 }
+/* 内容超出时 grid 不再给 auto 行分配空间，带 min-height 的摘要卡会被卡在 76px、文字溢出；行高一律按内容 */
 .trackedQuotaBody {
   display: grid;
+  grid-auto-rows: max-content;
+  align-content: start;
   gap: 16px;
   min-height: 0;
   padding: 20px 24px 22px;
@@ -10583,7 +10586,8 @@ textarea:focus {
     min-width: 0 !important;
     max-width: calc(100dvw - 20px) !important;
     min-height: 0 !important;
-    max-height: calc(var(--phone-viewport-height, 100dvh) - 20px) !important;
+    /* 主屏 PWA 下状态栏和 Home 指示条覆盖在页面上，遮罩已让出安全区，弹窗高度也要扣掉 */
+    max-height: calc(var(--phone-viewport-height, 100dvh) - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 20px) !important;
     resize: none !important;
   }
 

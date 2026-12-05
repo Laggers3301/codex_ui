@@ -162,6 +162,11 @@ function sendAgentDelta(wss: WebSocketServer, owner: string, item: LiveAgentMess
   }
 }
 
+/** Output chunks replace the live item's output; they are snapshots, not ordered text. */
+function isToolOutputDelta(method: string | undefined): boolean {
+  return typeof method === "string" && /^item\/(?:[^/]+\/)?outputDelta$/.test(method);
+}
+
 function textInput(prompt: string) {
   return [{ type: "text", text: prompt, text_elements: [] }];
 }
@@ -528,7 +533,14 @@ function runDedupedPrompt<T>(
 }
 
 export function attachSocketServer(httpServer: HttpServer, bridge: CodexBridge, store: ProjectStore, browserService?: BrowserService): WebSocketServer {
-  const wss = new WebSocketServer({ server: httpServer, path: "/ws" });
+  // permessage-deflate: phones pay for every byte. Live updates repeat the same
+  // JSON keys, ids and tool input on every delta, so with context takeover a
+  // streamed turn shrinks ~10x on the wire (socketMobileTraffic.test.ts). Memory
+  // is bounded (~300 KB of zlib state per open socket, created on first send);
+  // browsers that do not offer the extension keep receiving plain frames.
+  // CODEX_WEB_WS_DEFLATE=0 turns it off (restart only) should a client
+  // mishandle compressed frames.
+  const wss = new WebSocketServer({ server: httpServer, path: "/ws", perMessageDeflate: process.env.CODEX_WEB_WS_DEFLATE === "0" ? false : { concurrencyLimit: 10 } });
   const communicationChanged = (change: { userId: string; threadIds: string[] }) => sendToUser(wss, change.userId, { type: "communication.changed", data: { threadIds: change.threadIds } });
   store.communication.on("change", communicationChanged);
   wss.on("close", () => store.communication.off("change", communicationChanged));
@@ -537,7 +549,14 @@ export function attachSocketServer(httpServer: HttpServer, bridge: CodexBridge, 
   // Canonical native rollouts retain every delta. The UI journal checkpoints
   // snapshots at most every 200ms, plus first content and turn boundaries.
   const streamJournal = new LatestTaskQueue(200, error => console.warn("Stream journal checkpoint failed", error));
-  wss.on("close", () => streamJournal.flush());
+  // A chatty command emits one outputDelta per chunk (codex caps it at 10k per
+  // call) and each one used to become a full live.tool frame plus a React render
+  // on every open page. The live item carries only the newest chunk, so
+  // intermediate snapshots are invisible anyway: send the latest one at most
+  // every 250 ms. Started/completed updates and turn boundaries flush first, so
+  // a stale snapshot can never follow a completed tool or a finished turn.
+  const liveToolOutput = new LatestTaskQueue(250, error => console.warn("Live tool update failed", error));
+  wss.on("close", () => { streamJournal.flush(); liveToolOutput.flush(); });
   const browserChanged = (event: { userId: string; threadId: string; state: BrowserState }) => {
     sendToUser(wss, event.userId, { type: "browser.state", data: { threadId: event.threadId, projectId: store.getThreadOwner(event.threadId)?.projectId, state: event.state } });
   };
@@ -811,6 +830,14 @@ export function attachSocketServer(httpServer: HttpServer, bridge: CodexBridge, 
     if (turnId && ["turn/completed", "turn/started"].includes(message.method ?? "")) {
       streamJournal.flushPrefix(JSON.stringify([owner,turnId]).slice(0,-1)+",");
     }
+    // Deferred tool snapshots go out before any item lifecycle event, turn
+    // boundary or error of this owner; only stream deltas and periodic updates
+    // (turn diff, token usage) may overtake them. Keyed without the turn id,
+    // which a first event can lack.
+    const method = message.method ?? "";
+    if ((method.startsWith("item/") && !/delta$/i.test(method)) || method === "turn/started" || method === "turn/completed" || method === "error") {
+      liveToolOutput.flushPrefix(JSON.stringify([owner]).slice(0,-1)+",");
+    }
     const threadIdForWatchdog = notificationThreadId(message);
     if (threadIdForWatchdog && turnId && ["turn/started", "turn/completed"].includes(message.method ?? "")) {
       const side = store.sideChats.forThread(threadIdForWatchdog);
@@ -958,8 +985,11 @@ export function attachSocketServer(httpServer: HttpServer, bridge: CodexBridge, 
       if ((liveUpdate.kind === "agent" && message.method === "item/agentMessage/delta") || (liveUpdate.kind === "reasoning" && message.method === "item/reasoning/summaryTextDelta")) {
         const delta=asRecord(message.params).delta;
         streamJournal.enqueue(JSON.stringify([owner,liveUpdate.item.turnId,liveUpdate.item.itemId]),persist,typeof delta === "string" && delta.length === liveUpdate.item.text.length);
+      } else if (liveUpdate.kind === "tool" && isToolOutputDelta(message.method)) {
+        // One synchronous SQLite upsert per output chunk stalled the event loop for every client.
+        streamJournal.enqueue(JSON.stringify([owner,liveUpdate.item.turnId,liveUpdate.item.itemId]),persist);
       } else {
-        if (liveUpdate.kind === "agent" || liveUpdate.kind === "reasoning") streamJournal.flush(JSON.stringify([owner,liveUpdate.item.turnId,liveUpdate.item.itemId]));
+        streamJournal.flush(JSON.stringify([owner,liveUpdate.item.turnId,liveUpdate.item.itemId]));
         persist();
       }
     }
@@ -971,7 +1001,13 @@ export function attachSocketServer(httpServer: HttpServer, bridge: CodexBridge, 
     if (liveUpdate?.kind === "reasoning") {
       sendToUser(wss, owner, { type: "live.reasoning", data: liveUpdate.item });
     } else if (liveUpdate?.kind === "tool" && !suppressInternalToolMessage) {
-      sendToUser(wss, owner, { type: "live.tool", data: liveUpdate.item });
+      const item = liveUpdate.item;
+      const key = JSON.stringify([owner, item.itemId]);
+      if (isToolOutputDelta(message.method)) liveToolOutput.enqueue(key, () => sendToUser(wss, owner, { type: "live.tool", data: item }));
+      else {
+        liveToolOutput.flush(key);
+        sendToUser(wss, owner, { type: "live.tool", data: item });
+      }
     } else if (liveUpdate?.kind === "agent" && !suppressGenericRecoveryMessage) {
       const delta=asRecord(message.params).delta;
       if (message.method === "item/agentMessage/delta" && typeof delta === "string") sendAgentDelta(wss,owner,liveUpdate.item,delta);

@@ -9,7 +9,7 @@
     "dev:server": "tsx watch server/index.ts",
     "dev:client": "vite --host 127.0.0.1",
     "build": "tsc --noEmit && node scripts/build.mjs",
-    "test": "vitest run src server --maxWorkers=2 && node --test scripts/*.test.mjs scripts/*.test.cjs maintenance/network-health.test.mjs maintenance/resource-guardian.test.mjs remote-folders.test.mjs && python3 remote-folder-control.test.py",
+    "test": "vitest run src server --maxWorkers=2 && node --test scripts/*.test.mjs scripts/*.test.cjs maintenance/network-health.test.mjs maintenance/resource-guardian.test.mjs remote-folders.test.mjs client-diagnostics.test.mjs tests/v2ServerStatic.test.mjs && python3 remote-folder-control.test.py",
     "serve": "tsx server/index.ts",
     "generate:codex-schema": "node scripts/generate-codex-schema.mjs",
     "test:auth-monitor": "node --test maintenance/auth-renewal-monitor.test.mjs maintenance/device-authorize-client.test.mjs",

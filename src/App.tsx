@@ -12,6 +12,8 @@ import { newConversationDefaults } from "../shared/newConversationDefaults";
 import { isCodexPlusQuota } from "../shared/codexAllowance";
 import { useMobilePreview } from "./mobile/useMobilePreview";
 import { readMobileResume, writeMobileResume } from "./mobile/mobileResume";
+import { shouldProbeLiveState, threadNeedsReloadAfterSnapshot } from "./liveResync";
+import { syncPushSubscription } from "./pushSubscriptionSync";
 import { useMobileViewport } from "./mobile/useMobileViewport";
 import { MobileLayerProvider } from "./mobile/MobileLayerProvider";
 import { MobileNavigationLayers } from "./mobile/MobileNavigationLayers";
@@ -3871,6 +3873,13 @@ function contextApplicationNote(status: ThreadContextStatus | null): { text: str
   return { text: "会话参数已保存，将由对应账号的 Codex app-server 在续接时应用。", capped: false };
 }
 
+function formatQuotaUpdatedAt(value: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  const time = date.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
+  return date.toDateString() === new Date().toDateString() ? time : `${date.getMonth() + 1}/${date.getDate()} ${time}`;
+}
+
 function formatResetTime(epochSeconds: number | null | undefined): string {
   if (!epochSeconds) {
     return "-";
@@ -6289,7 +6298,9 @@ export function App() {
       activateWorkspaceProject(projectId);
     }
     try {
-      codexSocket.send({ type: "live.state", requestId: `live-${requestToken()}` });
+      // "live-select-": the answer re-reads a running conversation even if this page already knew the
+      // turn, because opening it may have used the 30 s page cache (e.g. after sending a prompt there).
+      codexSocket.send({ type: "live.state", requestId: `live-select-${requestToken()}` });
     } catch {
       // Reconnection requests the authoritative live snapshot again.
     }
@@ -6374,14 +6385,17 @@ export function App() {
     void navigator.serviceWorker.getRegistration("/").then(async (registration) => {
       // This worker only handles notifications, not page caching or transport.
       void registration?.update().catch(() => {});
-      const subscription = await registration?.pushManager.getSubscription();
-      if (!subscription || cancelled) return;
-      const enabledForCurrentUser = storedBooleanWithDefault(`codex-web-push:${selectedUserId}`, false);
-      if (enabledForCurrentUser && Notification.permission === "granted") {
-        await savePushSubscription(subscription.toJSON());
-      } else {
-        await subscription.unsubscribe();
-      }
+      if (cancelled) return;
+      // Re-subscribes an opted-in device whose subscription was dropped or made for an old server key.
+      await syncPushSubscription({
+        registration,
+        enabled: storedBooleanWithDefault(`codex-web-push:${selectedUserId}`, false),
+        stillEnabled: () => storedBooleanWithDefault(`codex-web-push:${selectedUserId}`, false),
+        permission: "Notification" in window ? Notification.permission : "default",
+        serverKey: async () => pushKeyBytes((await getPushPublicKey()).data.publicKey),
+        save: (subscription) => savePushSubscription(subscription),
+        isCancelled: () => cancelled
+      });
     }).catch(() => { /* Notifications are optional; never block chat startup. */ });
     return () => { cancelled = true; };
   }, [selectedUserId]);
@@ -7180,7 +7194,7 @@ export function App() {
         if (latestLiveAt !== lastReconcileStamp) reconcileAfterMs = reconcileBaseMs;
         const now = Date.now();
         const silenceMs = now - latestLiveAt;
-        if (socketStatus === "open" && silenceMs >= 8_000 && now - lastProbeAt >= 8_000) {
+        if (shouldProbeLiveState({ socketOpen: socketStatus === "open", visible: document.visibilityState === "visible", silenceMs, sinceLastProbeMs: now - lastProbeAt })) {
           lastProbeAt = now;
           try {
             codexSocket.send({ type: "live.state", requestId: `live-${requestToken()}` });
@@ -10357,7 +10371,10 @@ export function App() {
     }
   }
 
-  function refreshSelectedThreadFromLiveState(snapshot?: LiveStateSnapshot) {
+  // previousActiveTurns: what this page believed before hydrateLiveState replaced
+  // activeTurnsByThreadRef with the snapshot (this handler is a mount-time closure,
+  // so React state read here would be the initial value).
+  function refreshSelectedThreadFromLiveState(snapshot: LiveStateSnapshot | undefined, previousActiveTurns: Record<string, string>, reconnected: boolean) {
     if (!snapshot) {
       return;
     }
@@ -10372,17 +10389,16 @@ export function App() {
     if (now - lastRecovery < 10_000) {
       return;
     }
-    const isRunning = Boolean(activeTurnFromSnapshot);
     const hasPendingForThread = pendingUserMessagesRef.current.some((entry) => (
       entry.threadId === thread.id && entry.keepAtBottomUntil > now
     ));
-    const isPending = hasPendingForThread || thread.status === "starting";
-    const wasRunning = Boolean(activeTurnsByThreadRef.current[thread.id]) || thread.turns.some(turn => isRunningStatus(turn.status));
-    if (!isRunning && !isPending && !wasRunning) {
-      return;
-    }
-    const localActiveTurn = activeTurnsByThread[thread.id];
-    if (isRunning && localActiveTurn === activeTurnFromSnapshot) {
+    if (!threadNeedsReloadAfterSnapshot({
+      previousTurnId: previousActiveTurns[thread.id],
+      snapshotTurnId: activeTurnFromSnapshot,
+      pending: hasPendingForThread || thread.status === "starting",
+      threadShowsRunningTurn: thread.turns.some(turn => isRunningStatus(turn.status)),
+      reconnected
+    })) {
       return;
     }
     const projectId = threadProjectIdsRef.current.get(thread.id) ?? selectedProjectIdRef.current;
@@ -10451,8 +10467,9 @@ export function App() {
       const data = message.data as { liveState?: LiveStateSnapshot; turnProgress?: unknown[]; turnRecoveries?: TurnRecoveryView[]; pendingServerRequests?: Array<{ id: string | number; method: string; params: Record<string, unknown> }> } | undefined;
       setTurnRecoveries(current => ({ ...Object.fromEntries(Object.entries(current).filter(([key]) => !key.startsWith(`${selectedUserId}:`))),
         ...Object.fromEntries((data?.turnRecoveries ?? []).map(state => [`${selectedUserId}:${state.threadId}`, state])) }));
+      const previousActiveTurns = activeTurnsByThreadRef.current;
       hydrateLiveState(data?.liveState);
-      refreshSelectedThreadFromLiveState(data?.liveState);
+      refreshSelectedThreadFromLiveState(data?.liveState, previousActiveTurns, true);
       setTurnProgress(current => {
         let next = Object.fromEntries(Object.entries(current).filter(([key]) => !key.startsWith(`${selectedUserId}:`)));
         for (const raw of data?.turnProgress ?? []) {
@@ -10515,8 +10532,9 @@ export function App() {
     }
 
     if (message.type === "live.state") {
+      const previousActiveTurns = activeTurnsByThreadRef.current;
       hydrateLiveState(message.data as LiveStateSnapshot | undefined, true);
-      refreshSelectedThreadFromLiveState(message.data as LiveStateSnapshot | undefined);
+      refreshSelectedThreadFromLiveState(message.data as LiveStateSnapshot | undefined, previousActiveTurns, message.requestId?.startsWith("live-select-") === true);
       return;
     }
 
@@ -13292,7 +13310,7 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
                 ? <TrackedQuotaDetails usage={trackedQuotaUsage} />
                 : <div className="emptyState">暂未读取到 lzc 用量。</div>}
             <div className="dialogActions">
-              <span className="trackedQuotaUpdated">{trackedQuotaUsage ? `更新于 ${new Date(trackedQuotaUsage.updatedAt).toLocaleString()}` : ""}</span>
+              <span className="trackedQuotaUpdated" title={trackedQuotaUsage ? new Date(trackedQuotaUsage.updatedAt).toLocaleString() : undefined}>{trackedQuotaUsage ? `更新于 ${formatQuotaUpdatedAt(trackedQuotaUsage.updatedAt)}` : ""}</span>
               <button className="iconTextButton" type="button" onClick={() => setTrackedQuotaOpen(false)}>关闭</button>
               <button className="iconTextButton primary" type="button" onClick={() => void refreshTrackedQuota(false, true)} disabled={trackedQuotaLoading}>
                 {trackedQuotaLoading ? "刷新中" : "刷新"}

@@ -906,9 +906,28 @@ export function locateThreadItem(threadId: string, itemId: string, projectId?: s
   return request(`/api/threads/${encodeURIComponent(threadId)}/position?${params.toString()}`);
 }
 
+/** Server limits for one upload request (backend/server/routes.ts). */
+export const UPLOAD_MAX_FILE_BYTES = 64 * 1024 * 1024;
+export const UPLOAD_MAX_FILES = 12;
+
+/**
+ * Checked before sending: on a phone an oversized video used to be uploaded up
+ * to the 64 MB limit over a slow uplink, only to fail with an English HTTP 500.
+ */
+export function uploadLimitError(files: ReadonlyArray<Pick<File, "name" | "size">>): string | null {
+  if (files.length > UPLOAD_MAX_FILES) return `一次最多上传 ${UPLOAD_MAX_FILES} 个文件，请分批上传。`;
+  const oversized = files.filter((file) => file.size > UPLOAD_MAX_FILE_BYTES);
+  if (!oversized.length) return null;
+  const names = oversized.slice(0, 3).map((file) => `「${file.name || "未命名文件"}」`).join("、");
+  return `${names}${oversized.length > 3 ? ` 等 ${oversized.length} 个文件` : ""}超过 ${UPLOAD_MAX_FILE_BYTES / 1024 / 1024} MB，未上传。请压缩或拆分后再试。`;
+}
+
 export function uploadProjectFiles(projectId: string, files: FileList | File[]): Promise<{ data: ProjectFile[] }> {
+  const list = Array.from(files);
+  const limit = uploadLimitError(list);
+  if (limit) return Promise.reject(new Error(limit));
   const form = new FormData();
-  for (const file of Array.from(files)) {
+  for (const file of list) {
     form.append("files", file);
   }
   return request(`/api/projects/${projectId}/files/upload`, {

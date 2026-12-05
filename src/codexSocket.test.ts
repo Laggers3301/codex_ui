@@ -51,6 +51,47 @@ describe('transport recovery',()=>{
   (document as unknown as {visibilityState:string}).visibilityState='visible';document.dispatchEvent(new Event('visibilitychange'));
   expect(pings(s)).toBe(2);
  });
+ // Suspension: an iPhone home-screen app runs no timers while in the background, so only the clock moves.
+ const hide=()=>{(document as unknown as {visibilityState:string}).visibilityState='hidden';document.dispatchEvent(new Event('visibilitychange'));};
+ const suspendFor=(ms:number)=>vi.setSystemTime(new Date(Date.now()+ms));
+ const show=()=>{(document as unknown as {visibilityState:string}).visibilityState='visible';document.dispatchEvent(new Event('visibilitychange'));};
+ it('replaces a dead link about 3 s after the app returns from a long background stay (was 11 s)',()=>{
+  const c=new CodexSocket();c.connect();const s=FakeSocket.instances[0];s.open();
+  hide();suspendFor(60000);show();expect(pings(s)).toBe(1);
+  vi.advanceTimersByTime(2999);expect(FakeSocket.instances).toHaveLength(1);
+  // No reconnect backoff: the user is looking at the page.
+  vi.advanceTimersByTime(1);expect(s.closed).toBe(true);expect(FakeSocket.instances).toHaveLength(2);
+ });
+ it('keeps a link that answers the wake probe and keeps the 10 s deadline after a short switch away',()=>{
+  const c=new CodexSocket();c.connect();const s=FakeSocket.instances[0];s.open();
+  hide();suspendFor(60000);show();vi.advanceTimersByTime(800);s.message({type:'transport.pong',ok:true});
+  vi.advanceTimersByTime(5000);expect(FakeSocket.instances).toHaveLength(1);expect(s.closed).toBe(false);
+  hide();suspendFor(5000);show();expect(pings(s)).toBe(2);
+  vi.advanceTimersByTime(9999);expect(FakeSocket.instances).toHaveLength(1);
+  vi.advanceTimersByTime(1);expect(s.closed).toBe(true);
+ });
+ it('treats a network change as a suspect link and a bfcache restore as a wake',()=>{
+  const c=new CodexSocket();c.connect();const s=FakeSocket.instances[0];s.open();
+  window.dispatchEvent(new Event('online'));expect(pings(s)).toBe(1);
+  vi.advanceTimersByTime(3000);expect(FakeSocket.instances).toHaveLength(2);
+  const next=FakeSocket.instances[1];next.open();
+  hide();suspendFor(30000);(document as unknown as {visibilityState:string}).visibilityState='visible';window.dispatchEvent(new Event('pageshow'));
+  expect(pings(next)).toBe(1);document.dispatchEvent(new Event('visibilitychange'));expect(pings(next)).toBe(1);
+  vi.advanceTimersByTime(3000);expect(FakeSocket.instances).toHaveLength(3);
+ });
+ it('re-asks instead of dropping a link whose last ping was sent just before suspension',()=>{
+  const c=new CodexSocket();c.connect();const s=FakeSocket.instances[0];s.open();
+  vi.advanceTimersByTime(15000);expect(pings(s)).toBe(1);
+  hide();suspendFor(60000);show();
+  expect(pings(s)).toBe(2);expect(s.closed).toBe(false);
+  vi.advanceTimersByTime(1000);s.message({type:'transport.pong',ok:true});
+  vi.advanceTimersByTime(5000);expect(FakeSocket.instances).toHaveLength(1);expect(s.closed).toBe(false);
+ });
+ it('drops a handshake that was started before the app was suspended',()=>{
+  const c=new CodexSocket();c.connect();const s=FakeSocket.instances[0];
+  hide();suspendFor(60000);show();
+  expect(s.closed).toBe(true);expect(FakeSocket.instances).toHaveLength(2);
+ });
  it('times each unanswered ping from when it was sent, not from an earlier answered one',()=>{
   const c=new CodexSocket();c.connect();const s=FakeSocket.instances[0];s.open();
   vi.advanceTimersByTime(15000);s.message({type:'transport.pong',ok:true});

@@ -16,25 +16,21 @@
 .adminDiagError { margin: 0; padding: 8px 10px; border-radius: 8px; background: rgba(230, 121, 121, .12); color: #e67979; }
 .adminDiagEmpty { margin: 6px 0 0; color: var(--ui-content-muted, #aaa); }
 .adminDiagTiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; flex: none; }
-/* 统计块：液态玻璃（半透明渐变底 + 左上柔光 + 细高光描边），状态用数字颜色表示 */
+/* 统计块：与输入框同一材质的液态玻璃（半透明渐变底 + 背景模糊 + 细高光描边 + 柔和投影），状态用数字颜色表示 */
 .adminDiagTiles > .adminDiagTile {
-  position: relative; isolation: isolate; overflow: hidden;
-  display: grid; gap: 2px; min-width: 0; padding: 11px 14px; border-radius: 14px;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  background: linear-gradient(145deg, rgba(255, 255, 255, 0.08), rgba(255, 255, 255, 0.025) 55%, rgba(255, 255, 255, 0.05));
-  -webkit-backdrop-filter: blur(18px) saturate(150%); backdrop-filter: blur(18px) saturate(150%);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), inset 0 -1px 0 rgba(0, 0, 0, 0.18), 0 6px 18px rgba(0, 0, 0, 0.22);
-}
-.adminDiagTiles > .adminDiagTile::before {
-  content: ""; position: absolute; inset: 0; z-index: -1; border-radius: inherit; pointer-events: none;
-  background: radial-gradient(120% 90% at 0% 0%, rgba(255, 255, 255, 0.13), transparent 58%);
+  --diag-glass-fill: linear-gradient(150deg, rgba(47, 51, 47, 0.63), rgba(29, 33, 30, 0.78));
+  --diag-glass-edge: inset 0 0 0 0.65px rgba(255, 255, 255, 0.11), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  position: relative; isolation: isolate;
+  display: grid; gap: 2px; min-width: 0; padding: 12px 15px; border: 0; border-radius: 18px;
+  background: var(--diag-glass-fill);
+  -webkit-backdrop-filter: blur(12px) saturate(1.12); backdrop-filter: blur(12px) saturate(1.12);
+  box-shadow: var(--diag-glass-edge), 0 10px 32px rgba(0, 0, 0, 0.18);
 }
 :root[data-theme="light"] .adminDiagTiles > .adminDiagTile {
-  border-color: rgba(20, 24, 18, 0.08);
-  background: linear-gradient(145deg, rgba(255, 255, 255, 0.82), rgba(255, 255, 255, 0.5) 55%, rgba(255, 255, 255, 0.68));
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.95), inset 0 -1px 0 rgba(20, 24, 18, 0.05), 0 6px 18px rgba(20, 24, 18, 0.08);
+  --diag-glass-fill: linear-gradient(145deg, rgba(255, 255, 253, 0.77), rgba(249, 251, 248, 0.72));
+  --diag-glass-edge: inset 0 0 0 0.65px rgba(58, 68, 58, 0.09), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  box-shadow: var(--diag-glass-edge), 0 5px 18px rgba(42, 54, 43, 0.065);
 }
-:root[data-theme="light"] .adminDiagTiles > .adminDiagTile::before { background: radial-gradient(120% 90% at 0% 0%, rgba(255, 255, 255, 0.9), transparent 60%); }
 .adminDiagTiles > .adminDiagTile.warn > strong { color: #d6a548; }
 .adminDiagTiles > .adminDiagTile.bad > strong { color: #e06c6c; }
 :root[data-theme="light"] .adminDiagTiles > .adminDiagTile.warn > strong { color: #a87412; }

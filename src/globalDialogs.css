@@ -59,7 +59,8 @@
 @keyframes globalDialogPanelIn { from{opacity:0;transform:translateY(12px) scale(.98)} to{opacity:1;transform:none} }
 @keyframes globalDialogPanelOut { from{opacity:1;transform:none} to{opacity:0;transform:translateY(8px) scale(.98)} }
 @media(max-width:720px) {
-  :is(.workspaceFeatureDialog,.settingsDialog,.directoryDialog,.renameThreadDialog,.confirmDialog,.globalSearchDialog,.feishuDialog:not(.feishuDocked),.taskNotificationDialog) :is(input:not([type="checkbox"]):not([type="radio"]),textarea) { font-size:16px!important; }
+  /* iOS zooms the page into any focused field under 16px. */
+  :is(.workspaceFeatureDialog,.settingsDialog,.directoryDialog,.renameThreadDialog,.confirmDialog,.globalSearchDialog,.feishuDialog:not(.feishuDocked),.petPicker,.skillPickerPopover,.taskNotificationDialog) :is(input:not([type="checkbox"]):not([type="radio"]),textarea) { font-size:16px!important; }
 }
 @media(prefers-reduced-motion:reduce) {
   html:root :is(.modalScrim,.modalBackdrop,.globalSearchScrim,.workspaceFeatureScrim,.feishuScrim,.petPickerScrim,.skillPickerScrim,.taskNotificationScrim,.branchChoiceMenu),

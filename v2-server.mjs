@@ -5,6 +5,7 @@ import { createReadStream } from "node:fs";
 import { stat } from "node:fs/promises";
 import { pipeline } from "node:stream";
 import { brotliCompress, gzip, constants as zlibConstants } from "node:zlib";
+import { createHash } from "node:crypto";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { createRemoteFoldersHandler } from "./remote-folders.mjs";
@@ -14,7 +15,7 @@ const host = "0.0.0.0";
 const port = Number(process.env.CODEX_V2_PORT ?? 4575);
 const upstreamHost = "127.0.0.1";
 const upstreamPort = Number(process.env.CODEX_V2_UPSTREAM_PORT ?? 4576);
-const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "dist");
+const root = process.env.CODEX_V2_DIST_DIR ? path.resolve(process.env.CODEX_V2_DIST_DIR) : path.join(path.dirname(fileURLToPath(import.meta.url)), "dist");
 const sessionCookieName = process.env.CODEX_V2_SESSION_COOKIE_NAME?.trim() || "codex_remote_session_4575";
 const upstreamRetryDelaysMs = [100, 250, 500, 1_000, 2_000, 3_000];
 const upstreamAgent = new http.Agent({ keepAlive: true, maxSockets: 256, maxFreeSockets: 32 });
@@ -144,6 +145,45 @@ async function compressedBody(filePath, info, encoding) {
   return job;
 }
 
+// Only Vite's content-hashed output (/assets/) and version-named vendor
+// directories may be cached forever. Files copied from public/ keep their URL
+// when their content changes (fonts, icons, pdf.js data), so a year-long
+// "immutable" pinned the old file in every phone's HTTP cache. They now get a
+// day of freshness plus a content ETag, so a changed file arrives within a day
+// and an unchanged one costs a 304 instead of a re-download (also after a
+// publish, which rewrites every mtime).
+function cacheControlFor(filePath) {
+  const extension = path.extname(filePath).toLowerCase();
+  if ([".html", ".webmanifest"].includes(extension) || ["sw.js", "loader.mjs"].includes(path.basename(filePath))) return "no-store";
+  const relative = path.relative(root, filePath).split(path.sep);
+  if (relative[0] === "assets" || (relative[0] === "vendor" && /\d+\.\d+/.test(relative[1] ?? ""))) return "public, max-age=31536000, immutable";
+  return "public, max-age=86400";
+}
+
+const etags = new Map();
+async function contentEtag(filePath, info) {
+  const key = `${filePath}|${info.mtimeMs}|${info.size}`;
+  let job = etags.get(key);
+  if (!job) {
+    job = (async () => {
+      const hash = createHash("sha256");
+      for await (const chunk of createReadStream(filePath)) hash.update(chunk);
+      // Weak: the same content is served identity, br or gzip encoded.
+      return `W/"${hash.digest("base64url").slice(0, 27)}"`;
+    })();
+    job.catch(() => etags.delete(key));
+    etags.set(key, job);
+    if (etags.size > 4096) etags.delete(etags.keys().next().value);
+  }
+  return job;
+}
+
+function etagMatches(header, etag) {
+  if (!header) return false;
+  const opaque = (value) => value.trim().replace(/^W\//, "");
+  return header.split(",").some((value) => value.trim() === "*" || opaque(value) === opaque(etag));
+}
+
 async function staticFileFor(url) {
   let pathname;
   // A malformed escape (e.g. "/%") must be a normal miss, never an exception.
@@ -160,9 +200,18 @@ async function sendStatic(request, response, filePath, info) {
   const extension = path.extname(filePath).toLowerCase();
   const headers = {
     "Content-Type": mime.get(extension) ?? "application/octet-stream",
-    "Cache-Control": [".html", ".webmanifest"].includes(extension) || ["sw.js", "loader.mjs"].includes(path.basename(filePath)) ? "no-store" : "public, max-age=31536000, immutable"
+    "Cache-Control": cacheControlFor(filePath)
   };
   const head = request.method === "HEAD";
+  if (headers["Cache-Control"] !== "no-store") {
+    headers.ETag = await contentEtag(filePath, info);
+    if (compressibleTypes.has(extension)) headers.Vary = "Accept-Encoding";
+    if (etagMatches(request.headers["if-none-match"], headers.ETag)) {
+      response.writeHead(304, { ETag: headers.ETag, "Cache-Control": headers["Cache-Control"], ...(headers.Vary ? { Vary: headers.Vary } : {}) });
+      response.end();
+      return;
+    }
+  }
   if (compressibleTypes.has(extension)) {
     headers.Vary = "Accept-Encoding";
     const encoding = info.size >= 1024 ? chooseEncoding(request.headers["accept-encoding"]) : null;
@@ -219,6 +268,13 @@ const server = http.createServer((request, response) => {
   });
 });
 
+// Node's default requestTimeout (300 s) answers 408 to any request whose body is
+// still arriving after five minutes. A 64 MB upload (the backend's per-file
+// limit; Fastify itself sets no request timeout) needs a sustained ~1.8 Mbit/s
+// uplink to finish in time, which a phone behind a mobile proxy often lacks.
+// headersTimeout (60 s) still bounds connections that never send a request.
+server.requestTimeout = 30 * 60_000;
+
 server.on("upgrade", (request, socket, head) => {
   if (!request.headers.authorization && !hasSessionCookie(request)) {
     socket.end("HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"Codex Web V2\"\r\n\r\n");
@@ -240,5 +296,5 @@ server.on("upgrade", (request, socket, head) => {
 });
 
 server.listen(port, host, () => {
-  console.log(`Codex Web V2 listening on http://${host}:${port}`);
+  console.log(`Codex Web V2 listening on http://${host}:${server.address().port} (request timeout ${server.requestTimeout / 1000} s)`);
 });
