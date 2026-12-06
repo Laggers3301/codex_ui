@@ -47,6 +47,15 @@ import { selectMenuPosition } from "./selectMenuPosition";
 import { resolvePromptTopAnchor } from "./promptTopAnchor";
 import { useComposerPrediction } from "./useComposerPrediction";
 import { usePopoverEscape } from "./usePopoverEscape";
+import { hasOpenOverlay, useOutsidePointerDismiss } from "./overlayStack";
+import { ComposerDraftStore, newThreadDraftKey } from "./composerDrafts";
+import { readLastThread, readThreadLocation, writeLastThread, writeThreadLocation } from "./threadLocation";
+import { focusComposerInput, focusComposerSoon, shortcutAria, shortcutHint, useDesktopShortcuts } from "./desktopShortcuts";
+import { ShortcutHelpDialog } from "./ShortcutHelpDialog";
+import { useDocumentTitle } from "./useDocumentTitle";
+import { useWindowFileDrop } from "./useWindowFileDrop";
+import { setDiagnosticsThread } from "./clientDiagnostics";
+import "./desktopUx.css";
 import { useMobileHeaderControls } from "./useMobileHeaderControls";
 import { haptic, hapticsEnabled, installMobileClickHaptics, setHapticsEnabled } from "./mobileHaptics";
 import { installDeferredTouchPress, longPressDelay, SIDEBAR_SWIPE_EVENT } from "./touchPress";
@@ -81,12 +90,14 @@ import { shouldDismissMobileSidebar } from "./mobileSidebarActions";
 import { TaskNotificationDialog } from "./TaskNotificationDialog";
 import { syncWebAppAppearance } from "./webAppAppearance";
 import { Bell as NotificationBell, Info as SettingsInfo, LogOut as AccountLogout } from "./PanelIcons";
-import { classifyProviderFailure, type ProviderFailureNotice } from "./providerFailure";
+import { classifyProviderFailure, providerFailureCopy, type ProviderFailureNotice } from "./providerFailure";
+import { AccountSwitchOfferBanner, AccountSwitchReceiptBanner } from "./AccountSwitchNotice";
+import { useAccountPoolFollowUp } from "./accountPoolFollowUp";
 import { finishActiveTurn, pendingTurnStart, rememberTerminalTurn } from "./turnLifecycle";
 import { localMessageBelongsToThread } from "./localMessageScope";
 import { retainPendingPromptsOnProjectSwitch } from "./pendingPromptScope";
 import { useConfirmDialog } from "./ConfirmDialog";
-import { pickAlternateAccount, switchAccountBranchTurnId, type SwitchAccountContinuation } from "./switchAccountContinue";
+import { accountSwitchReasonForAppError, accountSwitchReasonForFailure, pickAlternateAccount, routingBlockedLabel, switchAccountBranchTurnId, withoutRefusedStart, type AccountSwitchOffer, type AccountSwitchReceipt, type SwitchAccountContinuation } from "./switchAccountContinue";
 import { searchFallbackCursors, searchFallbackNotice, type SearchFallbackLanding, type SearchRevealOutcome } from "./searchLocateFallback";
 import { isSuccessfulTransferReceipt, TRANSFER_RECEIPT_HOLD_MS } from "./transferReceipt";
 import { TransferReceipt } from "./TransferReceipt";
@@ -94,7 +105,7 @@ import "./threadContextMenu.css";
 import "./sideChatDock.css";
 import { downloadBrowserFile, shareBrowserFile } from "./browserFileActions";
 import { PreviewFileTransferActions, type BrowserFileAction } from "./PreviewFileTransferActions";
-import { isWarningProgress, readTurnProgress, turnProgressText, updateTurnProgress, type TurnProgress } from "./turnProgress";
+import { isWarningProgress, readTurnProgress, updateTurnProgress, type TurnProgress } from "./turnProgress";
 import { isApprovalRequest, type ApprovalDecision, type ApprovalRequest } from "../shared/approvals";
 import { ApprovalRequests } from "./ApprovalRequests";
 import { exhaustedAccountSuggestion, type ExhaustedAccountSuggestion } from "./accountExhaustion";
@@ -267,6 +278,11 @@ import { splitStreamingMarkdown, type StreamingMarkdownBlocks } from "./streamin
 import { createRevealPass, emptyRevealSnapshot, StreamRevealSpan } from "./streamReveal";
 import { rehypeLatinApostrophes } from "./proseTypography";
 import { trimCodeTerminalLineFeed } from "./codeBlockText";
+import { CodeHighlightContext, MarkdownCodeBlock } from "./markdownCodeBlock";
+import { defaultRightPanelWidth } from "./rightPanelWidth";
+import { ComposerRunNotice } from "./stallContinue";
+import { LongTurnNotifyHint } from "./longTurnNotify";
+import { announceFeishuActivity, announceTurnCompleted, isFeishuTool } from "./threadEvents";
 import { exactSearchTurn, waitForSearchTarget } from "./searchNavigation";
 import type {
   ApprovalPolicy,
@@ -455,6 +471,8 @@ type ThreadSearchPanel = {
   selectedItemId?: string;
   error?: string;
   refreshKey: number;
+  /** Opened from the header/Ctrl+F rather than a global search hit. */
+  manual?: boolean;
 };
 
 interface PolishedSelectOption<T extends string> {
@@ -1125,8 +1143,6 @@ function runnableCodeLanguage(children: ReactNode): RunnablePreview["kind"] | nu
 }
 
 const CopyableMarkdownPre = memo(function CopyableMarkdownPre({ children, ...props }: ComponentPropsWithoutRef<"pre">) {
-  const contentRef = useRef<HTMLPreElement>(null);
-  const readText = useCallback(() => contentRef.current?.textContent ?? "", []);
   const runPreview = useContext(RunnablePreviewContext);
   const language = runnableCodeLanguage(children);
   // remark adds a terminal LF to block code. In white-space: pre-wrap that
@@ -1136,11 +1152,12 @@ const CopyableMarkdownPre = memo(function CopyableMarkdownPre({ children, ...pro
     return cloneElement(child, { children: trimCodeTerminalLineFeed(child.props.children) });
   });
   return (
-    <div className="markdownCopyFrame markdownCodeCopyFrame">
-      <MarkdownBlockCopyButton getText={readText} />
-      {language && runPreview ? <button className="markdownBlockRunButton" type="button" onClick={() => runPreview({ kind: language, title: language === "html" ? "HTML 预览" : "Mermaid 图", source: readText() })}>运行</button> : null}
-      <pre {...props} ref={contentRef}>{visibleChildren}</pre>
-    </div>
+    <MarkdownCodeBlock preProps={props} renderActions={(readText) => (
+      <>
+        {language && runPreview ? <button className="markdownBlockRunButton" type="button" onClick={() => runPreview({ kind: language, title: language === "html" ? "HTML 预览" : "Mermaid 图", source: readText() })}>运行</button> : null}
+        <MarkdownBlockCopyButton getText={readText} />
+      </>
+    )}>{visibleChildren}</MarkdownCodeBlock>
   );
 });
 
@@ -2557,6 +2574,7 @@ export const MarkdownComposerEditor = memo(function MarkdownComposerEditor({
   height,
   prediction,
   onPredictionDismiss,
+  onEscape,
 }: {
   value: string;
   onChange: (value: string) => void;
@@ -2569,8 +2587,12 @@ export const MarkdownComposerEditor = memo(function MarkdownComposerEditor({
   height?: number;
   prediction?: {key:string;text:string|null};
   onPredictionDismiss?: (key: string) => void;
+  /** Escape the editor did not use itself (ProseMirror swallows Escape, so window handlers never see it). */
+  onEscape?: () => boolean;
 }) {
   const onChangeRef = useRef(onChange);
+  const onEscapeRef = useRef(onEscape);
+  onEscapeRef.current = onEscape;
   const onSubmitRef = useRef(onSubmit);
   const onChooseSkillRef = useRef(onChooseSkill);
   const valueRef = useRef(value);
@@ -2706,6 +2728,10 @@ export const MarkdownComposerEditor = memo(function MarkdownComposerEditor({
           else chooseSlashMatchRef.current(slashActiveIndexRef.current);
           return true;
         }
+        if (event.key === "Escape" && !event.shiftKey && onEscapeRef.current?.()) {
+          event.preventDefault();
+          return true;
+        }
         if (event.key === "Enter" && event.shiftKey && !event.isComposing && editor?.isActive("listItem")) {
           if (editor.commands.splitListItem("listItem")) {
             event.preventDefault();
@@ -2807,6 +2833,9 @@ export const MarkdownComposerEditor = memo(function MarkdownComposerEditor({
       return;
     }
     lastSynchronizedValueRef.current = value;
+    // Text put here by the app (a restored draft, a voice result) does not open the slash menu
+    // until the user edits it. setContent without emitUpdate also leaves predictions alone.
+    setSlashDismissedValue(value);
     if (editor.getMarkdown() !== value) editor.commands.setContent(value, { contentType: "markdown", emitUpdate: false });
   }, [editor, value]);
 
@@ -3162,6 +3191,8 @@ export const LiveAgentStreamMessage = memo(function LiveAgentStreamMessage({
 
   return (
     <div className="liveAgentStreamMessage">
+      {/* Code is coloured once the answer is complete, not on every streamed frame. */}
+      <CodeHighlightContext.Provider value={false}>
       {displayText ? (
         <div className="liveAgentStreamTail" aria-live="polite">
           {streamBlocks.stable.map((block, index) => (
@@ -3174,6 +3205,7 @@ export const LiveAgentStreamMessage = memo(function LiveAgentStreamMessage({
           ) : null}
         </div>
       ) : null}
+      </CodeHighlightContext.Provider>
     </div>
   );
 });
@@ -4215,10 +4247,10 @@ function QuotaPopover({ quota, pool, loading, closing, userId, reclaudeStatus, c
           {selectedClaude ? <ReclaudeQuotaDetails key={selectedClaude.orgId} account={selectedClaude} cacheError={reclaudeStatus?.cacheError} creations={reclaudeStatus?.creations}/> : selectedProvider ? <ProviderQuotaDetails key={selectedProvider.id} item={selectedProvider} formatPeriod={period => rateWindowText({ usedPercent: period.usedPercent, windowDurationMins: null, resetsAt: period.resetsAt ? Date.parse(period.resetsAt) / 1000 : null }, ({ session: "5小时", weekly: "7天", monthly: "月度" } as Record<string, string>)[period.label] ?? period.label)} /> : selectedAccount?.quotaLogout ? <p>{accountRemainingLabel(selectedAccount)}</p> : selectedQuota ? <AccountQuotaDetails quota={selectedQuota} /> : <p>暂未读取到额度</p>}
           {!selectedProvider && selectedAccount && !selectedAccount.quotaLogout ? (
             <div className="quotaPopoverRows">
-              {selectedAccount.routingBlocked && <div><span>路由</span><strong>{isCodexPlusQuota(selectedAccount.quota) ? "Plus 已停用" : "已暂停分配"}</strong></div>}
+              {selectedAccount.routingBlocked && <div><span>路由</span><strong>{routingBlockedLabel(selectedAccount, isCodexPlusQuota(selectedAccount.quota) ? "Plus 已停用" : "已暂停分配")}</strong></div>}
               {accountQuotaNeedsLogin(selectedAccount) && <div><span>账号状态</span><strong>需重新授权</strong></div>}
               <div><span>已分配</span><strong>{selectedAccount.assignedThreadCount} 个会话</strong></div>
-              <div><span>刷新时间</span><strong>{selectedAccount.limitsUpdatedAt ? new Date(selectedAccount.limitsUpdatedAt).toLocaleString("zh-CN", { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" }) : "待确认"}</strong></div>
+              <div><span>刷新时间</span><strong>{selectedAccount.limitsUpdatedAt ? new Date(selectedAccount.limitsUpdatedAt).toLocaleString("zh-CN", { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" }) : "待确认"}{selectedAccount.refreshing ? " · 刷新中…" : ""}</strong></div>
             </div>
           ) : null}
           {selectedAccount && !isReclaudeModel(newThreadModel) ? <NewThreadRouteFooter
@@ -4880,11 +4912,18 @@ export function App() {
     window.localStorage.setItem(threadListCollapsedStorageKey, String(collapsed));
   });
   const [systemDirectoryPickerAvailable, setSystemDirectoryPickerAvailable] = useState(false);
+  /** The conversation reopened from `codex-web-last-thread` (desktop, bare address): fail quietly. */
+  const lastThreadFallbackRef = useRef<string | null>(null);
   const [selectedProjectId, setSelectedProjectId] = useState<string>(() => {
+    if (!mobileNext && !readThreadLocation()) {
+      const last = readLastThread(window.localStorage, getApiUserId());
+      if (last?.threadId && writeThreadLocation(last, "replace") !== "none") lastThreadFallbackRef.current = last.threadId;
+    }
     const link = new URLSearchParams(window.location.search);
     // Start notification/deep-link hydration in its target workspace. Otherwise
     // the default workspace's later initialization can erase selectThread().
-    if (link.get("thread") && link.get("project")) return link.get("project")!;
+    // `?project=` alone is the new-conversation page of that workspace.
+    if (link.get("project")) return link.get("project")!;
     return window.localStorage.getItem(sidebarProjectSelectionKey(getApiUserId())) ?? "";
   });
   const [expandedProjectIds, setExpandedProjectIds] = useState<string[]>(() => {
@@ -4986,6 +5025,8 @@ export function App() {
   const writingCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const activeWritingSession = writingSession?.userId === selectedUserId ? writingSession : null;
   const [openingThreadId, setOpeningThreadId] = useState<string | null>(null);
+  /** A conversation that failed to open stays the target (title, sidebar, retry) instead of falling back to a new one. */
+  const [openThreadFailure, setOpenThreadFailure] = useState<{ threadId: string; projectId: string; message: string } | null>(null);
   const [threadHistory, setThreadHistory] = useState<ThreadHistoryPage | null>(null);
   const [loadingOlderHistory, setLoadingOlderHistory] = useState(false);
   const [olderHistoryLoadFailed, setOlderHistoryLoadFailed] = useState(false);
@@ -4996,7 +5037,11 @@ export function App() {
     setOlderHistoryLoadFailed(false);
   }, [selectedThread?.id]);
   const [continuationPrompt, setContinuationPrompt] = useState<ContinuationPrompt | null>(null);
-  const [prompt, setPrompt] = useState("");
+  // Composer drafts are per conversation (`threadId`, or `new:<projectId>` for the new-conversation page).
+  const [composerDrafts] = useState(() => new ComposerDraftStore<ComposerUpload>((() => { try { return window.localStorage; } catch { return null; } })(), getApiUserId()));
+  const draftOwnerRef = useRef(newThreadDraftKey(selectedProjectId));
+  const [initialComposerDraft] = useState(() => composerDrafts.read(draftOwnerRef.current));
+  const [prompt, setPrompt] = useState(() => initialComposerDraft?.text ?? "");
   const [selectingDirectory, setSelectingDirectory] = useState(false);
   const [directoryBrowserOpen, setDirectoryBrowserOpen] = useState(false);
   const [directoryBrowser, setDirectoryBrowser] = useState<DirectoryListResponse | null>(null);
@@ -5206,10 +5251,49 @@ export function App() {
   const [pendingUserMessages, setPendingUserMessages] = useState<PendingUserMessage[]>([]);
   const [topAnchoredPrompt, setTopAnchoredPrompt] = useState<{ requestId: string; threadId: string | null; turnId: string | null; viewToken: number } | null>(null);
   const [promptBottomHoldNow, setPromptBottomHoldNow] = useState(() => Date.now());
-  const [uploadedFiles, setUploadedFiles] = useState<ComposerUpload[]>([]);
+  const [uploadedFiles, setUploadedFiles] = useState<ComposerUpload[]>(() => initialComposerDraft?.uploads ?? []);
   const [exitingUploads, setExitingUploads] = useState<ComposerUpload[]>([]);
   const [uploadingFiles, setUploadingFiles] = useState(false);
   const [draggingUpload, setDraggingUpload] = useState(false);
+  const composerDraftRef = useRef({ text: prompt, uploads: uploadedFiles, editing: false });
+  composerDraftRef.current = { text: prompt, uploads: uploadedFiles, editing: Boolean(editingPromptDraft) };
+  // Typing keeps the open conversation's draft current (localStorage after a pause).
+  // Editing an earlier question is not a draft and never overwrites one.
+  useEffect(() => {
+    if (!editingPromptDraft) composerDrafts.write(draftOwnerRef.current, { text: prompt, uploads: uploadedFiles });
+  }, [composerDrafts, prompt, uploadedFiles, editingPromptDraft]);
+  useEffect(() => {
+    const flush = () => composerDrafts.flush();
+    window.addEventListener("pagehide", flush);
+    return () => { window.removeEventListener("pagehide", flush); flush(); };
+  }, [composerDrafts]);
+  /**
+   * Move the composer to another conversation's draft.
+   * "swap": store the current text under the old conversation, restore the target's (a user switch).
+   * "carry": the text follows (the new-conversation page just became a real conversation).
+   */
+  function switchComposerDraft(nextKey: string, mode: "swap" | "carry" | "discard" = "swap") {
+    const previousKey = draftOwnerRef.current;
+    if (previousKey === nextKey) return;
+    draftOwnerRef.current = nextKey;
+    const current = composerDraftRef.current;
+    if (current.editing) {
+      // Leaving an in-progress edit cancels it; the edited text is not a draft of either conversation.
+      setEditingPromptDraft(null);
+      mode = mode === "carry" ? "discard" : mode;
+    }
+    if (mode === "carry") {
+      composerDrafts.remove(previousKey);
+      composerDrafts.write(nextKey, { text: current.text, uploads: current.uploads });
+      return;
+    }
+    if (mode === "swap" && !current.editing) composerDrafts.write(previousKey, { text: current.text, uploads: current.uploads });
+    else composerDrafts.remove(previousKey);
+    const next = composerDrafts.read(nextKey);
+    composerDraftRef.current = { text: next?.text ?? "", uploads: next?.uploads ?? [], editing: false };
+    setPrompt(next?.text ?? "");
+    setUploadedFiles(next?.uploads ?? []);
+  }
   const [filePreview, setFilePreview] = useState<ProjectFilePreview | null>(null);
   const [runnablePreview, setRunnablePreview] = useState<RunnablePreview | null>(null);
   const [filePreviewObjectUrl, setFilePreviewObjectUrl] = useState<string>("");
@@ -5266,6 +5350,11 @@ export function App() {
     storedJson<CodexAccountPool | null>(accountPoolSnapshotStorageKey, null)
   ));
   const [quotaLoading, setQuotaLoading] = useState(false);
+  // The server answers account-pool reads from its snapshot; follow a background refresh.
+  useAccountPoolFollowUp(Boolean(accountPool?.refreshing), accountPool?.updatedAt, () => void refreshQuota(false, { background: true }));
+  const [accountSwitchOffer, setAccountSwitchOffer] = useState<AccountSwitchOffer | null>(null);
+  const [accountSwitchReceipt, setAccountSwitchReceipt] = useState<AccountSwitchReceipt | null>(null);
+  const [accountSwitchBusy, setAccountSwitchBusy] = useState(false);
   const [exhaustedAccountNotice, setExhaustedAccountNotice] = useState<ExhaustedAccountSuggestion | null>(null);
   const [dismissedExhaustedThreadId, setDismissedExhaustedThreadId] = useState<string | null>(null);
   const [quotaPopoverOpen, setQuotaPopoverOpen] = useState(false);
@@ -5308,10 +5397,12 @@ export function App() {
   const [handledLocationFileTarget, setHandledLocationFileTarget] = useState(false);
   const [activeTurnsByThread, setActiveTurnsByThread] = useState<Record<string, string>>({});
   const activeTurnsByThreadRef = useRef<Record<string, string>>({});
-  const feishuPendingCount = useFeishuAttention(selectedUserId, selectedThread?.id, openFeishuWindow,
-    Boolean(selectedThread?.id && activeTurnsByThread[selectedThread.id]));
+  const feishuPendingCount = useFeishuAttention(selectedUserId, selectedThread?.id, openFeishuWindow);
   const terminalTurnIdsRef = useRef(new Set<string>());
   const [interruptingTurns, setInterruptingTurns] = useState<Record<string, true>>({});
+  // “中断并继续” requests in flight, by turn (the server continues the turn on the same thread).
+  const [stallContinueTurns, setStallContinueTurns] = useState<Record<string, true>>({});
+  const stallContinueRequestsRef = useRef(new Map<string, string>());
   const [queuedInterruptPrompts, setQueuedInterruptPrompts] = useState<Record<string, true>>({});
   const [queuedSubmissions, setQueuedSubmissions] = useState<QueuedSubmission[]>([]);
   const lastQueuedSubmissionRef = useRef<{ threadId: string; entry: QueuedSubmission } | null>(null);
@@ -5320,7 +5411,15 @@ export function App() {
   const [diffPanelVisible, setDiffPanelVisible] = useState(false);
   useEffect(() => { if (diffPanelVisible) showRightWindow("diff"); }, [diffPanelVisible, showRightWindow]);
   const [diffPanelResizing, setDiffPanelResizing] = useState(false);
-  const [diffPanelWidth, setDiffPanelWidth] = useState(() => storedNumber("codex-web-diff-panel-width", 560, 350, 900));
+  const [diffPanelWidth, setDiffPanelWidth] = useState(() => storedNumber("codex-web-diff-panel-width", defaultRightPanelWidth(globalThis.innerWidth ?? 0), 350, 900));
+  // Until the user drags the right column, its width follows the viewport; a dragged width is kept as is.
+  useEffect(() => {
+    const follow = () => {
+      try { if (window.localStorage.getItem("codex-web-diff-panel-width") === null) setDiffPanelWidth(defaultRightPanelWidth(window.innerWidth)); } catch { /* storage disabled */ }
+    };
+    window.addEventListener("resize", follow);
+    return () => window.removeEventListener("resize", follow);
+  }, []);
   const diffPanelCloseTimerRef = useRef<number | null>(null);
   const [subagentReview, setSubagentReview] = useState<{ projectId: string; threadId: string; initialAgent?: string; initialView?: "active" | "history"; requestId: string } | null>(null);
   const [subagentPanelVisible, setSubagentPanelVisible] = useState(false);
@@ -6119,6 +6218,8 @@ export function App() {
     stopSearchScroll();
     setThreadSearchPanel(null);
     clearSearchHighlights();
+    // Opened by hand and never jumped to a hit: the latest page is still on screen.
+    if (panel?.manual && !panel.selectedItemId) return;
     if (panel && selectedThreadRef.current?.id === panel.threadId) {
       // A search window is not a continuous history page. Never merge its
       // partial turns into the normal latest-page view on exit.
@@ -6184,7 +6285,18 @@ export function App() {
     setActivePromptNavigationKey(key);
   }
 
-  function resetToNewThread(clearPrompt = false) {
+  /**
+   * `clearPrompt`: the user asked for a new conversation; the current draft stays with its
+   * conversation and the workspace's new-conversation draft comes back. Otherwise the text follows.
+   */
+  function resetToNewThread(clearPrompt = false, discardDraft = false, navigation: "push" | "replace" | "skip" = "push") {
+    const projectId = selectedProjectIdRef.current;
+    switchComposerDraft(newThreadDraftKey(projectId), discardDraft ? "discard" : clearPrompt ? "swap" : "carry");
+    notificationLinkHandledRef.current = true;
+    lastThreadFallbackRef.current = null;
+    setOpenThreadFailure(null);
+    if (navigation !== "skip" && projectId && !mobileNext) writeThreadLocation({ projectId, threadId: null }, navigation);
+    focusComposerSoon();
     if (mobileNext) writeMobileResume(window.sessionStorage, selectedUserId, null);
     window.sessionStorage.removeItem(remoteDraftStorageKey);
     setRemoteDraftVersion((version) => version + 1);
@@ -6207,12 +6319,8 @@ export function App() {
     setLoadingOlderHistory(false);
     setContinuationPrompt(null);
     setLocalMessages([]);
-    setUploadedFiles([]);
     setDraggingUpload(false);
     setError("");
-    if (clearPrompt) {
-      setPrompt("");
-    }
     window.setTimeout(() => scrollMessagesToBottom("auto"), 0);
   }
 
@@ -6316,10 +6424,16 @@ export function App() {
     setProjectDropTarget((current) => current?.id === id && current.after === after ? current : { id, after });
   }
 
-  function selectThread(threadId: string, projectId = selectedProjectIdRef.current, listName?: string | null) {
+  function selectThread(threadId: string, projectId = selectedProjectIdRef.current, listName?: string | null, navigation: "push" | "replace" | "skip" = "push") {
     const listed = threadsRef.current.find(entry => entry.id === threadId)
       ?? (projectId ? sidebarThreadLists.lists[projectId]?.find(entry => entry.id === threadId) : undefined);
     selectedThreadListNameRef.current = { userId: selectedUserId, threadId, name: listName ?? listed?.name ?? null };
+    switchComposerDraft(threadId);
+    notificationLinkHandledRef.current = true;
+    if (lastThreadFallbackRef.current !== threadId) lastThreadFallbackRef.current = null;
+    setOpenThreadFailure(null);
+    if (navigation !== "skip" && projectId && !mobileNext) writeThreadLocation({ projectId, threadId }, navigation);
+    focusComposerSoon();
     olderHistoryLoadingRef.current = false;
     olderHistoryRearmPendingRef.current = false;
     olderHistoryRearmTopRef.current = null;
@@ -6390,17 +6504,78 @@ export function App() {
     const params = new URLSearchParams(window.location.search);
     const resume = mobileNext && !params.has("thread") ? readMobileResume(window.sessionStorage, selectedUserId) : null;
     const threadId = params.get("thread") ?? resume?.threadId;
-    const projectId = params.get("project") ?? resume?.projectId;
-    if (!threadId || !projectId) return;
+    const projectId = params.get("thread") ? params.get("project") : resume?.projectId ?? params.get("project");
+    if (!threadId || !projectId) {
+      notificationLinkHandledRef.current = true;
+      return;
+    }
     // A cached project list may precede the authoritative list. Keep the link
     // pending until its owned workspace arrives instead of silently losing it.
     if (!projects.some((project) => project.id === projectId)) return;
-    notificationLinkHandledRef.current = true;
-    params.delete("thread");
-    params.delete("project");
-    window.history.replaceState(null, "", `${window.location.pathname}${params.size ? `?${params}` : ""}${window.location.hash}`);
-    selectThread(threadId, projectId);
+    if (mobileNext) {
+      // The phone shell resumes from sessionStorage and keeps a clean address (no history entries).
+      notificationLinkHandledRef.current = true;
+      params.delete("thread");
+      params.delete("project");
+      window.history.replaceState(null, "", `${window.location.pathname}${params.size ? `?${params}` : ""}${window.location.hash}`);
+      selectThread(threadId, projectId, undefined, "skip");
+      return;
+    }
+    // Desktop: the address keeps naming the conversation (reload, sharing, Back/Forward).
+    selectThread(threadId, projectId, undefined, "replace");
   }, [projects, mobileNext]);
+
+  useEffect(() => {
+    if (!selectedThread || !openThreadFailure) return;
+    // A reload of the conversation already on screen failed: report it, the view stays.
+    if (openThreadFailure.threadId === selectedThread.id) setError(openThreadFailure.message);
+    setOpenThreadFailure(null);
+  }, [selectedThread, openThreadFailure]);
+
+  /** The conversation on screen: loaded, still opening, or failed to open. */
+  const shownThreadId = selectedThread?.id ?? openingThreadId ?? openThreadFailure?.threadId ?? null;
+  // User switches move drafts explicitly (selectThread/resetToNewThread). When the app moves by itself,
+  // a conversation it lands on adopts the text (the new page just started it); falling back to the
+  // new-conversation page keeps the old conversation's draft with it.
+  const composerDraftKey = shownThreadId ?? newThreadDraftKey(selectedProjectId);
+  useLayoutEffect(() => {
+    if (draftOwnerRef.current !== composerDraftKey) switchComposerDraft(composerDraftKey, composerDraftKey.startsWith("new:") ? "swap" : "carry");
+  }, [composerDraftKey]);
+
+  // The address bar follows the conversation even when it changes without a user switch
+  // (the new-conversation page just became a conversation, a branch opened, …).
+  useEffect(() => {
+    if (mobileNext || !notificationLinkHandledRef.current || !selectedProjectId) return;
+    const projectId = shownThreadId ? threadProjectIdsRef.current.get(shownThreadId) ?? selectedProjectId : selectedProjectId;
+    writeThreadLocation({ projectId, threadId: shownThreadId }, "replace");
+    // Only a conversation that actually opened becomes the one a bare address reopens.
+    if (selectedThread || !shownThreadId) writeLastThread(window.localStorage, selectedUserId, shownThreadId ? { projectId, threadId: shownThreadId } : null);
+  }, [shownThreadId, selectedProjectId, Boolean(selectedThread), mobileNext, selectedUserId]);
+  useEffect(() => { setDiagnosticsThread(shownThreadId); }, [shownThreadId]);
+
+  // Desktop Back/Forward move between conversations.
+  const handleThreadPopStateRef = useRef<() => void>(() => {});
+  handleThreadPopStateRef.current = () => {
+    const target = readThreadLocation();
+    const projectId = target?.projectId ?? selectedProjectIdRef.current;
+    if (!projectId || !projectsRef.current.some((project) => project.id === projectId)) return;
+    const current = selectedThreadRef.current?.id ?? openingThreadId ?? openThreadFailure?.threadId ?? null;
+    if (target?.threadId) {
+      if (target.threadId !== current) selectThread(target.threadId, projectId, undefined, "skip");
+    } else if (current || projectId !== selectedProjectIdRef.current) {
+      activateWorkspaceProject(projectId);
+      resetToNewThread(true, false, "skip");
+    }
+  };
+  useEffect(() => {
+    if (mobileNext) return;
+    const onPopState = (event: PopStateEvent) => {
+      if ((event.state as { mobileUiLayer?: string } | null)?.mobileUiLayer) return;
+      handleThreadPopStateRef.current();
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, [mobileNext]);
 
   useEffect(() => {
     if (!mobileNext || !selectedThread?.id) return;
@@ -6563,6 +6738,98 @@ export function App() {
     ].filter(Boolean).join(""), "Codex Web · 换号继续", "system", undefined, { threadId: branchThreadId });
   }
 
+  /** The prompt to resend: as submitted when turn/start was refused, otherwise the failed turn's. */
+  function accountSwitchPrompt(offer: AccountSwitchOffer, thread: ThreadSummary): { text: string; visible: string } {
+    if (offer.prompt.trim()) return { text: offer.prompt, visible: offer.visiblePrompt || offer.prompt };
+    const turn = offer.failedTurnId ? thread.turns.find((entry) => entry.id === offer.failedTurnId) : undefined;
+    const userItem = turn?.items?.find((item) => itemKind(item) === "user");
+    const raw = userItem ? itemText(userItem) : turn ? turnUserText(turn) : "";
+    const pending = pendingUserMessagesRef.current.find((entry) => entry.threadId === thread.id && entry.turnId === offer.failedTurnId && !entry.steerBoundary);
+    const text = raw.trim() ? raw : pending?.submittedText ?? pending?.text ?? "";
+    return { text, visible: userItem ? visibleUserHistoryText(raw) : pending?.text ?? text };
+  }
+
+  /** Send a prompt to a specific conversation (the branch just opened), outside the composer. */
+  function sendPromptToThread(threadId: string, projectId: string, text: string, visibleText: string): boolean {
+    if (!codexSocket.isOpen || !text.trim()) return false;
+    const requestId = `thread-${requestToken()}`;
+    const viewToken = threadViewTokenRef.current;
+    promptRequestContextsRef.current.set(requestId, {
+      viewToken, projectId, threadId, model: selectedModelProfile.model, reasoningEffort: selectedModelProfile.effort,
+      serviceTier: resolveServiceTier(codexSpeed), sentPromptText: text, visibleText, collaborationMode: "default"
+    });
+    codexSocket.send({
+      type: "turn.start", requestId, userId: selectedUserId, projectId, threadId, prompt: text, skillNames: [],
+      model: selectedModelProfile.model, reasoningEffort: selectedModelProfile.effort, collaborationMode: "default",
+      serviceTier: resolveServiceTier(codexSpeed), sandbox, approvalPolicy
+    });
+    setPendingUserMessages((current) => [...current, { id: `user-${requestId}`, requestId, threadId, viewToken, text: visibleText, submittedText: text, keepAtBottomUntil: 0, attachments: [] }]);
+    window.setTimeout(() => scrollMessagesToBottom("smooth"), 0);
+    return true;
+  }
+
+  /** One-click "换号继续" for a signed-out or exhausted account: branch from the last finished
+   * answer to another usable account (same native cross-account fork as the dialog) and send
+   * the failed prompt there. The source conversation is not modified. */
+  async function switchAccountAndResend(offer: AccountSwitchOffer) {
+    const thread = selectedThreadRef.current;
+    const project = selectedProject;
+    if (!thread || !project || thread.id !== offer.threadId || accountSwitchBusy || branchingThreadRef.current) return;
+    const branchTurnId = switchAccountBranchTurnId(thread.turns, offer.failedTurnId ?? "");
+    if (!branchTurnId) {
+      setError("这是会话的第一轮，没有已完成的回答可以分支；请新建会话后重新发送。");
+      return;
+    }
+    const prompt = accountSwitchPrompt(offer, thread);
+    setAccountSwitchBusy(true);
+    try {
+      let pool = accountPool;
+      try { pool = (await readCodexAccountPool(false, thread.id)).data; setAccountPool(pool); } catch { /* use the last snapshot */ }
+      const alternate = pickAlternateAccount(pool, pool?.currentThreadAccountId);
+      if (!alternate) {
+        setError("暂时没有其他可用账号（其余账号也需重新登录或额度已用尽）。原会话未改动，可稍后再试。");
+        return;
+      }
+      const sourceLabel = pool?.currentThreadAccountLabel ?? null;
+      await createBranchFromTurn({ id: branchTurnId }, false, { targetAccountId: alternate.id }, (branchThreadId, opened) => {
+        setAccountSwitchOffer(null);
+        const resent = opened && sendPromptToThread(branchThreadId, project.id, prompt.text, prompt.visible);
+        if (resent) {
+          // A refused turn/start put the draft back into the composer; it now lives in the branch.
+          setPrompt((current) => current.trim() && prompt.text.includes(current.trim()) ? "" : current);
+          setUploadedFiles((current) => current.filter((file) => !prompt.text.includes(file.path) && !prompt.text.includes(file.relativePath)));
+        }
+        setAccountSwitchReceipt({ sourceThreadId: offer.threadId, branchThreadId, projectId: project.id, sourceLabel, targetLabel: alternate.label, prompt: prompt.visible, resent });
+      });
+    } finally {
+      setAccountSwitchBusy(false);
+    }
+  }
+
+  /** Undo a switch: stop the resent turn, remove the branch and return to the source with the prompt. */
+  async function undoAccountSwitch(receipt: AccountSwitchReceipt) {
+    if (accountSwitchBusy) return;
+    setAccountSwitchBusy(true);
+    try {
+      const activeTurnId = activeTurnsByThreadRef.current[receipt.branchThreadId];
+      if (activeTurnId) interruptCurrentTurn(receipt.branchThreadId, activeTurnId, receipt.projectId);
+      await deleteThread(receipt.projectId, receipt.branchThreadId);
+      setSidebarThreadHidden(selectedUserId, receipt.projectId, receipt.branchThreadId, true);
+      setThreads((current) => {
+        const next = current.filter((entry) => entry.id !== receipt.branchThreadId);
+        threadsRef.current = next;
+        return next;
+      });
+      setAccountSwitchReceipt(null);
+      selectThread(receipt.sourceThreadId, receipt.projectId);
+      setPrompt((current) => current.trim() ? current : receipt.prompt);
+    } catch (caught) {
+      setError(`撤销换号失败，分支仍保留：${caught instanceof Error ? caught.message : String(caught)}`);
+    } finally {
+      setAccountSwitchBusy(false);
+    }
+  }
+
   async function createBranchFromTurn(turn: Pick<Turn,"id">,archiveToolOutputs=false,target:BranchTarget={},onCreated?:(branchThreadId:string,branchOpened:boolean)=>void) {
     const project = selectedProject;
     const sourceThread = selectedThread;
@@ -6597,6 +6864,8 @@ export function App() {
       }
       const branchViewToken = ++threadViewTokenRef.current;
       newThreadDraftModeRef.current = false;
+      switchComposerDraft(normalizedThread.id);
+      if (!mobileNext) writeThreadLocation({ projectId: project.id, threadId: normalizedThread.id }, "push");
       selectedThreadRef.current = normalizedThread;
       setSelectedThread(normalizedThread);
       setThreadHistory(null);
@@ -6690,6 +6959,7 @@ export function App() {
       threadViewCacheRef.current.delete(`${project.id}:${thread.id}`);
       selectedThreadRef.current = null;
       threadHistoryRef.current = null;
+      setOpeningThreadId(thread.id);
       setSelectedThread(null);
       setThreadHistory(null);
       await openThread(thread.id, project.id, viewToken, { skipCache: true, requireFresh: true });
@@ -8257,6 +8527,7 @@ export function App() {
       threadHistoryRef.current = nextHistory;
       setThreadHistory(nextHistory);
       setOpeningThreadId((current) => current === threadId ? null : current);
+      if (lastThreadFallbackRef.current === threadId) lastThreadFallbackRef.current = null;
       if (nextHistory) {
         const cacheKey = `${projectId}:${nextThreadWithStoredModel.id}`;
         threadViewCacheRef.current.delete(cacheKey);
@@ -8289,8 +8560,21 @@ export function App() {
       return nextThreadWithStoredModel;
     } catch (caught) {
       if (viewToken === threadViewTokenRef.current) {
-        setError(caught instanceof Error ? caught.message : String(caught));
+        const message = caught instanceof Error ? caught.message : String(caught);
         setOpeningThreadId((current) => current === threadId ? null : current);
+        if (!options.appendOlder && selectedThreadRef.current?.id !== threadId) {
+          if (lastThreadFallbackRef.current === threadId) {
+            // Reopening the last conversation of a bare address is a convenience: start fresh instead.
+            lastThreadFallbackRef.current = null;
+            writeLastThread(window.localStorage, selectedUserId, null);
+            resetToNewThread(false, false, "replace");
+          } else {
+            // Stay on the target conversation and offer a retry, not a silent new conversation.
+            setOpenThreadFailure({ threadId, projectId, message });
+          }
+        } else {
+          setError(message);
+        }
       }
       return null;
     }
@@ -8298,6 +8582,12 @@ export function App() {
 
   async function openGlobalSearchResult(result: GlobalSearchResult) {
     try { window.sessionStorage.removeItem(`codex-web-active-diff:${selectedUserId}`); } catch { /* Storage can be disabled. */ }
+    switchComposerDraft(result.thread.id);
+    notificationLinkHandledRef.current = true;
+    setOpenThreadFailure(null);
+    if (!mobileNext) writeThreadLocation({ projectId: result.project.id, threadId: result.thread.id }, "push");
+    // Keep the target named while it loads (title, sidebar, draft), as selectThread does.
+    setOpeningThreadId(result.thread.id);
     const viewToken = ++threadViewTokenRef.current;
     newThreadDraftModeRef.current = false;
     searchProjectNavigationRef.current = initializedProjectIdRef.current !== result.project.id
@@ -8701,8 +8991,10 @@ export function App() {
     setError("");
     try {
       const response = await uploadProjectFiles(projectId, sourceFiles);
+      const dropPending = (current: ComposerUpload[]) => current.filter((file) => !pendingUploads.some((pending) => pending.relativePath === file.relativePath));
       if (selectedProjectIdRef.current !== projectId) {
-        setUploadedFiles((current) => current.filter((file) => !pendingUploads.some((pending) => pending.relativePath === file.relativePath)));
+        setUploadedFiles(dropPending);
+        composerDrafts.updateUploads(dropPending);
         return;
       }
       const uploads = response.data.map((file, index): ComposerUpload => {
@@ -8714,12 +9006,16 @@ export function App() {
           uploading: false,
         };
       });
-      setUploadedFiles((current) => current.flatMap((file) => {
+      const settle = (current: ComposerUpload[]) => current.flatMap((file) => {
         const pendingIndex = pendingUploads.findIndex((pending) => pending.relativePath === file.relativePath);
         return pendingIndex >= 0 && uploads[pendingIndex] ? [uploads[pendingIndex]!] : [file];
-      }));
+      });
+      setUploadedFiles(settle);
+      composerDrafts.updateUploads(settle);
     } catch (caught) {
-      setUploadedFiles((current) => current.filter((file) => !pendingUploads.some((pending) => pending.relativePath === file.relativePath)));
+      const dropPending = (current: ComposerUpload[]) => current.filter((file) => !pendingUploads.some((pending) => pending.relativePath === file.relativePath));
+      setUploadedFiles(dropPending);
+      composerDrafts.updateUploads(dropPending);
       setError(caught instanceof Error ? caught.message : String(caught));
     } finally {
       setUploadingFiles(false);
@@ -9479,7 +9775,8 @@ export function App() {
       return true;
     }
     if (command === "new") {
-      resetToNewThread(true);
+      // "/new" itself is not a draft worth keeping in the conversation being left.
+      resetToNewThread(true, true);
       return true;
     }
     if (command === "send") {
@@ -9715,6 +10012,11 @@ export function App() {
   }, [selectedUserId, selectedProject?.id, selectedThread?.id]);
 
   async function sendPrompt(mode: "queue" | "steer" = "queue", questionAnswer?: string, predictedPrompt?: string): Promise<boolean> {
+    if (!selectedThread && (openingThreadId || openThreadFailure)) {
+      // Without a loaded conversation this would start a new one; the text stays in this conversation's draft.
+      setGlobalSearchJumpNoticeWithFade(openingThreadId ? "正在打开会话，加载完成后再发送" : "会话尚未加载，请先重试加载", 2200);
+      return false;
+    }
     if (!modelIsAvailable(selectedModelProfile)) {
       setError(selectedModelProfile.unavailableReason ?? CLAUDE_NOT_CONNECTED);
       return false;
@@ -10291,6 +10593,21 @@ export function App() {
     setError("");
   }
 
+  function requestStallContinue() {
+    const threadId = selectedThread?.id, turnId = selectedActiveTurnId;
+    if (!threadId || !turnId || stallContinueTurns[turnId]) return;
+    const requestId = `stall-continue-${requestToken()}`;
+    stallContinueRequestsRef.current.set(requestId, turnId);
+    setStallContinueTurns(current => ({ ...current, [turnId]: true }));
+    try {
+      codexSocket.send({ type: "turn.stall.continue", requestId, threadId, turnId });
+    } catch (caught) {
+      stallContinueRequestsRef.current.delete(requestId);
+      setStallContinueTurns(current => { const next = { ...current }; delete next[turnId]; return next; });
+      setError(caught instanceof Error ? caught.message : String(caught));
+    }
+  }
+
   function requestInterruptSelectedConversation(): boolean {
     if (composerStopBusy) {
       return false;
@@ -10602,6 +10919,7 @@ export function App() {
         toolArrivals.current.receive(item.itemId, item.threadId === selectedThreadRef.current?.id ? threadViewTokenRef.current : null);
         liveTimelineSequence("tool", item.itemId);
         markLiveEvent(item.threadId);
+        if (isFeishuTool(item)) announceFeishuActivity(item.threadId);
         setLiveTools((current) => {
           const next = { ...current };
           // Keep completed tool rows visible until the completed turn has
@@ -10657,6 +10975,15 @@ export function App() {
       if (message.requestId?.startsWith("term-")) return;
       // The thread-scoped Goal controller owns its confirmation and errors.
       if (message.requestId?.startsWith("goal-")) return;
+      if (message.requestId?.startsWith("stall-continue-")) {
+        const turnId = stallContinueRequestsRef.current.get(message.requestId);
+        stallContinueRequestsRef.current.delete(message.requestId);
+        if (!message.ok) {
+          if (turnId) setStallContinueTurns(current => { const next = { ...current }; delete next[turnId]; return next; });
+          setError(`中断并继续未执行：${message.error ?? "请重试"}`);
+        }
+        return;
+      }
       if (message.requestId?.startsWith("approval-sync-")) {
         const check = approvalSyncRequestsRef.current.get(message.requestId);
         approvalSyncRequestsRef.current.delete(message.requestId);
@@ -10903,6 +11230,17 @@ export function App() {
         }
         if (message.requestId) {
           promptRequestContextsRef.current.delete(message.requestId);
+        }
+        const refusal = isRecord(message.data) && isRecord(message.data.appError) ? message.data.appError : null;
+        const switchReason = isPromptRequest && !isStalePromptAck && requestContext?.threadId ? accountSwitchReasonForAppError(refusal) : null;
+        if (switchReason && requestContext?.threadId) {
+          // The conversation's account is signed out or out of allowance: offer the one-click switch.
+          setAccountSwitchOffer({ threadId: requestContext.threadId, projectId: requestContext.projectId, reason: switchReason,
+            message: typeof refusal?.message === "string" ? refusal.message : errorMessage,
+            prompt: requestContext.sentPromptText, visiblePrompt: requestContext.visibleText, failedTurnId: null });
+          setProviderFailureOpen(false);
+          setError("");
+          return;
         }
         const providerNotice = isPromptRequest && !isStalePromptAck
           ? classifyProviderFailure(requestContext?.model ?? selectedModelProfile.model, isRecord(message.data) && isRecord(message.data.appError) ? message.data.appError : errorMessage)
@@ -11157,6 +11495,7 @@ export function App() {
           setProviderFailureOpen(false);
           setProviderFailure(null);
         }
+        if (startedThreadId) setAccountSwitchOffer((current) => current?.threadId === startedThreadId ? null : current);
         const turnId = notificationTurnId(params);
         const threadId = notificationThreadId(params);
         if (threadId && turnId) {
@@ -11201,7 +11540,15 @@ export function App() {
         if (completedStatus === "failed" && threadId && selectedThreadRef.current?.id === threadId) {
           const model = (turnId ? turnModelsRef.current.get(turnId) : null) ?? selectedThreadRef.current.configuredModel ?? selectedModelProfile.model;
           const providerNotice = classifyProviderFailure(model, completedTurn.error);
-          if (providerNotice) {
+          const switchReason = accountSwitchReasonForFailure(providerNotice);
+          if (providerNotice && switchReason && turnId && selectedProjectIdRef.current) {
+            // Signed out / allowance spent mid-conversation: offer the one-click switch at the error.
+            const copy = providerFailureCopy(providerNotice);
+            setAccountSwitchOffer({ threadId, projectId: selectedProjectIdRef.current, reason: switchReason,
+              message: `${copy.title}：${copy.message}`, prompt: "", visiblePrompt: "", failedTurnId: turnId });
+            setProviderFailure(providerNotice);
+            setError("");
+          } else if (providerNotice) {
             setProviderFailure(providerNotice);
             setProviderFailureOpen(true);
             setError("");
@@ -11218,6 +11565,7 @@ export function App() {
         flushPendingLiveDeltas();
         for (const [itemId,item] of liveAgentBasesRef.current) if (item.turnId === turnId) { liveAgentBasesRef.current.delete(itemId); publishLiveAgentSegment(itemId, item); }
         markLiveEvent(threadId);
+        announceTurnCompleted(threadId);
         if (!threadId) {
           if (turnId) {
             turnThreadIdsRef.current.delete(turnId);
@@ -12113,6 +12461,8 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
     ? Boolean(interruptingTurns[selectedActiveTurnId])
     : Boolean(currentPendingTurnStart && queuedInterruptPrompts[currentPendingTurnStart.requestId]);
   const conversationRunState = selectedActiveTurnId || currentPendingTurnStart ? "running" : "idle";
+  const selectedTurnToolRunning = Boolean(selectedThread?.id && selectedActiveTurnId && Object.values(liveTools)
+    .some(tool => tool.threadId === selectedThread.id && tool.turnId === selectedActiveTurnId && !tool.completed));
   const latestPredictionTurn=selectedThread?.turns.at(-1);
   const composerPrediction=useComposerPrediction(selectedUserId,selectedProject?.id,selectedThread?.id,
     latestPredictionTurn&&statusText(latestPredictionTurn.status)==="completed"?latestPredictionTurn.id:undefined,
@@ -12284,6 +12634,30 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
     return () => window.removeEventListener("keydown", handleGlobalEnter);
   }, [composerIsStopMode, globalEnterSendBlocked, prompt, selectedActiveTurnId, selectedProject, sendPrompt, uploadedFiles.length, uploadingFiles]);
 
+  // Popovers and dialogs own Escape (top-most first) and close on an outside press; they never
+  // let Escape fall through to "stop the running turn". Phone layers have their own stack.
+  const desktopLayers = !mobileNext;
+  const closeQuotaPopover = () => { cancelQuotaHoverClose(); setQuotaPopoverPinned(false); setQuotaPopoverOpen(false); };
+  usePopoverEscape(desktopLayers && accountMenuOpen, () => { setAccountMenuOpen(false); document.querySelector<HTMLElement>(".v2AccountTrigger")?.focus(); });
+  usePopoverEscape(desktopLayers && quotaPopoverOpen, closeQuotaPopover);
+  useOutsidePointerDismiss(desktopLayers && quotaPopoverOpen && quotaPopoverPinned, ".quotaPopoverAnchor", closeQuotaPopover);
+  usePopoverEscape(desktopLayers && statusPopoverVisible, () => { closeStatusPopover(); document.querySelector<HTMLElement>(".v2ContextStatusButton")?.focus(); });
+  useOutsidePointerDismiss(desktopLayers && statusPopoverVisible, ".threadStatusPopover,.v2ContextStatusButton", closeStatusPopover);
+  usePopoverEscape(desktopLayers && trackedQuotaOpen, () => setTrackedQuotaOpen(false));
+  usePopoverEscape(desktopLayers && leaderboardOpen, () => setLeaderboardOpen(false));
+  usePopoverEscape(desktopLayers && settingsOpen, () => setSettingsOpen(false));
+  usePopoverEscape(desktopLayers && newThreadProjectPickerOpen, () => setNewThreadProjectPickerOpen(false));
+  usePopoverEscape(desktopLayers && archivedOpen, () => setArchivedOpen(false));
+  usePopoverEscape(desktopLayers && worktreeOpen, () => setWorktreeOpen(false));
+  usePopoverEscape(desktopLayers && hooksOpen, () => setHooksOpen(false));
+  usePopoverEscape(desktopLayers && contextPinDialogOpen, () => { if (!contextPinSaving) closeContextPinDialog(); });
+  usePopoverEscape(desktopLayers && globalSearchOpen, () => setGlobalSearchOpen(false));
+  usePopoverEscape(desktopLayers && directoryBrowserOpen && !directoryCreating, () => setDirectoryBrowserOpen(false));
+  // The quota and conversation-status popovers share the space above the composer: one at a time.
+  useEffect(() => { if (statusPopoverVisible) closeQuotaPopover(); }, [statusPopoverVisible]);
+  useEffect(() => { if (quotaPopoverPinned && statusPopoverVisible) closeStatusPopover(); }, [quotaPopoverPinned]);
+  useEffect(() => { if (trackedQuotaOpen) { closeQuotaPopover(); if (statusPopoverVisible) closeStatusPopover(); } }, [trackedQuotaOpen]);
+
   useEffect(() => {
     const handleGlobalEscape = (event: KeyboardEvent) => {
       if (
@@ -12295,12 +12669,20 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
         event.altKey ||
         event.ctrlKey ||
         event.metaKey ||
+        event.shiftKey ||
         globalEnterSendBlocked ||
         threadContextMenu ||
-        composerStopBusy
+        hasOpenOverlay()
       ) {
         return;
       }
+      if (editingPromptDraft) {
+        // Escape leaves the question being edited (the turn is stopped already).
+        event.preventDefault();
+        cancelEditingPrompt();
+        return;
+      }
+      if (composerStopBusy) return;
       if (!selectedActiveTurnId && !currentPendingTurnStart) {
         return;
       }
@@ -12313,12 +12695,80 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
   }, [
     composerStopBusy,
     currentPendingTurnStart,
+    editingPromptDraft,
+    editingLastPrompt,
     globalEnterSendBlocked,
     selectedActiveTurnId,
     selectedProject,
     selectedThread,
     threadContextMenu
   ]);
+
+  // While a conversation opens (or failed to), the shell already shows it from the sidebar summary.
+  const pendingThreadId = selectedThread ? null : openingThreadId ?? openThreadFailure?.threadId ?? null;
+  const pendingThreadTitle = pendingThreadId
+    ? (selectedThreadListNameRef.current?.threadId === pendingThreadId ? selectedThreadListNameRef.current.name : null)
+      || threads.find((thread) => thread.id === pendingThreadId)?.name
+      || Object.values(sidebarThreadLists.lists).flat().find((thread) => thread.id === pendingThreadId)?.name
+      || null
+    : null;
+  const conversationTitle = selectedThread?.name || selectedThread?.preview || pendingThreadTitle || (pendingThreadId ? "正在打开会话…" : "新对话");
+  useDocumentTitle(selectedThread || pendingThreadId ? conversationTitle : null, conversationRunState === "running", `${selectedUserId}:${selectedThread?.id ?? pendingThreadId ?? "new"}`);
+
+  const [shortcutHelpOpen, setShortcutHelpOpen] = useState(false);
+  const shortcutHelpPresence = useExitPresence(shortcutHelpOpen, 220);
+  function flashThreadCopyNotice(message: string) {
+    if (threadCopyNoticeTimerRef.current !== null) window.clearTimeout(threadCopyNoticeTimerRef.current);
+    setThreadCopyNotice(message);
+    threadCopyNoticeTimerRef.current = window.setTimeout(() => {
+      threadCopyNoticeTimerRef.current = null;
+      setThreadCopyNotice(null);
+    }, 2_000);
+  }
+  function copyLastAnswer() {
+    const turns = selectedThread?.turns ?? [];
+    for (let index = turns.length - 1; index >= 0; index -= 1) {
+      const text = (turns[index]!.items ?? []).filter((item) => itemKind(item) === "agent")
+        .map((item) => stripInterruptArtifacts(itemText(item)).trim()).filter(Boolean).join("\n\n");
+      if (text) {
+        void copyPlainText(text).then(() => flashThreadCopyNotice("已复制最后一条回答"));
+        return;
+      }
+    }
+    flashThreadCopyNotice(selectedThread ? "当前会话还没有可复制的回答" : "请先打开一个会话");
+  }
+  /** "New conversation": straight into the current (or only) workspace; the picker only when there is a real choice. */
+  function startNewConversation() {
+    const current = selectedProjectIdRef.current;
+    const target = current && projects.some((project) => project.id === current) ? current : orderedProjects.length === 1 ? orderedProjects[0]!.id : "";
+    if (target) startNewThreadInProject(target);
+    else setNewThreadProjectPickerOpen(true);
+  }
+  /** Search inside the open conversation; when it is already open and focused, Ctrl/⌘+F is the browser's find. */
+  function openThreadSearch(): boolean {
+    if (!selectedThread || !selectedProject) return false;
+    if (threadSearchPanel?.threadId === selectedThread.id) {
+      const input = document.querySelector<HTMLInputElement>(".threadSearchNavigator input");
+      if (!input || document.activeElement === input) return false;
+      input.focus();
+      input.select();
+      return true;
+    }
+    setThreadSearchPanel({ threadId: selectedThread.id, projectId: selectedProject.id, query: "", hits: [], total: 0, index: 0, loading: false, refreshKey: 0, manual: true });
+    window.requestAnimationFrame(() => document.querySelector<HTMLInputElement>(".threadSearchNavigator input")?.focus());
+    return true;
+  }
+  useDesktopShortcuts(!mobileNext, {
+    search: () => { setGlobalSearchOpen(true); },
+    newThread: () => { startNewConversation(); },
+    toggleSidebar: () => { setMobileSidebarOpen(threadListCollapsed); },
+    focusComposer: () => focusComposerInput(),
+    copyLastAnswer: () => { copyLastAnswer(); },
+    help: () => { setShortcutHelpOpen(true); },
+    findInThread: () => openThreadSearch(),
+  });
+  // Files dropped anywhere on the page upload like a drop on the composer, never navigate away.
+  const windowFileDropActive = useWindowFileDrop(!mobileNext && Boolean(selectedProject), ".rightWorkspace,.writingWorkbench", (files) => void handleFileUpload(files));
 
   if (selectedThread && queuedSubmissions[0]) {
     lastQueuedSubmissionRef.current = { threadId: selectedThread.id, entry: queuedSubmissions[0] };
@@ -12477,7 +12927,7 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
                   />}
                   />);
   const composerActivity = (<div className="composerThreadActivity">
-                  <TurnRecoveryNotice key={`recovery:${selectedUserId}:${selectedThread?.id}`} state={selectedThread ? turnRecoveries[`${selectedUserId}:${selectedThread.id}`] ?? historicalRecovery(selectedThread.id, selectedThread.turns.at(-1)) : undefined} userId={selectedUserId} turnId={selectedThread?.turns.at(-1)?.id} onSelectModel={()=>document.querySelector<HTMLButtonElement>(mobileNext ? '.mobileUiModelTrigger' : '.composerTools .groupedModelPicker .polishedSelectTrigger')?.click()} onCopy={copyTextToClipboard} onAction={(action, toolsReviewed) => {
+                  <TurnRecoveryNotice key={`recovery:${selectedUserId}:${selectedThread?.id}`} state={selectedThread ? withoutRefusedStart(turnRecoveries[`${selectedUserId}:${selectedThread.id}`] ?? historicalRecovery(selectedThread.id, selectedThread.turns.at(-1)), accountSwitchOffer?.threadId === selectedThread.id) : undefined} userId={selectedUserId} turnId={selectedThread?.turns.at(-1)?.id} onSelectModel={()=>document.querySelector<HTMLButtonElement>(mobileNext ? '.mobileUiModelTrigger' : '.composerTools .groupedModelPicker .polishedSelectTrigger')?.click()} onCopy={copyTextToClipboard} onAction={(action, toolsReviewed) => {
                     if (!selectedThread) return;
                     const recovery = turnRecoveries[`${selectedUserId}:${selectedThread.id}`] ?? historicalRecovery(selectedThread.id, selectedThread.turns.at(-1));
                     const types = { dismiss: "turn.error.dismiss", now: "turn.retry.now", cancel: "turn.retry.cancel", check: "turn.recovery.check", continue: "turn.recovery.continue" };
@@ -12489,7 +12939,11 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
                     progress={selectedThread?.id && turnProgress[`${selectedUserId}:${selectedThread.id}`]?.turnId === selectedActiveTurnId ? turnProgress[`${selectedUserId}:${selectedThread.id}`] : undefined}
                     onSwitchAccount={selectedThread && selectedActiveTurnId && !branchingThread && switchAccountBranchTurnId(selectedThread.turns, selectedActiveTurnId) ? openSwitchAccountBranch : undefined}
                     onSelectModel={()=>document.querySelector<HTMLButtonElement>(mobileNext ? '.mobileUiModelTrigger' : '.composerTools .groupedModelPicker .polishedSelectTrigger')?.click()} />
-                  <ToolReveal key={`progress:${selectedUserId}:${selectedThread?.id ?? "new"}`} open={Boolean(selectedThread?.id && turnProgress[`${selectedUserId}:${selectedThread.id}`]?.turnId === selectedActiveTurnId && !isWarningProgress(turnProgress[`${selectedUserId}:${selectedThread.id}`]))}><div className="composerRunNotice" role="status">{turnProgressText(selectedThread?.id ? turnProgress[`${selectedUserId}:${selectedThread.id}`] : undefined)}</div></ToolReveal>
+                  <ToolReveal key={`progress:${selectedUserId}:${selectedThread?.id ?? "new"}`} open={Boolean(selectedThread?.id && turnProgress[`${selectedUserId}:${selectedThread.id}`]?.turnId === selectedActiveTurnId && !isWarningProgress(turnProgress[`${selectedUserId}:${selectedThread.id}`]))}><div className="composerRunNotice" role="status"><ComposerRunNotice progress={selectedThread?.id ? turnProgress[`${selectedUserId}:${selectedThread.id}`] : undefined}
+                    toolRunning={selectedTurnToolRunning} pending={Boolean(selectedActiveTurnId && stallContinueTurns[selectedActiveTurnId])} onContinue={requestStallContinue} /></div></ToolReveal>
+                  <LongTurnNotifyHint key={`notify:${selectedUserId}`} userId={selectedUserId} turnId={selectedActiveTurnId ?? null}
+                    startedAt={selectedActiveTurnId ? selectedThread?.turns.find(turn => turn.id === selectedActiveTurnId)?.startedAt : null}
+                    pushEnabled={pushEnabled} ready={nativeFeaturesReady} onEnable={togglePushNotifications} />
                   <GoalProgress key={`goal:${selectedUserId}:${selectedThread?.id ?? "new"}`} controller={threadGoal} running={conversationRunState === "running"} />
                   <ToolReveal open={Boolean(documentReference && documentReference.projectId === selectedProject?.id)}><div className="composerDocumentReference"><FileText size={14} /><span title={documentReference?.text}><strong>{documentReference?.path}</strong> · {documentReference?.text.slice(0, 120)}</span><button type="button" aria-label="移除文档引用" onClick={() => setDocumentReference(null)}><X size={14} /></button></div></ToolReveal>
                 </div>);
@@ -12593,9 +13047,9 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
                       if (window.matchMedia("(max-width: 720px)").matches) (document.activeElement as HTMLElement | null)?.blur();
                       void sendPrompt("queue",undefined,mobilePredictedPrompt??undefined);
                     }}
-                    disabled={composerShowsStop ? composerStopBusy : uploadingFiles || editingLastPrompt || !selectedProject || (!composerHasDraft&&!mobilePredictedPrompt)}
-                    aria-label={composerShowsStop ? "终止当前对话" : "发送"}
-                    title={composerShowsStop ? (composerStopBusy ? "正在终止当前对话" : "终止当前对话（Esc）") : "发送"}>
+                    disabled={composerShowsStop ? composerStopBusy : uploadingFiles || editingLastPrompt || !selectedProject || Boolean(pendingThreadId) || (!composerHasDraft&&!mobilePredictedPrompt)}
+                    aria-label={composerShowsStop ? "终止当前对话" : pendingThreadId ? (openingThreadId ? "正在打开会话…" : "会话未加载，无法发送") : "发送"}
+                    title={composerShowsStop ? (composerStopBusy ? "正在终止当前对话" : "终止当前对话（Esc）") : pendingThreadId ? (openingThreadId ? "正在打开会话…" : "会话未加载，无法发送") : "发送"}>
                     {composerShowsStop ? <Square size={16} fill="currentColor" /> : <Send size={18} />}
                   </button>
                 </div>);
@@ -12650,6 +13104,7 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
                   height={mobileNext ? undefined : composerHeight}
                   prediction={visibleComposerPrediction}
                   onPredictionDismiss={setDismissedComposerPrediction}
+                  onEscape={() => { if (!editingPromptDraft || editingLastPrompt) return false; cancelEditingPrompt(); return true; }}
                   onChange={setPrompt}
                   onPaste={handleComposerPaste}
                   onSubmit={() => void sendPrompt()}
@@ -12708,10 +13163,10 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
                 {quotaLoading ? "额度..." : quotaSummaryLabel(quota, accountPool, reclaudeUsage)}
                 <ComposerGlassMaterial variant="topbar" />
               </button>
-              {quotaPopoverPresence.present ? <QuotaPopover userId={selectedUserId} quota={quota} pool={accountPool} loading={quotaLoading} closing={quotaPopoverPresence.closing} reclaudeStatus={reclaudeUsage} currentClaudeOrgId={isReclaudeModel(selectedModelProfile.model)?selectedModelProfile.model.split("@")[1]:undefined}
+              {quotaPopoverPresence.present ? <RenderBoundary scope="panel" label="额度详情" onClose={closeQuotaPopover}><QuotaPopover userId={selectedUserId} quota={quota} pool={accountPool} loading={quotaLoading} closing={quotaPopoverPresence.closing} reclaudeStatus={reclaudeUsage} currentClaudeOrgId={isReclaudeModel(selectedModelProfile.model)?selectedModelProfile.model.split("@")[1]:undefined}
                 newThreadModel={selectedThread ? newConversationDefaults.model : selectedModelProfile.model}
                 newThreadServiceTier={selectedThread ? resolveServiceTier(draftSpeed, newConversationDefaults.model, true) : resolveServiceTier(codexSpeed)}
-                /> : null}
+                /></RenderBoundary> : null}
             </div>
             <button
               className="leaderboardButton"
@@ -12752,6 +13207,7 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
                 { value: "untrusted", label: "不可信命令询问", detail: "仅危险操作需要确认" }
               ]}
             />
+            {!mobileHeader.mobile && selectedThread ? <button className="threadSearchToggle topbarGlassControl" type="button" aria-label="搜索本会话" title={`搜索本会话（${shortcutHint("findInThread")}）`} aria-keyshortcuts={shortcutAria("findInThread")} aria-pressed={threadSearchPanel?.threadId === selectedThread.id} onClick={() => { if (threadSearchPanel?.threadId === selectedThread.id) void closeThreadSearchPanel(); else openThreadSearch(); }}><Search size={15} aria-hidden="true" /><ComposerGlassMaterial variant="topbar" /></button> : null}
             <button className="rightWorkspaceToggle topbarGlassControl" type="button" aria-label={rightWorkspaceOpen ? "隐藏右栏" : "显示右栏"} title={rightWorkspaceOpen ? "隐藏右栏（Ctrl+Shift+B）" : "显示右栏（Ctrl+Shift+B）"} aria-expanded={rightWorkspaceOpen} onClick={() => setMobileRightWorkspaceOpen(!rightWorkspaceOpen)}><WorkspaceIcon name="panel" /><ComposerGlassMaterial variant="topbar" /></button>
           </div>);
   const mobileMenu = [
@@ -12798,6 +13254,8 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
         "--v2-sidebar-width": `${threadListWidth}px`
       } as CSSProperties}
     >
+      {windowFileDropActive ? <div className="appFileDropOverlay" aria-hidden="true"><div className="appFileDropCard"><Upload size={22} /><strong>松开以添加到本轮输入</strong><span>文件会上传到当前工作区</span></div></div> : null}
+      {shortcutHelpPresence.present ? <ShortcutHelpDialog closing={shortcutHelpPresence.closing} onClose={() => setShortcutHelpOpen(false)} /> : null}
       <aside className={`sidebar ${sidebarCollapsed ? "collapsed" : ""}`}>
         <div className="brand">
           <Bot size={22} />
@@ -13270,6 +13728,7 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
       ) : null}
 
       {leaderboardPresence.present ? (
+        <RenderBoundary scope="panel" variant="dialog" label="额度排行榜" onClose={() => setLeaderboardOpen(false)}>
         <div className={`modalBackdrop uiExitLayer${leaderboardPresence.closing ? " uiClosing" : ""}`} role="presentation" aria-hidden={leaderboardPresence.closing} inert={leaderboardPresence.closing} onMouseDown={(event) => {
           if (event.target === event.currentTarget) {
             setLeaderboardOpen(false);
@@ -13308,9 +13767,10 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
             </div>
           </section>
         </div>
+        </RenderBoundary>
       ) : null}
 
-      {adminDiagnosticsPresence.present && canCreateWebMember(selectedUser?.id ?? "") ? <AdminDiagnosticsDialog closing={adminDiagnosticsPresence.closing} onClose={() => setAdminDiagnosticsOpen(false)} /> : null}
+      {adminDiagnosticsPresence.present && canCreateWebMember(selectedUser?.id ?? "") ? <RenderBoundary scope="panel" variant="dialog" label="系统诊断" onClose={() => setAdminDiagnosticsOpen(false)}><AdminDiagnosticsDialog closing={adminDiagnosticsPresence.closing} onClose={() => setAdminDiagnosticsOpen(false)} /></RenderBoundary> : null}
       {memberCreatePresence.present && canCreateWebMember(selectedUser?.id ?? "") ? <MemberCreateDialog
         key={`member-create:${selectedUser?.id}`} closing={memberCreatePresence.closing} onClose={() => setMemberCreateOpen(false)} onDeleted={username => {
           setLeaderboard(current => {
@@ -13324,6 +13784,7 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
         }} /> : null}
 
       {trackedQuotaPresence.present ? (
+        <RenderBoundary scope="panel" variant="dialog" label="额度占用" onClose={() => setTrackedQuotaOpen(false)}>
         <div className={`modalBackdrop uiExitLayer${trackedQuotaPresence.closing ? " uiClosing" : ""}`} role="presentation" aria-hidden={trackedQuotaPresence.closing} inert={trackedQuotaPresence.closing} onMouseDown={(event) => {
           if (event.target === event.currentTarget) setTrackedQuotaOpen(false);
         }}>
@@ -13351,6 +13812,7 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
             </div>
           </section>
         </div>
+        </RenderBoundary>
       ) : null}
 
       {threadContextFeatureEnabled && contextPinDialogOpen && selectedProject ? (
@@ -13522,9 +13984,10 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
         </div>
       ) : null}
 
-      {notificationSettingsPresence.present ? <TaskNotificationDialog enabled={pushEnabled} busy={pushSaving} ready={nativeFeaturesReady} canTest={Boolean(selectedThread?.id)} closing={notificationSettingsPresence.closing} status={pushTestStatus} error={pushError} onToggle={() => void togglePushNotifications()} onTest={() => void sendTestPush()} onClose={() => setNotificationSettingsOpen(false)} /> : null}
+      {notificationSettingsPresence.present ? <RenderBoundary scope="panel" variant="dialog" label="任务通知设置" onClose={() => setNotificationSettingsOpen(false)}><TaskNotificationDialog enabled={pushEnabled} busy={pushSaving} ready={nativeFeaturesReady} canTest={Boolean(selectedThread?.id)} closing={notificationSettingsPresence.closing} status={pushTestStatus} error={pushError} onToggle={() => void togglePushNotifications()} onTest={() => void sendTestPush()} onClose={() => setNotificationSettingsOpen(false)} /></RenderBoundary> : null}
 
       {settingsPresence.present ? (
+        <RenderBoundary scope="panel" variant="dialog" label="设备与导出设置" onClose={() => setSettingsOpen(false)}>
         <div className={`modalScrim deviceSettingsScrim uiExitLayer${settingsPresence.closing ? " uiClosing" : ""}`} role="dialog" aria-modal="true" aria-labelledby="settings-dialog-title" aria-hidden={settingsPresence.closing} inert={settingsPresence.closing}>
           <section className="settingsDialog deviceExportDialog">
             <header className="settingsHeader">
@@ -13632,17 +14095,18 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
             </footer>
           </section>
         </div>
+        </RenderBoundary>
       ) : null}
 
       <section className="threadColumn">
-        {mobileNext ? <MobileHeader title={selectedThread?.name || selectedThread?.preview || "新对话"} scope={`${selectedUserId}:${selectedThread?.id ?? "new"}`}
+        {mobileNext ? <MobileHeader title={conversationTitle} scope={`${selectedUserId}:${selectedThread?.id ?? "new"}`}
           sidebarOpen={!threadListCollapsed} workspaceOpen={rightWorkspaceOpen} onSidebar={()=>setMobileSidebarOpen(threadListCollapsed)}
           onWorkspace={()=>setMobileRightWorkspaceOpen(!rightWorkspaceOpen)} controls={headerControls} openRequest={mobileOptionsRequest}
           onOptionsClose={()=>{cancelQuotaHoverClose();setQuotaPopoverPinned(false);setQuotaPopoverOpen(false);}} /> : (
         <header className="topbar" data-mobile-controls={mobileHeader.revealed ? "visible" : "hidden"}>
           <button className="mobileSidebarToggle" type="button" aria-label={threadListCollapsed ? "展开侧边栏" : "收起侧边栏"} aria-expanded={!threadListCollapsed} aria-controls="conversation-sidebar" onClick={() => setMobileSidebarOpen(threadListCollapsed)}><IconParkSmallArrow direction="left" /></button>
           <div className="projectTitle">
-            <h1><span className="desktopHeaderTitle">{selectedThread?.name || selectedThread?.preview || "新对话"}</span><button className="mobileHeaderTitle" type="button" aria-label={`会话设置：${selectedThread?.name || selectedThread?.preview || "新对话"}`} aria-expanded={mobileHeader.revealed} aria-controls="conversation-header-controls" onClick={mobileHeader.reveal}>{selectedThread?.name || selectedThread?.preview || "新对话"}</button></h1>
+            <h1><span className="desktopHeaderTitle">{conversationTitle}</span><button className="mobileHeaderTitle" type="button" aria-label={`会话设置：${conversationTitle}`} aria-expanded={mobileHeader.revealed} aria-controls="conversation-header-controls" onClick={mobileHeader.reveal}>{conversationTitle}</button></h1>
             <p>{selectedProject?.rootPath ?? projectRoot}</p>
             {selectedProject ? <span className="recordMapping">记录来源：cwd 匹配该目录的 Codex threads</span> : null}
           </div>
@@ -13665,7 +14129,16 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
           </div>
         ) : null}
 
-        {providerFailurePresence.present && providerFailure && !hasRecoveryNotice(selectedThread ? turnRecoveries[`${selectedUserId}:${selectedThread.id}`] ?? historicalRecovery(selectedThread.id, selectedThread.turns.at(-1)) : undefined) ? (
+        {accountSwitchOffer && accountSwitchOffer.threadId === selectedThread?.id ? (
+          <AccountSwitchOfferBanner offer={accountSwitchOffer} busy={accountSwitchBusy || branchingThread}
+            onSwitch={() => void switchAccountAndResend(accountSwitchOffer)} onDismiss={() => setAccountSwitchOffer(null)} />
+        ) : null}
+        {accountSwitchReceipt && accountSwitchReceipt.branchThreadId === selectedThread?.id ? (
+          <AccountSwitchReceiptBanner receipt={accountSwitchReceipt} busy={accountSwitchBusy}
+            onViewSource={() => selectThread(accountSwitchReceipt.sourceThreadId, accountSwitchReceipt.projectId)}
+            onUndo={() => void undoAccountSwitch(accountSwitchReceipt)} onDismiss={() => setAccountSwitchReceipt(null)} />
+        ) : null}
+        {providerFailurePresence.present && providerFailure && accountSwitchOffer?.threadId !== selectedThread?.id && !hasRecoveryNotice(selectedThread ? turnRecoveries[`${selectedUserId}:${selectedThread.id}`] ?? historicalRecovery(selectedThread.id, selectedThread.turns.at(-1)) : undefined) ? (
           <div className={`errorBanner providerErrorBanner${providerFailurePresence.closing ? " uiClosing" : ""}`}
             role="alert" aria-label="模型请求失败" aria-hidden={providerFailurePresence.closing} inert={providerFailurePresence.closing}>
             <div className="errorBannerMessage">
@@ -13705,13 +14178,14 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
                   onClick={() => {
                     setMobileSidebarOpen(threadListCollapsed);
                   }}
-                  title={threadListCollapsed ? "展开侧边栏" : "折叠侧边栏"}
+                  title={`${threadListCollapsed ? "展开侧边栏" : "折叠侧边栏"}（${shortcutHint("toggleSidebar")}）`}
                   aria-label={threadListCollapsed ? "展开侧边栏" : "折叠侧边栏"}
+                  aria-keyshortcuts={shortcutAria("toggleSidebar")}
                   aria-expanded={!threadListCollapsed}
                 ><IconParkSmallArrow direction={threadListCollapsed ? "right" : "left"} /></button>
               </div>
               <div className="v2PrimaryNav">
-                <button type="button" data-mobile-sidebar-dismiss="true" onClick={() => setNewThreadProjectPickerOpen(true)}>
+                <button type="button" data-mobile-sidebar-dismiss="true" onClick={startNewConversation} title={`新建对话（${shortcutHint("newThread")}）`} aria-keyshortcuts={shortcutAria("newThread")}>
                   <svg className="v2NavGlyph v2NewThreadGlyph" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 5H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7" /><path d="M16 3h5v5" /><path d="m21 3-9 9" /></svg>
                   <strong>新建对话</strong>
                 </button>
@@ -13730,7 +14204,7 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
               <span>项目</span>
               <span className="listHeaderActions">
                 <button className="iconButton mobileWorkspaceCreate" type="button" data-mobile-sidebar-dismiss="true" onClick={() => void chooseDirectory()} disabled={selectingDirectory} title="新建工作区" aria-label="新建工作区"><WorkspaceCreateIcon size={17} /></button>
-                <button className="iconButton v2SidebarSearchButton" type="button" data-mobile-sidebar-dismiss="true" onClick={() => setGlobalSearchOpen(true)} title="搜索会话和消息" aria-label="搜索会话和消息">
+                <button className="iconButton v2SidebarSearchButton" type="button" data-mobile-sidebar-dismiss="true" onClick={() => setGlobalSearchOpen(true)} title={`搜索会话和消息（${shortcutHint("search")}）`} aria-label="搜索会话和消息" aria-keyshortcuts={shortcutAria("search")}>
                   <Search size={17} strokeWidth={2.2} />
                 </button>
                 <button className="iconButton" type="button" onClick={() => { sidebarThreadLists.refresh(); void refreshThreads(selectedProjectIdRef.current, threadSearch); }} title="Refresh threads">
@@ -13880,7 +14354,7 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
                   <div
                     key={thread.id}
                     data-thread-id={thread.id}
-                    className={`threadRow ${selectedThread?.id === thread.id ? "selected" : ""} ${threadRunning ? "running" : ""} ${thread.pinned ? "pinned" : ""} ${draggingThreadId === thread.id ? "dragging" : ""} ${dragOverThreadId === thread.id ? `dragOver ${dragOverThreadAfter ? "dropAfter" : ""}` : ""}`}
+                    className={`threadRow ${(selectedThread?.id ?? pendingThreadId) === thread.id ? "selected" : ""} ${threadRunning ? "running" : ""} ${thread.pinned ? "pinned" : ""} ${draggingThreadId === thread.id ? "dragging" : ""} ${dragOverThreadId === thread.id ? `dragOver ${dragOverThreadAfter ? "dropAfter" : ""}` : ""}`}
                     onContextMenu={(event) => {
                       if (threadPointerDragRef.current?.active) {
                         event.preventDefault();
@@ -13939,7 +14413,7 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
                     onPointerCancel={() => { clearThreadDragState(); suppressThreadClickRef.current = false; }}
                     title={threadSearch ? "清空搜索后可长按排序" : thread.pinned ? "长按拖动；置顶与普通会话分别排序" : "长按拖动调整会话顺序"}
                   >
-                    <button className="threadSelectButton" type="button" title="右键打开会话操作" onMouseEnter={() => prefetchThread(thread.id, project.id)} onFocus={() => prefetchThread(thread.id, project.id)} onClick={() => {
+                    <button className="threadSelectButton" type="button" title={thread.name || thread.preview || "Untitled"} onMouseEnter={() => prefetchThread(thread.id, project.id)} onFocus={() => prefetchThread(thread.id, project.id)} onClick={() => {
                       if (suppressThreadClickRef.current) {
                         suppressThreadClickRef.current = false;
                         return;
@@ -13954,6 +14428,8 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
                       </span>
                       {hasNewResult ? <span className="threadResultDot" aria-label="有新结果" title="有新结果" /> : threadRunning ? <span className="threadRunningSpinner" role="status" aria-label="对话运行中" title="对话运行中" /> : null}
                     </button>
+                    {/* display: contents on touch layouts (buttons stay grid cells); floats over the row end where hover exists. */}
+                    <span className="threadRowActions">
                     <button
                       className="threadRenameButton"
                       type="button"
@@ -13987,9 +14463,11 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
                         requestRemoveThread(thread);
                       }}
                       title={threadRunning ? "运行中的会话不能删除" : deletePending ? "再次点击确认删除" : "删除会话"}
+                      aria-label={threadRunning ? "运行中的会话不能删除" : deletePending ? "确认删除会话" : "删除会话"}
                     >
                       {deletePending ? "确认" : <Trash2 size={14} />}
                     </button>
+                    </span>
                   </div>
                 );
               })()
@@ -14161,7 +14639,7 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
               </aside>
             ) : null}
             <div className={mobileNext ? "mobileUiConversationContent" : "conversationContent hasComposerAmbientGlow"}>
-              <ComposerAmbientGlow key={`ambient:${selectedUserId}`} theme={colorTheme} hasDraft={composerHasDraft || Boolean(temporaryPrompt.trim())} welcome={Boolean(selectedProject && !selectedThread && !openingThreadId && !openingThreadPresence.present && visiblePendingUserMessages.length === 0 && liveTimelineEntries.length === 0 && localMessages.length === 0)} />
+              <ComposerAmbientGlow key={`ambient:${selectedUserId}`} theme={colorTheme} hasDraft={composerHasDraft || Boolean(temporaryPrompt.trim())} welcome={Boolean(selectedProject && !selectedThread && !openingThreadId && !openThreadFailure && !openingThreadPresence.present && visiblePendingUserMessages.length === 0 && liveTimelineEntries.length === 0 && localMessages.length === 0)} />
               {showPromptNavigator ? (
                 <nav
                   className="promptNavigator"
@@ -14644,7 +15122,7 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
                   {!selectedThread ? unmatchedLiveTimeline.map(renderLiveTimelineEntry) : null}
                   {conversationLocalMessageLayout.tail.map(renderLocalMessage)}
                   {heldPendingUserMessages.map((entry) => renderPendingUserMessage(entry))}
-                  {!selectedThread && !openingThreadId && !openingThreadPresence.present && liveTimelineEntries.length === 0 && visiblePendingUserMessages.length === 0 && localMessages.length === 0 ? (
+                  {!selectedThread && !openingThreadId && !openThreadFailure && !openingThreadPresence.present && liveTimelineEntries.length === 0 && visiblePendingUserMessages.length === 0 && localMessages.length === 0 ? (
                     <div className="emptyState newConversationWelcome"><h2>从当前项目开始一个新的 Codex 对话</h2></div>
                   ) : null}
                   <div ref={messagesEndRef} className="messagesEnd" aria-hidden="true" />
@@ -14657,7 +15135,7 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
                   <input aria-label="搜索当前会话" value={threadSearchPanel.query} onChange={event => setThreadSearchPanel(current => current ? {
                     ...current, query: event.target.value, hits: [], total: 0, index: 0, loading: Boolean(event.target.value.trim()), selectedItemId: undefined, error: undefined
                   } : current)} onKeyDown={event => {
-                    if (event.key === "Escape") void closeThreadSearchPanel();
+                    if (event.key === "Escape") { event.preventDefault(); void closeThreadSearchPanel(); }
                     if (event.key === "Enter" && threadSearchPanel.hits.length) {
                       const next = event.shiftKey ? (threadSearchPanel.index - 1 + threadSearchPanel.hits.length) % threadSearchPanel.hits.length
                         : (threadSearchPanel.index + 1) % threadSearchPanel.hits.length;
@@ -14676,7 +15154,7 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
                     void navigateThreadSearchHit(threadSearchPanel.hits[next], next);
                   }}><ChevronRight size={17} /></button>
                   {threadSearchPanel.error ? <button type="button" className="threadSearchRetry" title={threadSearchPanel.error} onClick={() => setThreadSearchPanel(current => current ? { ...current, loading: true, error: undefined, refreshKey: current.refreshKey + 1 } : current)}>重试</button> : null}
-                  <span>{threadSearchPanel.loading ? "检索中…" : threadSearchPanel.error ? "检索暂不可用" : threadSearchPanel.total ? `${threadSearchPanel.index + 1} / ${threadSearchPanel.total} 条` : "无匹配"}</span>
+                  <span>{threadSearchPanel.loading ? "检索中…" : threadSearchPanel.error ? "检索暂不可用" : threadSearchPanel.total ? `${threadSearchPanel.index + 1} / ${threadSearchPanel.total} 条` : threadSearchPanel.query.trim() ? "无匹配" : "输入关键词，回车跳到下一条"}</span>
                 </div>
               </div> : null}
               {globalSearchJumpNotice ? <div className="globalSearchJumpNotice" role="status">{globalSearchJumpNotice}</div> : null}
@@ -14684,7 +15162,14 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
                 <div className={`threadOpeningLayer${openingThreadPresence.closing ? " closing" : ""}`} role="status" aria-label="正在加载对话" aria-live="polite" aria-hidden={openingThreadPresence.closing}>
                   <div className="threadOpeningIndicator">
                     <span className="threadOpeningPulse" aria-hidden="true"><i /><i /><i /></span>
+                    {!mobileNext ? <span className="threadOpeningLabel">正在打开会话…</span> : null}
                   </div>
+                </div>
+              ) : null}
+              {openThreadFailure && !selectedThread && !openingThreadId ? (
+                <div className="threadOpenFailure" role="alert">
+                  <p><strong>会话加载失败</strong><span>{openThreadFailure.message}</span></p>
+                  <button type="button" onClick={() => selectThread(openThreadFailure.threadId, openThreadFailure.projectId, pendingThreadTitle, "skip")}>重试</button>
                 </div>
               ) : null}
               {mobileNext ? scrollToBottomControl : null}

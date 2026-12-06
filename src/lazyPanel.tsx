@@ -36,7 +36,7 @@ export function lazyNamed<M extends Record<string, unknown>, K extends keyof M &
 
 /** Local Suspense + error boundary: no wrapper DOM once loaded, an inert placeholder while loading. */
 export function LazyPane({ label, fallback, children }: { label: string; fallback?: ReactNode; children: ReactNode }) {
-  return <RenderBoundary scope="window">
+  return <RenderBoundary scope="panel" label={label}>
     <Suspense fallback={fallback ?? <div className="lazyPaneFallback" role="status" aria-busy="true" aria-label={`正在加载${label}`}><span>正在加载{label}…</span></div>}>
       {children}
     </Suspense>

@@ -19,6 +19,10 @@ export function ThreadSchedules({ controller, initialScheduleId, onClose }: { co
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
   const [confirmClosing, setConfirmClosing] = useState(false);
   const existing = controller.schedules.find(x => x.id === selected);
+  // While this window is open the list refreshes every minute; it reads once on opening.
+  const { watch, refresh } = controller;
+  useEffect(() => watch(), [watch]);
+  useEffect(() => { void refresh(); }, [refresh]);
   useEffect(() => {
     setSelected(initialScheduleId ?? null);
     if (!initialScheduleId) setDraft(blankDraft());

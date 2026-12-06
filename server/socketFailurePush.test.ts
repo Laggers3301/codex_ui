@@ -71,6 +71,7 @@ describe("turn failure push wiring", () => {
 
   it("notifies when the watchdog auto-interrupts a silent turn, without a second push on completion", async () => {
     vi.stubEnv("TURN_AUTO_INTERRUPT_MS", "1000");
+    vi.stubEnv("CODEX_WEB_STALL_AUTO_CONTINUE", "0"); // the stop-and-ask path; automatic continuation: socketFastRetry.test.ts
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
     const { bridge } = await setup();
     bridge.emit("notification", started("turn-w"));

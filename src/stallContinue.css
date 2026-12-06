@@ -1,0 +1,19 @@
+/* “已静默 N 分钟 · 中断并继续” inside the composer run notice. */
+.composerStallNotice { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
+.composerStallContinue {
+  min-height: 26px;
+  padding: 2px 10px;
+  border: 1px solid var(--ui-divider);
+  border-radius: 8px;
+  background: var(--ui-hover);
+  color: var(--ui-content);
+  font: inherit;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background .2s ease, opacity .2s ease;
+}
+.composerStallContinue:hover:not(:disabled) { background: var(--ui-control-hover); }
+.composerStallContinue:disabled { opacity: .55; cursor: default; }
+@media (pointer: coarse) { .composerStallContinue { min-height: 34px; padding-inline: 12px; } }
+@media (prefers-reduced-motion: reduce) { .composerStallContinue { transition: none; } }

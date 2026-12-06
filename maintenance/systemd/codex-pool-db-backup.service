@@ -1,0 +1,22 @@
+# Nightly online backup of the account pool databases and member/pool files
+# into ~/pool-backups (see scripts/backup-pool-db.mjs). Install as user units:
+#   cp maintenance/systemd/codex-pool-db-backup.{service,timer} ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now codex-pool-db-backup.timer
+# Run once now: systemctl --user start codex-pool-db-backup.service
+# Logs:         journalctl --user -u codex-pool-db-backup.service
+[Unit]
+Description=Account pool database backup (codex-web, reclaude, member store)
+After=codex-account-pool-4576.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/srv/codex_zerotier_remote/users/example/account-pool-4575
+# Idle I/O class and lowest CPU priority; zstd inherits both. Measured 2026-12-06:
+# about 4 minutes; codex-web 4.4 GiB -> 1.21 GiB and reclaude 4.4 GiB -> 1.73 GiB
+# compressed. 7 daily + 4 weekly snapshots with the reclaude database in only the
+# newest 3 is about 18.5 GiB (all 11 with reclaude would be about 32 GiB).
+ExecStart=/usr/bin/ionice -c3 /usr/bin/nice -n19 /home/example-user/tools/node-v25.6.1-linux-x64/bin/node /srv/codex_zerotier_remote/users/example/account-pool-4575/scripts/backup-pool-db.mjs --target /home/example-user/pool-backups --keep-daily 7 --keep-weekly 4 --keep-reclaude 3
+UMask=0077
+MemoryHigh=1G
+MemoryMax=2G
+TimeoutStartSec=3h

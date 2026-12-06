@@ -1,0 +1,11 @@
+[Unit]
+Description=Nightly account pool database backup at 04:40 (03:00-08:00 is nearly idle)
+
+[Timer]
+OnCalendar=*-*-* 04:40:00
+AccuracySec=1min
+# A missed run is skipped rather than started during working hours after a reboot.
+Persistent=false
+
+[Install]
+WantedBy=timers.target

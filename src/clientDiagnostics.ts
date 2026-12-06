@@ -1,6 +1,26 @@
-import { clientErrorDetails, sanitizeClientDiagnostic, type ClientDiagnostic, type ClientErrorScope } from '../shared/clientDiagnostics';
+import { clientErrorDetails, sanitizeClientDiagnostic, type ClientDiagnostic, type ClientErrorOrigin, type ClientErrorScope } from '../shared/clientDiagnostics';
 const endpoint = '/api/client-diagnostics';
 const recent = new Map<string, number>();
+/** The open conversation, set by the shell; the address bar is only a fallback. */
+let diagnosticsThreadId: string | null = null;
+export function setDiagnosticsThread(threadId: string | null) { diagnosticsThreadId = threadId; }
+// Benign categories that can fire on every frame: counted here, uploaded once per browser per day.
+const countedOnly = new Set<ClientDiagnostic['code']>(['resize_observer_loop']);
+const noiseKey = 'codex-web-client-noise:v1';
+const noiseSeen = new Set<string>();
+/** Count an occurrence; true only for the first of the day (also when storage is unavailable). */
+function firstNoiseToday(code: string): boolean {
+  const day = new Date().toISOString().slice(0, 10);
+  let seen = noiseSeen.has(`${day}:${code}`) ? 1 : 0;
+  try {
+    const saved = JSON.parse(localStorage.getItem(noiseKey) ?? 'null') as { day?: unknown; counts?: Record<string, unknown> } | null;
+    const counts = saved?.day === day && saved.counts && typeof saved.counts === 'object' ? saved.counts : {};
+    seen = Math.max(seen, Number(counts[code]) || 0);
+    localStorage.setItem(noiseKey, JSON.stringify({ day, counts: { ...counts, [code]: Math.min(seen + 1, 1e6) } }));
+  } catch { /* Storage disabled: the in-memory mark still limits this page to one upload. */ }
+  noiseSeen.add(`${day}:${code}`);
+  return seen === 0;
+}
 const cacheKey = () => {
   try { return `codex-web-client-errors:v1:${localStorage.getItem('codex-web-user-id') ?? 'unknown'}`; }
   catch { return 'codex-web-client-errors:v1:unknown'; }
@@ -41,11 +61,12 @@ async function upload(diagnostic: ClientDiagnostic, key: string) {
   finally { window.clearTimeout(timer); }
 }
 /** Reporting itself is a no-throw path, including disabled browser storage. */
-export function reportClientError(error: unknown, scope: ClientErrorScope, componentStack = ''): string | null {
+export function reportClientError(error: unknown, scope: ClientErrorScope, componentStack = '', origin?: ClientErrorOrigin): string | null {
   try {
-    const details = clientErrorDetails(error, componentStack);
+    const details = clientErrorDetails(error, componentStack, origin);
+    if (countedOnly.has(details.code) && !firstNoiseToday(details.code)) return null;
     const build = document.querySelector<HTMLScriptElement>('script[type="module"][src]')?.getAttribute('src') ?? null;
-    const threadId = new URL(location.href).searchParams.get('thread');
+    const threadId = diagnosticsThreadId ?? new URL(location.href).searchParams.get('thread');
     const fingerprint = JSON.stringify([scope, details, build, threadId]);
     const now = Date.now();
     for (const [key, time] of recent) if (now - time > 60000) recent.delete(key);
@@ -64,7 +85,11 @@ export function reportClientError(error: unknown, scope: ClientErrorScope, compo
   } catch { return null; }
 }
 export function installClientDiagnostics(): () => void {
-  const error = (event: ErrorEvent) => { reportClientError(event.error ?? event.message, 'window'); };
+  // Browser-generated reports (ResizeObserver, masked cross-origin scripts) have no error object:
+  // the message and location are what classify them.
+  const error = (event: ErrorEvent) => {
+    reportClientError(event.error, 'window', '', { message: event.message, filename: event.filename, lineno: event.lineno, colno: event.colno });
+  };
   const rejection = (event: PromiseRejectionEvent) => { reportClientError(event.reason, 'unhandled-rejection'); };
   window.addEventListener('error', error);
   window.addEventListener('unhandledrejection', rejection);

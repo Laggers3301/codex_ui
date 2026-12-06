@@ -31,6 +31,8 @@ import {AuthDiagnosticLog,type AuthDiagnostic} from "./authDiagnostics.js";
 import {DeviceAuthorization,startAuthorizationControl} from "./deviceAuthorization.js";
 import { registerAdminDiagnosticsRoutes } from "./adminDiagnostics.js";
 import { diagnosticLogSink } from "./diagnosticsRecorder.js";
+import { bridgeRuntimeReady, registerHealthzRoute } from "./healthz.js";
+import { alertAdminsOfReauth, type AccountReauthEvent } from "./accountAuthAlerts.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
@@ -90,7 +92,7 @@ function requestPath(url: string | undefined): string {
 }
 
 function isPublicPath(pathname: string): boolean {
-  return pathname === "/login" || pathname === "/api/auth/login" || pathname === "/logout" || pathname === "/favicon.ico";
+  return pathname === "/login" || pathname === "/api/auth/login" || pathname === "/logout" || pathname === "/favicon.ico" || pathname === "/healthz";
 }
 
 function wantsHtml(request: { method: string; headers: { accept?: string } }): boolean {
@@ -156,6 +158,9 @@ const modelCatalogUpdater = isAccountPoolBridge(bridge)
       invalidateModelCatalogCache
     )
   : null;
+bridge.on("accountReauthRequired", (event: AccountReauthEvent) => {
+  void alertAdminsOfReauth(store, event).catch(() => app.log.warn({ accountId: event.accountId }, "Account re-login alert failed"));
+});
 bridge.on("accountAuth", (diagnostic: { accountId: string; code: string; requiresLogin: boolean }) => {
   if (diagnostic.requiresLogin) app.log.warn(diagnostic, "Account authentication requires device login");
   else app.log.info(diagnostic, "Account authentication lifecycle");
@@ -172,6 +177,8 @@ await app.register(multipart, {
 });
 
 registerRoutes(app, bridge as CodexBridge, store, { browserTools: true });
+// Public probe for the watchdog and external monitors; the body carries no details.
+registerHealthzRoute(app, { database: () => store.ping(), runtimeReady: () => bridgeRuntimeReady(bridge) });
 const documentCompiler = new DocumentCompiler();
 registerDocumentWorkbenchRoutes(app, store, { compiler: documentCompiler });
 const browserService = new BrowserService();

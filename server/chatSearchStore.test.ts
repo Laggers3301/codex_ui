@@ -10,7 +10,7 @@ import { ChatSearchStore } from "./chatSearchStore.mjs";
 let dir: string, source: DatabaseSync, search: InstanceType<typeof ChatSearchStore>;
 const owner = (threadId: string, displayName: string | null = null) => ({ threadId, displayName, projectId: 'p', rootPath: '/', createdAt: '2026-01-01', updatedAt: '2026-01-01' });
 function thread(id: string, messages: string[], kind = 'user') {
-  source.prepare('INSERT INTO thread_files VALUES(?,?,?,?,?,?,?,?)').run(id, '/'+id, 1, 100, 100, 1, 1000, '{}');
+  source.prepare('INSERT INTO thread_files(thread_id,file_path,inode,size,indexed_offset,updated_at,mtime_ms,metadata_line) VALUES(?,?,?,?,?,?,?,?)').run(id, '/'+id, 1, 100, 100, 1, 1000, '{}');
   for (const [index, text] of messages.entries()) source.prepare('INSERT INTO thread_records VALUES(?,?,?,?,?,?)').run(id, index+1, `${id}-${index}`, 'turn-'+id, kind, text);
 }
 beforeEach(() => {
@@ -138,5 +138,127 @@ describe('message-only chat search', () => {
     await search.sync();
     expect(search.search([owner('same')],'旧内容').total).toBe(0);
     expect(search.search([owner('same')],'新内容').total).toBe(1);
+  });
+});
+
+// The schema before contentless FTS. Such a database must keep working until it is rebuilt offline.
+function createLegacySearchDb(file: string) {
+  const legacy = new DatabaseSync(file);
+  legacy.exec(`PRAGMA journal_mode=WAL;
+    CREATE TABLE documents (id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, ordinal INTEGER NOT NULL,
+      record_id TEXT NOT NULL, turn_id TEXT NOT NULL, text TEXT NOT NULL, folded TEXT NOT NULL, UNIQUE(thread_id, ordinal));
+    CREATE VIRTUAL TABLE messages_fts USING fts5(folded, tokenize='trigram');
+    CREATE VIRTUAL TABLE short_fts USING fts5(tokens, tokenize='unicode61');
+    CREATE TABLE threads (thread_id TEXT PRIMARY KEY, inode INTEGER, file_path TEXT, source_size INTEGER,
+      source_updated INTEGER, last_ordinal INTEGER, last_record_id TEXT, preview TEXT NOT NULL DEFAULT '', created_at REAL, updated_at REAL);`);
+  legacy.close();
+}
+
+describe.each(['contentless', 'legacy'] as const)('%s FTS layout', layout => {
+  beforeEach(() => {
+    if (layout === 'contentless') return;
+    search.close();
+    for (const suffix of ['', '-wal', '-shm']) fs.rmSync(path.join(dir, 'search.sqlite' + suffix), { force: true });
+    createLegacySearchDb(path.join(dir, 'search.sqlite'));
+    search = new ChatSearchStore(path.join(dir, 'source.sqlite'), path.join(dir, 'search.sqlite'));
+  });
+  const ftsRows = (query: string) => {
+    const db = (search as any).db as DatabaseSync;
+    const short = Array.from(query).length < 3;
+    const table = short ? 'short_fts' : 'messages_fts';
+    const expression = short ? (Array.from(query).length === 1 ? `u${query.codePointAt(0)!.toString(16)}`
+      : `b${Array.from(query)[0].codePointAt(0)!.toString(16)}x${Array.from(query)[1].codePointAt(0)!.toString(16)}`) : `"${query}"`;
+    return (db.prepare(`SELECT rowid FROM ${table} WHERE ${table} MATCH ? ORDER BY rowid`).all(expression) as Array<{ rowid: number }>).map(row => row.rowid);
+  };
+
+  it('reports its layout, and adds, clears, re-imports and deletes threads without stale FTS rows', async () => {
+    const db = (search as any).db as DatabaseSync;
+    expect(search.layout).toBe(layout);
+    const shadow = (db.prepare("SELECT name FROM sqlite_master WHERE name LIKE '%_fts_content'").all() as Array<{ name: string }>).map(row => row.name);
+    expect(shadow).toEqual(layout === 'contentless' ? [] : ['messages_fts_content', 'short_fts_content']);
+    source.exec('ALTER TABLE thread_files ADD COLUMN index_generation INTEGER NOT NULL DEFAULT 0');
+    thread('a', ['第一条 alpha message', '中文短词']); thread('b', ['beta message']);
+    await search.sync();
+    expect(search.search([owner('a'), owner('b')], 'message').total).toBe(2);
+    expect(search.search([owner('a')], '短').total).toBe(1);
+    expect(search.search([owner('a')], '短词').total).toBe(1);
+    expect(ftsRows('message')).toHaveLength(2);
+    // A rebuilt thread (new generation) is cleared and re-imported: no old tokens survive.
+    source.exec("UPDATE thread_records SET search_text='重建后 gamma' WHERE thread_id='a' AND ordinal=1; DELETE FROM thread_records WHERE thread_id='a' AND ordinal=2; UPDATE thread_files SET index_generation=1, updated_at=2 WHERE thread_id='a'");
+    await search.sync();
+    expect(search.search([owner('a')], 'alpha').total).toBe(0);
+    expect(search.search([owner('a')], '短').total).toBe(0);
+    expect(search.search([owner('a')], 'gamma').total).toBe(1);
+    expect(ftsRows('message')).toHaveLength(1);
+    expect(ftsRows('alpha')).toEqual([]);
+    expect(ftsRows('短')).toEqual([]);
+    expect(search.takeClearSummary()).toBe('threads cleared for re-import: generation=1 threads/2 documents');
+    // A thread gone from the source is removed, FTS rows included.
+    source.exec("DELETE FROM thread_files WHERE thread_id='b'");
+    await search.sync();
+    expect(ftsRows('message')).toEqual([]);
+    expect(db.prepare('SELECT count(*) AS n FROM documents').get()).toEqual({ n: 1 });
+    expect(search.takeClearSummary()).toBe('threads cleared for re-import: removed=1 threads/1 documents');
+    expect(search.takeClearSummary()).toBeNull();
+    // Reused document ids (the highest ones were deleted) index their new text only.
+    thread('c', ['delta message']);
+    await search.sync();
+    expect(search.search([owner('c')], 'delta').total).toBe(1);
+    expect(search.search([owner('c')], 'beta').total).toBe(0);
+    expect(db.prepare('PRAGMA quick_check').get()).toEqual({ quick_check: 'ok' });
+  });
+});
+
+describe('re-import decisions', () => {
+  const documentIds = () => ((search as any).db.prepare("SELECT id FROM documents WHERE thread_id='a' ORDER BY ordinal").all() as Array<{ id: number }>).map(row => row.id);
+  it('with index_generation, keeps a thread whose row was re-stamped or whose cache inode/path changed', async () => {
+    source.exec('ALTER TABLE thread_files ADD COLUMN index_generation INTEGER NOT NULL DEFAULT 0');
+    thread('a', ['one', 'two']);
+    await search.sync();
+    const ids = documentIds();
+    // An index pass that found no complete new line re-stamps updated_at only.
+    source.exec("UPDATE thread_files SET updated_at=updated_at+5 WHERE thread_id='a'");
+    await search.sync();
+    // A compressed rollout's cache copy has a new inode; the indexed records are the same.
+    source.exec("UPDATE thread_files SET inode=99, file_path='/a-moved', updated_at=updated_at+5 WHERE thread_id='a'");
+    await search.sync();
+    expect(documentIds()).toEqual(ids);
+    expect(search.takeClearSummary()).toBeNull();
+    // Appends continue from the saved position.
+    source.prepare('INSERT INTO thread_records VALUES(?,?,?,?,?,?)').run('a', 3, 'a-2', 'turn-a', 'agent', 'three');
+    source.exec("UPDATE thread_files SET indexed_offset=indexed_offset+10, updated_at=updated_at+1 WHERE thread_id='a'");
+    await search.sync();
+    expect(documentIds().slice(0, 2)).toEqual(ids);
+    expect(search.search([owner('a')], 'three').total).toBe(1);
+    // Records that changed under the same generation are still caught.
+    source.exec("UPDATE thread_records SET record_id='other' WHERE thread_id='a' AND ordinal=3; UPDATE thread_files SET updated_at=updated_at+1 WHERE thread_id='a'");
+    await search.sync();
+    expect(search.takeClearSummary()).toBe('threads cleared for re-import: tail-changed=1 threads/3 documents');
+    source.exec("UPDATE thread_files SET indexed_offset=1, updated_at=updated_at+1 WHERE thread_id='a'");
+    await search.sync();
+    expect(search.takeClearSummary()).toBe('threads cleared for re-import: truncated=1 threads/3 documents');
+  });
+  it('without index_generation, keeps the original rewrite heuristics', async () => {
+    thread('a', ['one']);
+    await search.sync();
+    source.exec("UPDATE thread_files SET updated_at=updated_at+5 WHERE thread_id='a'");
+    await search.sync();
+    expect(search.takeClearSummary()).toBe('threads cleared for re-import: rewritten=1 threads/1 documents');
+    source.exec("UPDATE thread_files SET inode=2, updated_at=updated_at+1 WHERE thread_id='a'");
+    await search.sync();
+    expect(search.takeClearSummary()).toBe('threads cleared for re-import: file-replaced=1 threads/1 documents');
+    expect(search.search([owner('a')], 'one').total).toBe(1);
+  });
+  it('rolls a failed clear back as a whole', async () => {
+    thread('a', ['one', 'two']);
+    await search.sync();
+    const db = (search as any).db as DatabaseSync;
+    const realPrepare = db.prepare.bind(db);
+    db.prepare = ((sql: string) => { if (/^DELETE FROM threads/.test(sql)) throw new Error('simulated failure'); return realPrepare(sql); }) as typeof db.prepare;
+    expect(() => search.clearThread('a', 'test')).toThrow('simulated failure');
+    db.prepare = realPrepare;
+    expect(db.prepare("SELECT count(*) AS n FROM documents WHERE thread_id='a'").get()).toEqual({ n: 2 });
+    expect(search.search([owner('a')], 'two').total).toBe(1);
+    expect(db.isTransaction).toBe(false);
   });
 });

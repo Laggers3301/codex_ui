@@ -60,6 +60,12 @@ test('caps reporting per authenticated user without blocking other users', () =>
   assert.equal((await send(diagnostic)).status, 429);
   assert.equal((await send(diagnostic, { cookie: 'session=bob' })).status, 204);
 }));
+test('accepts the window-report categories and still drops unknown ones', () => fixture(async ({ send, file }) => {
+  const codes = ['resize_observer_loop', 'cross_origin_script', 'extension', 'non_error_throw', 'made_up_code'];
+  for (const code of codes) assert.equal((await send({ ...diagnostic, code })).status, 204);
+  const rows = (await readFile(file, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(rows.map(row => row.code), ['resize_observer_loop', 'cross_origin_script', 'extension', 'non_error_throw', 'unknown']);
+}));
 test('rotates only the bounded diagnostic log, retaining the previous segment', () => fixture(async ({ file }) => {
   appendClientDiagnostic(file, 'alice', diagnostic, 1);
   appendClientDiagnostic(file, 'alice', diagnostic, 1);

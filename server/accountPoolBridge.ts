@@ -18,8 +18,8 @@ import { prepareVerifiedProviderCatalog } from "./verifiedProviderCapabilities.j
 import { appendLegacyRollbackMarker, removeAppendedRollbackMarker, readLegacyTailMetadata, LegacyRollbackConflictError, type AppendedRollbackMarker } from "./legacyRollback.js";
 import { installedRuntimeVersion, isNewerRuntime, runtimeIsIdle, runtimeSelectionPath, writeRuntimeSelection, RuntimeUpgradeFailure, nextRuntimeUpgradeRetry, type RuntimeBusyReason, type RuntimeUpgradeStage, type RuntimeUpgradeRetry } from "./runtimeUpgrade.js";
 import {readableRolloutPath} from './rolloutStorage.js';
-import { authFailureCodes as AUTH_FAILURE_CODES, permanentAuthCode, credentialTiming, renewalDue, renewalRetryDelay, type AuthFailureCode } from "./authRenewal.js";
-import {authDiagnostic, type AuthDiagnostic, type AuthPhase} from "./authDiagnostics.js";
+import { authFailureCodes as AUTH_FAILURE_CODES, deadCredentialCodes, permanentAuthCode, credentialTiming, renewalDue, renewalRetryDelay, type AuthFailureCode } from "./authRenewal.js";
+import {authDiagnostic, AuthDiagnosticThrottle, type AuthDiagnostic, type AuthPhase} from "./authDiagnostics.js";
 import { ProviderTurnProtocol } from "./providerProtocol.js";
 import { validateModelRequest } from "./modelRequestValidation.js";
 import { nativeModelDiscoveryEnabled } from "./nativeModelDiscovery.js";
@@ -70,11 +70,17 @@ export interface AccountPoolRawSnapshot {
   lastError: string | null;
   lastCheckedAt: string | null;
   limitsUpdatedAt?: string | null;
+  /** Why the account receives no new conversations (null: it can). */
+  routingBlockedReason?: RoutingBlockedReason | null;
+  /** This account is being re-read in the background right now. */
+  refreshing?: boolean;
   account: unknown;
   limits: unknown;
   usage: unknown;
   errors: string[];
 }
+
+export type RoutingBlockedReason = "quota_logout" | "paused" | "plus" | "reauth" | "quota_exhausted";
 
 interface CachedAccountData {
   limitsUpdatedAt?: string | null;
@@ -151,6 +157,91 @@ function blocksRouting(account: AccountRuntime): boolean {
   return Boolean(account.quotaLogout) || account.routingPaused || blocksPlusRouting(account);
 }
 
+/** A remaining-quota figure older than this is treated as unknown for routing. */
+const QUOTA_SNAPSHOT_STALE_MS = 15 * 60_000;
+/** An account that needs a new login is re-verified upstream at most this often. */
+const AUTH_FAILURE_REPROBE_MS = 6 * 60 * 60_000;
+/** refresh=true re-reads one account at most once per window; other callers get the snapshot. */
+const FORCED_ACCOUNT_REFRESH_MS = 60_000;
+
+/** account/read reported no signed-in account (and the runtime requires one). */
+function missingLogin(account: AccountRuntime): boolean {
+  const authState = asRecord(account.cache?.account);
+  return account.kind === "codex-account" && authState.account === null && authState.requiresOpenaiAuth !== false;
+}
+
+/** Needs a new device login before it should receive new work. */
+function needsLogin(account: AccountRuntime): boolean {
+  return account.kind === "codex-account" && (Boolean(account.authFailureCode) || missingLogin(account));
+}
+
+/** The installed credential can no longer serve model requests. A failed proactive renewal
+ * (refresh_token_*) leaves the current access token valid until it expires. */
+function credentialUnusable(account: AccountRuntime, now = Date.now()): boolean {
+  if (account.kind !== "codex-account") return false;
+  if (missingLogin(account)) return true;
+  const code = account.authFailureCode;
+  if (!code) return false;
+  if (deadCredentialCodes.has(code)) return true;
+  const timing = credentialTiming(account.codexHome);
+  return !timing || timing.expiresAt !== null && timing.expiresAt <= now;
+}
+
+/**
+ * Subscription allowance is spent and no Credits can pay for requests. Returns when the
+ * exhausted window resets (ms; Infinity when unknown) or null when the account can serve.
+ * `ordinaryUsageAllowed: false` / `rateLimitReachedType` are the upstream "allowed=false".
+ * A window whose reset time has passed is not exhausted, even in an old snapshot.
+ */
+export function quotaExhaustedUntil(limits: unknown, now = Date.now()): number | null {
+  const root = asRecord(limits);
+  const snapshot = Object.keys(asRecord(root.rateLimits)).length ? asRecord(root.rateLimits) : root;
+  if (snapshot.limitId != null && snapshot.limitId !== "codex") return null;
+  if (codexHasCredits(limits)) return null;
+  const exhausted = [snapshot.primary, snapshot.secondary].map(asRecord)
+    .filter(window => typeof window.usedPercent === "number" && window.usedPercent >= 100);
+  const denied = root.ordinaryUsageAllowed === false || typeof snapshot.rateLimitReachedType === "string" && Boolean(snapshot.rateLimitReachedType);
+  if (!exhausted.length && !denied) return null;
+  const until = exhausted.length
+    ? Math.max(...exhausted.map(window => typeof window.resetsAt === "number" && Number.isFinite(window.resetsAt) ? window.resetsAt * 1000 : Number.POSITIVE_INFINITY))
+    : Number.POSITIVE_INFINITY;
+  return until > now ? until : null;
+}
+
+function quotaSnapshotStale(account: AccountRuntime, now = Date.now()): boolean {
+  const updatedAt = Date.parse(account.cache?.limitsUpdatedAt ?? "");
+  return missingLogin(account) || !Number.isFinite(updatedAt) || now - updatedAt > QUOTA_SNAPSHOT_STALE_MS;
+}
+
+function routingBlockedReason(account: AccountRuntime, now = Date.now()): RoutingBlockedReason | null {
+  if (account.quotaLogout) return "quota_logout";
+  if (account.routingPaused) return "paused";
+  if (blocksPlusRouting(account)) return "plus";
+  if (needsLogin(account)) return "reauth";
+  if (account.kind === "codex-account" && quotaExhaustedUntil(account.cache?.limits, now) !== null) return "quota_exhausted";
+  return null;
+}
+
+/** Routing refusals that are not runtime faults: they must not mark the account degraded. */
+const ACCOUNT_SWITCH_CODES = ["account_reauth_required", "account_quota_exhausted", "account_quota_logged_out", "no_account_available"];
+
+const resetTimeFormat = new Intl.DateTimeFormat("zh-CN", { timeZone: "Asia/Shanghai", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+
+/** Bound conversations (turn/start) and branch targets: a clear, actionable error instead of
+ * sending the turn to an account that cannot answer it. The codes let the browser offer
+ * one-click "switch account and continue" with the conversation history. */
+function assertAccountServesTurns(account: AccountRuntime, now = Date.now()): void {
+  if (account.kind !== "codex-account" || account.quotaLogout) return;
+  if (credentialUnusable(account, now)) {
+    throw new AppError("account_reauth_required", `账号 ${account.label} 登录已失效，可一键换到其他账号继续（保留上下文）。`);
+  }
+  const until = quotaExhaustedUntil(account.cache?.limits, now);
+  if (until !== null) {
+    const reset = Number.isFinite(until) ? `，${resetTimeFormat.format(until)} 重置` : "";
+    throw new AppError("account_quota_exhausted", `账号 ${account.label} 额度已用尽${reset}，可一键换到其他账号继续（保留上下文）。`);
+  }
+}
+
 function assertAccountRoutingEnabled(account: AccountRuntime): void {
   if (account.quotaLogout) throw new AppError("account_quota_logged_out", `账号 ${account.label} 额度已用尽并下线，请选择其他账号。`);
   if (account.routingPaused) {
@@ -217,6 +308,7 @@ function authFileMtime(codexHome: string): number {
 }
 
 function authFailureWarning(code: AuthFailureCode): string {
+  if (deadCredentialCodes.has(code)) return `account: 登录已失效（${code}），需重新完成设备授权；在此之前不再向上游读取该账号额度，也不再分配新会话。`;
   return `account: 自动续期凭据不可用（${code}），需重新授权恢复续期；不代表现有访问令牌或最新额度读取已失效。`;
 }
 
@@ -482,15 +574,49 @@ export class AccountPoolBridge extends EventEmitter {
   private authRenewalStopped = false;
   private authRenewalGeneration = 0;
   private readonly authRenewalRetries = new Map<string, { fingerprint: string | null; nextAt: number; failures: number }>();
-  private readonly diagnosticLastAt = new Map<string,number>();
+  private readonly diagnosticThrottle = new AuthDiagnosticThrottle();
+  /** Last upstream read of an account while it had an auth failure latched (B). */
+  private readonly authProbeAt = new Map<string, number>();
+  /** Start of the last quota read per account; refresh=true is limited per account (G). */
+  private readonly refreshStartedAt = new Map<string, number>();
+  private readonly refreshingAccounts = new Set<string>();
 
   private diagnose(account: AccountRuntime, phase: AuthPhase, outcome: AuthDiagnostic["outcome"], error?: unknown): void {
+    // Exponential backoff per (account, phase, outcome, code); only an admitted row reads auth.json timing.
+    const admitted=this.diagnosticThrottle.admit(authDiagnostic(account.id,phase,outcome,error,null));
+    if(!admitted)return;
     const refreshedAt=credentialTiming(account.codexHome)?.refreshedAt;
-    const row=authDiagnostic(account.id,phase,outcome,error,refreshedAt ? new Date(refreshedAt).toISOString() : null);
-    const key=JSON.stringify({...row,time:null});
-    if(Date.now()-(this.diagnosticLastAt.get(key)??0)<60_000)return;
-    if(this.diagnosticLastAt.size>256)this.diagnosticLastAt.clear();
-    this.diagnosticLastAt.set(key,Date.now());this.emit("accountAuthDiagnostic",row);
+    this.emit("accountAuthDiagnostic",{...admitted,lastRefresh:refreshedAt ? new Date(refreshedAt).toISOString() : null});
+  }
+
+  /**
+   * Latch a login failure for this exact credential (A). A first failure, or a revoked token
+   * replacing a renewal-only failure, persists the state, alerts administrators once and stops
+   * upstream polling until the credential fingerprint changes or the 6 h re-probe succeeds.
+   */
+  private latchAuthFailure(account: AccountRuntime, code: AuthFailureCode, fingerprint: string | null): void {
+    if (account.kind !== "codex-account") return;
+    const previous = account.authFailureCode;
+    if (previous && !(code === "token_revoked" && !deadCredentialCodes.has(previous))) return;
+    account.authFailureCode = code;
+    account.authFailureFingerprint = fingerprint;
+    account.health = "degraded";
+    account.lastError = authFailureWarning(code);
+    this.authProbeAt.set(account.id, Date.now());
+    try { this.persistState(); }
+    catch { this.emit("errorEvent", "Unable to persist account-pool authentication state."); }
+    // Log only the classification, never native stderr or upstream bodies.
+    this.emit("accountAuth", { accountId: account.id, code, requiresLogin: true });
+    this.emit("accountReauthRequired", { accountId: account.id, label: account.label, code });
+  }
+
+  private clearAuthFailure(account: AccountRuntime): void {
+    if (!account.authFailureCode) return;
+    account.authFailureCode = null;
+    account.authFailureFingerprint = null;
+    this.authProbeAt.delete(account.id);
+    try { this.persistState(); } catch { /* retried with the next refresh batch */ }
+    this.emit("accountAuth", { accountId: account.id, code: "recovered", requiresLogin: false });
   }
 
   authorizationTarget(accountId: string) {
@@ -636,12 +762,8 @@ export class AccountPoolBridge extends EventEmitter {
           const code = permanentAuthCode(error instanceof Error ? error.message : String(error));
           const failures = retry?.fingerprint === before.fingerprint ? retry.failures + 1 : 1;
           this.authRenewalRetries.set(account.id, { fingerprint: before.fingerprint, nextAt: Date.now() + renewalRetryDelay(failures), failures });
-          if (code) {
-            account.authFailureCode = code; account.authFailureFingerprint = before.fingerprint;
-            account.health = "degraded"; account.lastError = authFailureWarning(code);
-            this.persistState();
-          }
-          this.emit("accountAuth", { accountId: account.id, code: code ?? "renewal_temporarily_failed", requiresLogin: Boolean(code) });
+          if (code) this.latchAuthFailure(account, code, before.fingerprint);
+          else this.emit("accountAuth", { accountId: account.id, code: "renewal_temporarily_failed", requiresLogin: false });
           this.diagnose(account,"managed_refresh","failure",error);
         } finally { this.accountMaintenance.delete(account.id); release(); }
       }
@@ -670,12 +792,18 @@ export class AccountPoolBridge extends EventEmitter {
       if (account.credentialSaysPlus) account.lastCheckedAt = null;
     }
     if (next.fingerprint && next.fingerprint !== account.credentialFingerprint) this.pendingCredentialReloads.add(account.id);
+    // A rewritten auth.json earns one immediate upstream re-check even if its identity is unchanged.
+    if (next.stamp !== account.authFileStamp) this.authProbeAt.delete(account.id);
     account.authFileStamp = next.stamp;
     account.credentialFingerprint = next.fingerprint;
-    if (!account.authFailureCode || !account.authFailureFingerprint || !next.fingerprint) return;
+    if (!account.authFailureCode || !next.fingerprint) return;
+    // "Not signed in" may have been observed without any credential file: any credential that
+    // appears afterwards is a new login. Other codes need a known, different identity.
+    if (!account.authFailureFingerprint && account.authFailureCode !== "account_missing") return;
     if (account.authFailureFingerprint === next.fingerprint) return;
     account.authFailureCode = null;
     account.authFailureFingerprint = null;
+    this.authProbeAt.delete(account.id);
   }
 
   private currentCredentialVersion(account: AccountRuntime): { stamp: number; fingerprint: string | null } {
@@ -880,20 +1008,8 @@ export class AccountPoolBridge extends EventEmitter {
       const combined = authErrorTail + String(message);
       const code = permanentAuthCode(combined);
       authErrorTail = code ? "" : combined.slice(combined.lastIndexOf("\n") + 1).slice(-4096);
-      if (code && account.authFailureCode !== code) {
-        account.authFailureCode = code;
-        account.authFailureFingerprint = account.credentialFingerprint;
-        account.health = "degraded";
-        account.lastError = authFailureWarning(code);
-        try {
-          this.persistState();
-        } catch {
-          this.emit("errorEvent", "Unable to persist account-pool authentication state.");
-        }
-        // Log only the classification, never native stderr (which may contain
-        // credentials, device codes or user content).
-        this.emit("accountAuth", { accountId: account.id, code, requiresLogin: true });
-      }
+      // Classification only: native stderr may contain credentials, device codes or user content.
+      if (code && account.authFailureCode !== code) this.latchAuthFailure(account, code, account.credentialFingerprint);
       this.emit("stderr", `[${account.id}] ${String(message)}`);
     });
     bridge.on("errorEvent", (message) => {
@@ -919,6 +1035,8 @@ export class AccountPoolBridge extends EventEmitter {
         const credentialVersion = (failure as { credentialVersion?: unknown }).credentialVersion;
         const persistedFingerprint = (failure as { credentialFingerprint?: unknown }).credentialFingerprint;
         if (typeof code !== "string" || !AUTH_FAILURE_CODES.has(code as AuthFailureCode)) continue;
+        // "Not signed in" recorded without a credential file: a file present now is a new login.
+        if (code === "account_missing" && persistedFingerprint === null && account.credentialFingerprint) continue;
         if (typeof persistedFingerprint === "string" && /^[a-f\d]{64}$/i.test(persistedFingerprint)) {
           if (account.credentialFingerprint && persistedFingerprint !== account.credentialFingerprint) continue;
           account.authFailureFingerprint = persistedFingerprint.toLowerCase();
@@ -960,7 +1078,8 @@ export class AccountPoolBridge extends EventEmitter {
       .map(account => [account.id, { limits: account.cache!.limits, usage: account.cache!.usage, limitsUpdatedAt: account.cache!.limitsUpdatedAt ?? null,
         accountPlanType: planType(asRecord(account.cache!.account).account) }]));
     const authFailures = Object.fromEntries(this.accounts.flatMap(account =>
-      account.kind === "codex-account" && account.authFailureCode && Number.isFinite(account.authFileStamp) && account.authFileStamp > 0
+      account.kind === "codex-account" && account.authFailureCode && Number.isFinite(account.authFileStamp)
+        && (account.authFileStamp > 0 || account.authFailureCode === "account_missing")
         ? [[account.id, {
           code: account.authFailureCode,
           credentialVersion: account.authFileStamp,
@@ -1306,6 +1425,7 @@ export class AccountPoolBridge extends EventEmitter {
     await this.waitForMaintenance(account);
     if (plusBlockedMethods.has(method) || account.quotaLogout && quotaLogoutBlockedMethods.has(method)) assertAccountRoutingEnabled(account);
     validateModelRequest(account.codexHome, method, params);
+    const fingerprintBefore = account.credentialFingerprint;
     account.activeRequests += 1;
     try {
       // Enforce native-owned renewal at the shared transport boundary, also
@@ -1317,7 +1437,15 @@ export class AccountPoolBridge extends EventEmitter {
       if (plusBlockedMethods.has(method) || account.quotaLogout && quotaLogoutBlockedMethods.has(method)) assertAccountRoutingEnabled(account);
       return await account.bridge.request(method, requestParams, timeoutMs);
     } catch(error) {
-      if(["account/read","account/rateLimits/read","account/usage/read"].includes(method))this.diagnose(account,"health_verify","failure",error);
+      if(["account/read","account/rateLimits/read","account/usage/read"].includes(method)) {
+        // An upstream 401 token_revoked on an account read proves this credential is dead (A).
+        // Bind it only if the credential was not replaced while the request was running.
+        const code = permanentAuthCode(error instanceof Error ? error.message : String(error));
+        if (code && account.kind === "codex-account" && this.currentCredentialVersion(account).fingerprint === fingerprintBefore) {
+          this.latchAuthFailure(account, code, fingerprintBefore);
+        }
+        this.diagnose(account,"health_verify","failure",error);
+      }
       throw error;
     } finally {
       account.activeRequests -= 1;
@@ -1375,7 +1503,7 @@ export class AccountPoolBridge extends EventEmitter {
         await this.invokeAccount(account, "command/exec/terminate", { processId: startingProcessId }, 10_000)
           .then(() => this.processAccounts.delete(startingProcessId)).catch(() => {});
       }
-      if (error instanceof Error && "code" in error && ['unsupported_model_capability','memory_pressure','plus_routing_disabled','account_routing_paused'].includes(String(error.code))) throw error;
+      if (error instanceof Error && "code" in error && ['unsupported_model_capability','memory_pressure','plus_routing_disabled','account_routing_paused',...ACCOUNT_SWITCH_CODES].includes(String(error.code))) throw error;
       account.health = "degraded";
       account.lastError = error instanceof Error ? error.message : String(error);
       throw error;
@@ -1387,6 +1515,15 @@ export class AccountPoolBridge extends EventEmitter {
   async requestOnThreadAccount(threadId: string, method: string, params?: unknown, timeoutMs = 30_000): Promise<unknown> {
     const account = await this.accountForRequest(method, { threadId });
     return this.invokeAccount(account, method, params, timeoutMs);
+  }
+
+  /** Health probe: at least one account can serve (ready health and an initialized runtime process). */
+  hasReadyRuntime(): boolean {
+    return this.accounts.some((account) => {
+      if (account.health !== "ready") return false;
+      const bridge = account.bridge as CodexBridge & { isReady?: () => boolean };
+      return typeof bridge.isReady === "function" ? bridge.isReady() : true;
+    });
   }
 
   hasAccount(accountId: string): boolean {
@@ -1406,6 +1543,7 @@ export class AccountPoolBridge extends EventEmitter {
     const account = this.accountsById.get(accountId);
     if (!account) throw new Error(`Unknown account-pool account: ${accountId}`);
     assertAccountRoutingEnabled(account);
+    assertAccountServesTurns(account);
     if (typeof model === "string" && !accountSupportsModel(account, model)) {
       throw new Error(`Account ${accountId} does not support model ${model}.`);
     }
@@ -1447,7 +1585,7 @@ export class AccountPoolBridge extends EventEmitter {
       }
       return result;
     } catch (error) {
-      if(error instanceof Error && 'code' in error && ['memory_pressure','plus_routing_disabled','account_routing_paused'].includes(String(error.code)))throw error;
+      if(error instanceof Error && 'code' in error && ['memory_pressure','plus_routing_disabled','account_routing_paused',...ACCOUNT_SWITCH_CODES].includes(String(error.code)))throw error;
       account.health = "degraded";
       account.lastError = error instanceof Error ? error.message : String(error);
       throw error;
@@ -1561,6 +1699,10 @@ export class AccountPoolBridge extends EventEmitter {
         && !accountSupportsModel(account, requestedModel)) {
         throw new Error(`当前会话属于 ${account.label}，不能直接切换到 ${requestedModel}。请从上一轮回答创建分支，迁移到对应供应商后继续。`);
       }
+      // A bound conversation whose account needs a new login or has spent its allowance gets a
+      // clear error (with a machine-readable code for one-click switching) instead of a turn that
+      // fails upstream with an opaque 401/usage-limit after a WebSocket retry.
+      if (method === "turn/start") assertAccountServesTurns(account);
       return account;
     }
     const processId = processIdFromParams(params);
@@ -1584,7 +1726,15 @@ export class AccountPoolBridge extends EventEmitter {
     return account;
   }
 
-  private chooseAccount(model?: string, serviceTier?: unknown, newThread = false): AccountRuntime {
+  /**
+   * "new-thread" and "branch" never land on an account that needs a new login or whose
+   * allowance is spent (C); when only accounts with a failed renewal but a still-valid access
+   * token remain, those are used. Other requests (catalogs, skills, config) prefer usable
+   * accounts but fall back to any routable runtime instead of failing.
+   */
+  private chooseAccount(model?: string, serviceTier?: unknown, purpose: boolean | "request" | "new-thread" | "branch" = "request"): AccountRuntime {
+    const mode = purpose === true ? "new-thread" : purpose === false ? "request" : purpose;
+    const now = Date.now();
     const available = this.accounts.filter(account => !blocksRouting(account));
     const compatibleAccounts = model
       ? available.filter((account) => accountSupportsModel(account, model)
@@ -1595,20 +1745,35 @@ export class AccountPoolBridge extends EventEmitter {
     if (!compatibleAccounts.length) {
       throw new Error(`No configured Codex account supports model ${model}.`);
     }
-    const preferredAccounts = newThread ? compatibleAccounts.filter(account =>
+    const servesTurns = (account: AccountRuntime) => account.kind !== "codex-account" || quotaExhaustedUntil(account.cache?.limits, now) === null;
+    const usable = compatibleAccounts.filter(account => !needsLogin(account) && servesTurns(account));
+    let pool = usable;
+    if (!usable.length) {
+      if (mode === "request") pool = compatibleAccounts;
+      else {
+        pool = compatibleAccounts.filter(account => !credentialUnusable(account, now) && servesTurns(account));
+        if (!pool.length) throw new AppError("no_account_available", "当前没有可接新会话的账号：其余账号需重新登录或额度已用尽。请稍后再试，或联系管理员处理账号。");
+      }
+    }
+    const preferredAccounts = mode === "new-thread" ? pool.filter(account =>
       account.preferForNewThreads && account.health === "ready" && !account.authFailureCode
       && account.cache?.errors.length === 0 && codexRemainingPercent(account.cache.limits) > 0
     ) : [];
-    const candidates = preferredAccounts.length ? preferredAccounts : compatibleAccounts;
-    const selected = selectAccountCandidate(candidates.map((account) => ({
-      id: account.id,
-      health: account.health,
-      remainingPercent: codexRemainingPercent(account.cache?.limits),
-      creditBalance: creditBalance(account.cache?.limits),
-      hasCredits: codexHasCredits(account.cache?.limits),
-      activeRequests: account.activeRequests,
-      assignedThreadCount: this.assignedThreadCount(account.id)
-    })));
+    const candidates = preferredAccounts.length ? preferredAccounts : pool;
+    const selected = selectAccountCandidate(candidates.map((account) => {
+      // A missing login or a snapshot nobody could refresh for 15 min says nothing about the
+      // allowance left now: rank it as unknown instead of by its last (often 100%) figure.
+      const stale = account.kind === "codex-account" && quotaSnapshotStale(account, now);
+      return {
+        id: account.id,
+        health: account.health,
+        remainingPercent: stale ? -1 : codexRemainingPercent(account.cache?.limits),
+        creditBalance: stale ? -1 : creditBalance(account.cache?.limits),
+        hasCredits: stale ? false : codexHasCredits(account.cache?.limits),
+        activeRequests: account.activeRequests,
+        assignedThreadCount: this.assignedThreadCount(account.id)
+      };
+    }));
     return this.accountsById.get(selected.id)!;
   }
 
@@ -1654,9 +1819,27 @@ export class AccountPoolBridge extends EventEmitter {
     return { data: fulfilled, nextCursor: null, backwardsCursor: null };
   }
 
+  /** Every account that can have a quota snapshot has one (a logged-out account never does). */
+  private hasCompleteCachedSnapshot(): boolean {
+    return this.accounts.every((account) => account.cache !== null || Boolean(account.quotaLogout));
+  }
+
+  /** The shared cooldown must not hide a new device authorization: an explicit refresh right
+   * after re-login re-reads that one account (a stat per account). */
+  private credentialsChanged(account: AccountRuntime): boolean {
+    return account.kind === "codex-account" &&
+      authFileMtime(account.codexHome) !== (this.quotaCredentialStamps.get(account.id) ?? account.authFileStamp);
+  }
+
+  private retryDue(account: AccountRuntime, now: number): boolean {
+    return account.kind === "codex-account" && !account.authFailureCode && (!account.cache ||
+      (retryLimitsRead(account.cache.errors) || !account.cache.errors.length && codexRemainingPercent(account.cache.limits) < 0)
+      && !quotaAccessDenied([account.lastError ?? "", ...account.cache.errors]) && now - (Date.parse(account.lastCheckedAt ?? "") || 0) >= 10_000);
+  }
+
   async refreshAccountData(force = false, retryOnly = false): Promise<AccountPoolRawSnapshot[]> {
     const now = Date.now();
-    const hasCompleteCachedSnapshot = this.accounts.every((account) => account.cache !== null);
+    const hasCompleteCachedSnapshot = this.hasCompleteCachedSnapshot();
     // Treat repeated force=true requests within one quota-cache period as one refresh.
     // Every visible tab used to force a full account/read + rateLimits + usage wave
     // every 180 s and on each tab switch; with a 5 s cooldown each of those reached
@@ -1664,16 +1847,9 @@ export class AccountPoolBridge extends EventEmitter {
     // forced wave per period is shared by all users and tabs; callers inside the
     // window get the snapshot, which is at most one period old.
     const forceRefresh = force && now - this.accountRefreshCompletedAt >= Math.min(this.quotaCacheMs, 30_000);
-    // The shared cooldown must not hide a new device authorization: an explicit
-    // refresh right after re-login re-reads that one account (a stat per account)
-    // instead of serving the cached "登录失效" snapshot for up to another period.
-    const credentialsChanged = (account: AccountRuntime) => account.kind === "codex-account" &&
-      authFileMtime(account.codexHome) !== (this.quotaCredentialStamps.get(account.id) ?? account.authFileStamp);
-    const due = (account: AccountRuntime) => retryOnly
-      ? account.kind === "codex-account" && !account.authFailureCode && (!account.cache ||
-          (retryLimitsRead(account.cache.errors) || !account.cache.errors.length && codexRemainingPercent(account.cache.limits) < 0)
-          && !quotaAccessDenied([account.lastError ?? "", ...account.cache.errors]) && now - (Date.parse(account.lastCheckedAt ?? "") || 0) >= 10_000)
-      : forceRefresh || !account.cache || account.cache.expiresAt <= now || force && credentialsChanged(account);
+    const due = (account: AccountRuntime) => !account.quotaLogout && (retryOnly
+      ? this.retryDue(account, now)
+      : forceRefresh || !account.cache || account.cache.expiresAt <= now || force && this.credentialsChanged(account));
     const pending = this.accounts.filter(due);
     if (this.accountRefreshInFlight) {
       // Many users can open or pin the quota popover at the same instant. One
@@ -1688,105 +1864,185 @@ export class AccountPoolBridge extends EventEmitter {
       }
       if (force || retryOnly || !hasCompleteCachedSnapshot) await this.accountRefreshInFlight;
     } else if (pending.length) {
-      this.inFlightRetryOnly = retryOnly;
-      const refresh = async (account: AccountRuntime) => {
-        if (account.quotaLogout) return;
-        await this.waitForMaintenance(account);
-        if (account.quotaLogout) return;
-        if (account.kind === "api-provider") {
-          account.cache = { account: {}, limits: {}, usage: {}, errors: [], expiresAt: Date.now() + this.quotaCacheMs };
-          account.lastCheckedAt = new Date().toISOString();
-          account.lastError = null;
-          return;
-        }
-        const credential = this.currentCredentialVersion(account);
-        this.updateCredentialVersion(account, credential);
-        await this.reloadChangedCredentialsIfIdle(account);
-        const previous = account.cache;
-        // Host quota polling only reads account state. Native Codex owns token
-        // staleness refresh and recovery during actual model requests.
-        const [accountSettled] = await Promise.allSettled([
-          this.invokeAccount(account, "account/read", { refreshToken: false }, 12_000)
-        ]);
-        this.updateCredentialVersion(account, this.currentCredentialVersion(account));
-        const accountRead = accountSettled.status === "fulfilled" ? asRecord(accountSettled.value) : null;
-        const missingAuth = accountRead?.account === null && accountRead.requiresOpenaiAuth !== false;
-        // Native quota reads may await optional reset-credit details and then
-        // fall back to the usage response. Do not time out before that bounded
-        // fallback completes. Cached snapshots remain non-blocking to viewers.
-        let limitsUpdatedAt = previous?.limitsUpdatedAt ?? null;
-        const [limitsSettled, usageSettled] = await Promise.allSettled([
-          this.invokeAccount(account, "account/rateLimits/read", undefined, 30_000).then(value => {
-            limitsUpdatedAt = new Date().toISOString();
-            this.observeQuotaLogout(account, value);
-            return value;
-          }),
-          retryOnly && previous && !previous.errors.some(error => error.startsWith("usage:"))
-            ? Promise.resolve(previous.usage) :
-          this.invokeAccount(account, "account/usage/read", undefined, 30_000)
-        ]);
-        const results = [accountSettled, limitsSettled, usageSettled] as const;
-        const errors = results.flatMap((result, index) => result.status === "rejected"
-          ? [`${["account", "rateLimits", "usage"][index]}: ${result.reason instanceof Error ? result.reason.message : String(result.reason)}`]
-          : []);
-        if (missingAuth) {
-          const error = `account: 登录失效${account.authFailureCode ? `（${account.authFailureCode}）` : ""}，请重新完成设备授权；反复刷新不能恢复已失效的凭据。`;
-          errors.unshift(error);
-          if (previous?.errors[0] !== error) {
-            this.emit("accountAuth", { accountId: account.id, code: account.authFailureCode ?? "account_missing", requiresLogin: true });
-          }
-        } else if (account.authFailureCode) {
-          errors.unshift(authFailureWarning(account.authFailureCode));
-        }
-        account.cache = {
-          // A transient proxy/OpenAI failure must not erase the last known-good
-          // values. The error/health fields still expose that this refresh was
-          // degraded, while the quota card remains useful instead of becoming
-          // "-- / 0%" until a later successful poll.
-          account: results[0].status === "fulfilled" ? results[0].value : previous?.account ?? {},
-          limits: results[1].status === "fulfilled" ? results[1].value : previous?.limits ?? {},
-          limitsUpdatedAt,
-          usage: results[2].status === "fulfilled" ? results[2].value : previous?.usage ?? {},
-          errors,
-          expiresAt: Date.now() + this.quotaCacheMs
-        };
-        this.quotaCredentialStamps.set(account.id, account.authFileStamp);
-        account.lastCheckedAt = new Date().toISOString();
-        account.health = errors.length > 0 ? "degraded" : "ready";
-        account.lastError = errors[0] ?? null;
-      };
-      // Bound new upstream connections; concurrent viewers join this batch.
-      const worker = async () => { for (let account; (account = pending.shift());) await refresh(account); };
-      const concurrency = Math.max(1, Math.min(5, pending.length));
-      this.accountRefreshInFlight = Promise.all(Array.from({ length: concurrency }, () => worker())).then(() => {
-        if (!retryOnly) this.accountRefreshCompletedAt = Date.now();
-        this.persistState();
-      }).finally(() => {
-        this.accountRefreshInFlight = null;
-      });
-      if (force || retryOnly || !hasCompleteCachedSnapshot) await this.accountRefreshInFlight;
+      const batch = this.startRefreshBatch(pending, retryOnly);
+      if (force || retryOnly || !hasCompleteCachedSnapshot) await batch;
     }
-    const selected = this.accounts.some(account => account.id !== "ark-pay" && !blocksRouting(account))
-      ? this.chooseAccount(undefined, undefined, true).id : null;
-    return this.accounts.map((account) => ({
-      id: account.id,
-      label: account.label,
-      kind: account.kind,
-      codexHome: account.codexHome,
-      health: account.health,
-      selectedForNewThreads: account.id === selected,
-      routingBlocked: blocksRouting(account),
-      quotaLogout: account.quotaLogout,
-      assignedThreadCount: this.assignedThreadCount(account.id),
-      activeRequests: account.activeRequests,
-      lastError: account.lastError,
-      lastCheckedAt: account.lastCheckedAt,
-      limitsUpdatedAt: account.cache?.limitsUpdatedAt ?? null,
-      account: account.quotaLogout ? {} : account.cache?.account ?? {},
-      limits: account.quotaLogout ? {} : account.cache?.limits ?? {},
-      usage: account.quotaLogout ? {} : account.cache?.usage ?? {},
-      errors: account.cache?.errors ?? ["额度尚未读取"]
-    }));
+    return this.accountSnapshots();
+  }
+
+  /**
+   * GET /api/codex/account-pool (G): answer from the snapshot and refresh in the background.
+   * - "cached": accounts whose snapshot expired are re-read in the background;
+   * - "refresh": additionally re-reads accounts not read in the last 60 s (or whose auth.json
+   *   changed); a second click inside that window gets the snapshot with its timestamps;
+   * - "retry": the targeted retry of failed limit reads, also in the background.
+   * Concurrent callers join the one refresh in flight. Only a cold start (no snapshot at all)
+   * waits for upstream. `refreshing` tells the browser to read again shortly.
+   */
+  async readAccountPool(mode: "cached" | "refresh" | "retry" = "cached"): Promise<{ accounts: AccountPoolRawSnapshot[]; refreshing: boolean }> {
+    if (!this.hasCompleteCachedSnapshot()) {
+      await this.refreshAccountData(mode === "refresh", mode === "retry");
+    } else if (!this.accountRefreshInFlight) {
+      const now = Date.now();
+      const pending = this.accounts.filter(account => !account.quotaLogout && (mode === "retry"
+        ? this.retryDue(account, now)
+        : !account.cache || account.cache.expiresAt <= now
+          || mode === "refresh" && (now - (this.refreshStartedAt.get(account.id) ?? 0) >= FORCED_ACCOUNT_REFRESH_MS || this.credentialsChanged(account))));
+      if (pending.length) void this.startRefreshBatch(pending, mode === "retry").catch(() => this.emit("errorEvent", "Account quota refresh deferred."));
+    }
+    return { accounts: this.accountSnapshots(), refreshing: this.accountRefreshInFlight !== null };
+  }
+
+  /** One shared refresh batch; callers decide whether to wait for it. */
+  private startRefreshBatch(pending: AccountRuntime[], retryOnly: boolean): Promise<void> {
+    this.inFlightRetryOnly = retryOnly;
+    const queue = [...pending];
+    for (const account of queue) this.refreshingAccounts.add(account.id);
+    // Bound new upstream connections; concurrent viewers join this batch.
+    const worker = async () => {
+      for (let account; (account = queue.shift());) {
+        try { await this.refreshAccount(account, retryOnly); }
+        finally { this.refreshingAccounts.delete(account.id); }
+      }
+    };
+    const concurrency = Math.max(1, Math.min(5, queue.length));
+    const batch = Promise.all(Array.from({ length: concurrency }, () => worker())).then(() => {
+      if (!retryOnly) this.accountRefreshCompletedAt = Date.now();
+      this.persistState();
+    }).finally(() => {
+      this.accountRefreshInFlight = null;
+      for (const account of pending) this.refreshingAccounts.delete(account.id);
+    });
+    // Callers that do not wait must not leave an unhandled rejection behind.
+    batch.catch(() => undefined);
+    this.accountRefreshInFlight = batch;
+    return batch;
+  }
+
+  private async refreshAccount(account: AccountRuntime, retryOnly: boolean): Promise<void> {
+    if (account.quotaLogout) return;
+    await this.waitForMaintenance(account);
+    if (account.quotaLogout) return;
+    this.refreshStartedAt.set(account.id, Date.now());
+    if (account.kind === "api-provider") {
+      account.cache = { account: {}, limits: {}, usage: {}, errors: [], expiresAt: Date.now() + this.quotaCacheMs };
+      account.lastCheckedAt = new Date().toISOString();
+      account.lastError = null;
+      return;
+    }
+    const credential = this.currentCredentialVersion(account);
+    this.updateCredentialVersion(account, credential);
+    await this.reloadChangedCredentialsIfIdle(account);
+    const previous = account.cache;
+    // B: a latched login failure for this same credential is not re-read upstream (every read
+    // would be another 401 and an auth diagnostic). It is re-verified every 6 h, and at once
+    // when auth.json changes; a new identity clears the latch in updateCredentialVersion.
+    const latchedCode = account.authFailureCode;
+    if (latchedCode && previous && Date.now() - (this.authProbeAt.get(account.id) ?? 0) < AUTH_FAILURE_REPROBE_MS) {
+      const warning = missingLogin(account)
+        ? `account: 登录失效（${latchedCode}），请重新完成设备授权；反复刷新不能恢复已失效的凭据。`
+        : authFailureWarning(latchedCode);
+      account.cache = { ...previous, errors: [warning, ...previous.errors.filter(error => !error.startsWith("account:"))], expiresAt: Date.now() + this.quotaCacheMs };
+      this.quotaCredentialStamps.set(account.id, account.authFileStamp);
+      account.health = "degraded";
+      account.lastError = warning;
+      return;
+    }
+    if (latchedCode) this.authProbeAt.set(account.id, Date.now());
+    // Host quota polling only reads account state. Native Codex owns token
+    // staleness refresh and recovery during actual model requests.
+    const [accountSettled] = await Promise.allSettled([
+      this.invokeAccount(account, "account/read", { refreshToken: false }, 12_000)
+    ]);
+    this.updateCredentialVersion(account, this.currentCredentialVersion(account));
+    const accountRead = accountSettled.status === "fulfilled" ? asRecord(accountSettled.value) : null;
+    const missingAuth = accountRead?.account === null && accountRead.requiresOpenaiAuth !== false;
+    // A: "not signed in" needs a new login just like a revoked token.
+    if (missingAuth) this.latchAuthFailure(account, "account_missing", account.credentialFingerprint);
+    // Native quota reads may await optional reset-credit details and then
+    // fall back to the usage response. Do not time out before that bounded
+    // fallback completes. Cached snapshots remain non-blocking to viewers.
+    let limitsUpdatedAt = previous?.limitsUpdatedAt ?? null;
+    // Without a signed-in account (or once a read proved the token revoked) the quota reads can
+    // only fail again upstream; keep the previous values instead.
+    const skipQuotaReads = missingAuth || account.authFailureCode !== null && deadCredentialCodes.has(account.authFailureCode) && account.authFailureCode !== latchedCode;
+    const [limitsSettled, usageSettled] = skipQuotaReads
+      ? [{ status: "rejected", reason: new Error("跳过：账号需重新登录") }, { status: "rejected", reason: new Error("跳过：账号需重新登录") }] as PromiseSettledResult<unknown>[]
+      : await Promise.allSettled([
+        this.invokeAccount(account, "account/rateLimits/read", undefined, 30_000).then(value => {
+          limitsUpdatedAt = new Date().toISOString();
+          this.observeQuotaLogout(account, value);
+          return value;
+        }),
+        retryOnly && previous && !previous.errors.some(error => error.startsWith("usage:"))
+          ? Promise.resolve(previous.usage) :
+        this.invokeAccount(account, "account/usage/read", undefined, 30_000)
+      ]);
+    const results = [accountSettled, limitsSettled, usageSettled] as const;
+    // A latched token_revoked / account_missing that reads cleanly again was a transient upstream
+    // state (the credential is unchanged): stop treating the account as signed out.
+    if (latchedCode && (latchedCode === "token_revoked" || latchedCode === "account_missing")
+      && asRecord(accountRead).account && results.every(result => result.status === "fulfilled")) {
+      this.clearAuthFailure(account);
+    }
+    const errors = results.flatMap((result, index) => result.status === "rejected"
+      ? [`${["account", "rateLimits", "usage"][index]}: ${result.reason instanceof Error ? result.reason.message : String(result.reason)}`]
+      : []);
+    if (missingAuth) {
+      const error = `account: 登录失效${account.authFailureCode ? `（${account.authFailureCode}）` : ""}，请重新完成设备授权；反复刷新不能恢复已失效的凭据。`;
+      errors.unshift(error);
+    } else if (account.authFailureCode) {
+      errors.unshift(authFailureWarning(account.authFailureCode));
+    }
+    account.cache = {
+      // A transient proxy/OpenAI failure must not erase the last known-good
+      // values. The error/health fields still expose that this refresh was
+      // degraded, while the quota card remains useful instead of becoming
+      // "-- / 0%" until a later successful poll.
+      account: results[0].status === "fulfilled" ? results[0].value : previous?.account ?? {},
+      limits: results[1].status === "fulfilled" ? results[1].value : previous?.limits ?? {},
+      limitsUpdatedAt,
+      usage: results[2].status === "fulfilled" ? results[2].value : previous?.usage ?? {},
+      errors,
+      expiresAt: Date.now() + this.quotaCacheMs
+    };
+    this.quotaCredentialStamps.set(account.id, account.authFileStamp);
+    account.lastCheckedAt = new Date().toISOString();
+    account.health = errors.length > 0 ? "degraded" : "ready";
+    account.lastError = errors[0] ?? null;
+  }
+
+  private accountSnapshots(): AccountPoolRawSnapshot[] {
+    const now = Date.now();
+    let selected: string | null = null;
+    if (this.accounts.some(account => account.id !== "ark-pay" && !blocksRouting(account))) {
+      try { selected = this.chooseAccount(undefined, undefined, "new-thread").id; }
+      catch { selected = null; }
+    }
+    return this.accounts.map((account) => {
+      const reason = routingBlockedReason(account, now);
+      return {
+        id: account.id,
+        label: account.label,
+        kind: account.kind,
+        codexHome: account.codexHome,
+        health: account.health,
+        selectedForNewThreads: account.id === selected,
+        routingBlocked: reason !== null,
+        routingBlockedReason: reason,
+        refreshing: this.refreshingAccounts.has(account.id),
+        quotaLogout: account.quotaLogout,
+        assignedThreadCount: this.assignedThreadCount(account.id),
+        activeRequests: account.activeRequests,
+        lastError: account.lastError,
+        lastCheckedAt: account.lastCheckedAt,
+        limitsUpdatedAt: account.cache?.limitsUpdatedAt ?? null,
+        account: account.quotaLogout ? {} : account.cache?.account ?? {},
+        limits: account.quotaLogout ? {} : account.cache?.limits ?? {},
+        usage: account.quotaLogout ? {} : account.cache?.usage ?? {},
+        errors: account.cache?.errors ?? ["额度尚未读取"]
+      };
+    });
   }
 
   /** Return an existing mapping without probing accounts on a UI refresh. */
@@ -1809,9 +2065,10 @@ export class AccountPoolBridge extends EventEmitter {
     const source = this.accountsById.get(this.threadAccounts.get(threadId) ?? "") ?? null;
     let target = forcedTargetAccountId
       ? this.accountsById.get(forcedTargetAccountId)
-      : this.chooseAccount(model);
+      : this.chooseAccount(model, undefined, "branch");
     if (!target) throw new Error(`Unknown account-pool account: ${forcedTargetAccountId}`);
     assertAccountRoutingEnabled(target);
+    assertAccountServesTurns(target);
     if (model && !accountSupportsModel(target, model)) {
       throw new Error(`Account ${target.id} does not support model ${model}.`);
     }
@@ -1819,7 +2076,7 @@ export class AccountPoolBridge extends EventEmitter {
       if (!Number.isFinite(requiredMemoryBytes) || requiredMemoryBytes < 0) throw new Error("Invalid branch memory budget.");
       const eligible = (account: AccountRuntime) => {
         if (account.kind !== "codex-account" || account.health !== "ready" || account.authFailureCode
-          || blocksRouting(account)
+          || routingBlockedReason(account) !== null
           || model && !accountSupportsModel(account, model)
           || codexRemainingPercent(account.cache?.limits) === 0 && !codexHasCredits(account.cache?.limits)) return false;
         const available = account.bridge.getMemoryHeadroom();

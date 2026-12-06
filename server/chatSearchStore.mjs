@@ -20,37 +20,81 @@ export function shortTokens(text) {
   return [...tokens].join(' ');
 }
 
+/** The FTS query for a search: 1-2 characters probe one short_fts token (no phrase, no positions), longer
+ *  queries a trigram phrase in messages_fts. Hits are always re-checked with instr() on documents.folded. */
+export function matchExpression(rawQuery) {
+  const query = String(rawQuery).trim().toLowerCase();
+  if (!query) return null;
+  const chars = Array.from(query);
+  const short = chars.length < 3;
+  const expression = short ? (chars.length === 1
+    ? `u${chars[0].codePointAt(0).toString(16)}`
+    : `b${chars[0].codePointAt(0).toString(16)}x${chars[1].codePointAt(0).toString(16)}`)
+    : `"${query.replaceAll('"', '""')}"`;
+  return { query, table: short ? 'short_fts' : 'messages_fts', expression };
+}
+
+// Both FTS tables only map tokens to documents.id: search reads text, snippets and the instr() check from
+// documents and never reads an FTS column (no snippet/highlight/bm25). So they are contentless and store no copy
+// of the messages. contentless_delete=1 makes DELETE a real delete that merges discard; the original tables kept
+// every deleted row's tokens as delete markers (25 M deletions grew them to ~19 GB). messages_fts keeps positions
+// (detail=full) for multi-trigram phrases; short_fts only answers single-token queries, so detail=none.
+// Rows are written with an explicit rowid (= documents.id) and deleted by rowid, which works for both layouts:
+// a database built before this change (layout 'legacy') is still read and written in place. It is replaced
+// offline by scripts/rebuild-chat-search.mjs, never migrated at startup.
+const CONTENTLESS_FTS = `
+  CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(folded, tokenize='trigram', content='', contentless_delete=1);
+  CREATE VIRTUAL TABLE IF NOT EXISTS short_fts USING fts5(tokens, tokenize='unicode61', content='', contentless_delete=1, detail=none);
+`;
+
+/** Creates missing tables (contentless FTS for a new database) and adds columns of later versions. */
+export function createChatSearchSchema(db) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS documents (
+      id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, ordinal INTEGER NOT NULL,
+      record_id TEXT NOT NULL, turn_id TEXT NOT NULL, text TEXT NOT NULL, folded TEXT NOT NULL,
+      UNIQUE(thread_id, ordinal)
+    );
+    ${CONTENTLESS_FTS}
+    CREATE TABLE IF NOT EXISTS threads (
+      thread_id TEXT PRIMARY KEY, inode INTEGER, file_path TEXT, source_size INTEGER,
+      source_updated INTEGER, last_ordinal INTEGER, last_record_id TEXT,
+      preview TEXT NOT NULL DEFAULT '', created_at REAL, updated_at REAL
+    );
+  `);
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    if (!db.prepare('PRAGMA table_info(threads)').all().some(column => column.name === 'source_generation')) {
+      db.exec('ALTER TABLE threads ADD COLUMN source_generation INTEGER NOT NULL DEFAULT 0');
+    }
+    db.exec('COMMIT');
+  } catch (error) { db.exec('ROLLBACK'); throw error; }
+}
+
+/** 'contentless' (current) or 'legacy' (FTS tables that keep a content copy). */
+export function ftsLayout(db) {
+  const tables = db.prepare("SELECT name, sql FROM sqlite_master WHERE type='table' AND name IN ('messages_fts','short_fts')").all();
+  const contentless = tables.length === 2 && tables.every(table => /content\s*=\s*(''|""|,|\))/i.test(table.sql) && /contentless_delete\s*=\s*1/i.test(table.sql));
+  return contentless ? 'contentless' : 'legacy';
+}
+
 export class ChatSearchStore {
   constructor(sourcePath, searchPath) {
     this.source = new DatabaseSync(sourcePath, { readOnly: true });
     this.source.exec('PRAGMA busy_timeout=1000; PRAGMA cache_size=-8192');
     this.db = new DatabaseSync(searchPath);
+    // auto_vacuum applies only to a new, empty file and must precede WAL; existing files keep their mode.
     this.db.exec(`
+      PRAGMA auto_vacuum=INCREMENTAL;
       PRAGMA journal_mode=WAL;
       PRAGMA busy_timeout=5000;
       PRAGMA synchronous=NORMAL;
       PRAGMA journal_size_limit=268435456;
       PRAGMA cache_size=-8192;
-      CREATE TABLE IF NOT EXISTS documents (
-        id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, ordinal INTEGER NOT NULL,
-        record_id TEXT NOT NULL, turn_id TEXT NOT NULL, text TEXT NOT NULL, folded TEXT NOT NULL,
-        UNIQUE(thread_id, ordinal)
-      );
-      CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(folded, tokenize='trigram');
-      CREATE VIRTUAL TABLE IF NOT EXISTS short_fts USING fts5(tokens, tokenize='unicode61');
-      CREATE TABLE IF NOT EXISTS threads (
-        thread_id TEXT PRIMARY KEY, inode INTEGER, file_path TEXT, source_size INTEGER,
-        source_updated INTEGER, last_ordinal INTEGER, last_record_id TEXT,
-        preview TEXT NOT NULL DEFAULT '', created_at REAL, updated_at REAL
-      );
     `);
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      if (!this.db.prepare('PRAGMA table_info(threads)').all().some(column => column.name === 'source_generation')) {
-        this.db.exec('ALTER TABLE threads ADD COLUMN source_generation INTEGER NOT NULL DEFAULT 0');
-      }
-      this.db.exec('COMMIT');
-    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+    createChatSearchSchema(this.db);
+    this.layout = ftsLayout(this.db);
+    this.clearStats = new Map();
     this.syncing = false;
     this.ready = false;
     this.error = null;
@@ -71,12 +115,50 @@ export class ChatSearchStore {
     );
   }
 
-  clearThread(threadId) {
-    for (const table of ['messages_fts', 'short_fts']) {
-      this.db.prepare(`DELETE FROM ${table} WHERE rowid IN (SELECT id FROM documents WHERE thread_id=?)`).run(threadId);
+  /** Drops a thread from the index (atomically: FTS rows, documents and its progress row) and counts why. */
+  clearThread(threadId, reason = 'unspecified') {
+    const own = !this.db.isTransaction;
+    if (own) this.db.exec('BEGIN');
+    try {
+      for (const table of ['messages_fts', 'short_fts']) {
+        this.db.prepare(`DELETE FROM ${table} WHERE rowid IN (SELECT id FROM documents WHERE thread_id=?)`).run(threadId);
+      }
+      const removed = Number(this.db.prepare('DELETE FROM documents WHERE thread_id=?').run(threadId).changes);
+      this.db.prepare('DELETE FROM threads WHERE thread_id=?').run(threadId);
+      if (own) this.db.exec('COMMIT');
+      const stats = this.clearStats.get(reason) ?? { threads: 0, documents: 0 };
+      stats.threads += 1;
+      stats.documents += removed;
+      this.clearStats.set(reason, stats);
+    } catch (error) {
+      if (own && this.db.isTransaction) this.db.exec('ROLLBACK');
+      throw error;
     }
-    this.db.prepare('DELETE FROM documents WHERE thread_id=?').run(threadId);
-    this.db.prepare('DELETE FROM threads WHERE thread_id=?').run(threadId);
+  }
+
+  /** One line for the periodic log: threads (and their documents) dropped since the last call, by reason. */
+  takeClearSummary() {
+    if (!this.clearStats.size) return null;
+    const parts = [...this.clearStats].map(([reason, { threads, documents }]) => `${reason}=${threads} threads/${documents} documents`);
+    this.clearStats.clear();
+    return `threads cleared for re-import: ${parts.join(', ')}`;
+  }
+
+  /** Why an already indexed thread must be re-imported from scratch, or null to continue from last_ordinal.
+   *  thread-events bumps index_generation whenever it rebuilds or rolls back a thread (including a replaced
+   *  file, a changed path and an in-place rewrite), so with that column the generation is authoritative: the
+   *  file's inode, path and updated_at may change without the indexed records changing (a compressed rollout's
+   *  cache copy, an index pass that found no new line), and treating those as rewrites re-imported unchanged
+   *  threads. Databases without the column fall back to the original heuristics. */
+  staleReason(previous, file, tail, hasGeneration) {
+    if (previous.source_generation !== (file.index_generation ?? 0)) return 'generation';
+    if (!hasGeneration) {
+      if (previous.inode !== file.inode || previous.file_path !== file.file_path) return 'file-replaced';
+      if (file.indexed_offset === previous.source_size && file.updated_at !== previous.source_updated) return 'rewritten';
+    }
+    if (file.indexed_offset < previous.source_size) return 'truncated';
+    if (previous.last_ordinal && tail?.record_id !== previous.last_record_id) return 'tail-changed';
+    return null;
   }
 
   async sync() {
@@ -100,7 +182,7 @@ export class ChatSearchStore {
       const indexed = new Map();
       for (const row of this.db.prepare('SELECT thread_id, source_updated, source_size, source_generation FROM threads').all()) {
         indexed.set(row.thread_id, row);
-        if (!present.has(row.thread_id)) this.clearThread(row.thread_id);
+        if (!present.has(row.thread_id)) this.clearThread(row.thread_id, 'removed');
       }
       let readFile = null; // prepared on first use: an all-unchanged pass never needs it
       for (const version of versions) {
@@ -117,12 +199,9 @@ export class ChatSearchStore {
         const tail = previous?.last_ordinal ? this.source.prepare(
           'SELECT record_id FROM thread_records WHERE thread_id=? AND ordinal=?'
         ).get(file.thread_id, previous.last_ordinal) : null;
-        if (previous && (previous.inode !== file.inode || previous.file_path !== file.file_path
-          || previous.source_generation !== (file.index_generation ?? 0)
-          || file.indexed_offset < previous.source_size
-          || (file.indexed_offset === previous.source_size && file.updated_at !== previous.source_updated)
-          || (previous.last_ordinal && tail?.record_id !== previous.last_record_id))) {
-          this.clearThread(file.thread_id);
+        const stale = previous ? this.staleReason(previous, file, tail, hasGeneration) : null;
+        if (stale) {
+          this.clearThread(file.thread_id, stale);
           previous = null;
         }
         let ordinal = previous?.last_ordinal ?? 0;
@@ -174,12 +253,7 @@ export class ChatSearchStore {
     if (!query || !owners.length) return { data: [], total: 0, nextOffset: null, pendingThreads: 0,
       indexing: !this.ready, generation: this.generation, indexError: this.error };
     const ids = JSON.stringify(owners.map(owner => owner.threadId));
-    const short = Array.from(query).length < 3;
-    const table = short ? 'short_fts' : 'messages_fts';
-    const chars = Array.from(query);
-    const expression = short ? (chars.length === 1 ? `u${chars[0].codePointAt(0).toString(16)}`
-      : `b${chars[0].codePointAt(0).toString(16)}x${chars[1].codePointAt(0).toString(16)}`)
-      : `"${query.replaceAll('"', '""')}"`;
+    const { table, expression } = matchExpression(query);
     const rows = this.db.prepare(`WITH hits AS (
       SELECT d.id, ROW_NUMBER() OVER(PARTITION BY d.thread_id ORDER BY d.ordinal DESC) AS rank,
         COUNT(*) OVER(PARTITION BY d.thread_id) AS hit_count
@@ -223,13 +297,7 @@ export class ChatSearchStore {
   searchThreadHits(threadId, rawQuery, limit = 1000) {
     const query = String(rawQuery).trim().toLowerCase();
     if (!query) return { data: [], total: 0, indexing: !this.ready };
-    const chars = Array.from(query);
-    const short = chars.length < 3;
-    const table = short ? 'short_fts' : 'messages_fts';
-    const expression = short ? (chars.length === 1
-      ? `u${chars[0].codePointAt(0).toString(16)}`
-      : `b${chars[0].codePointAt(0).toString(16)}x${chars[1].codePointAt(0).toString(16)}`)
-      : `"${query.replaceAll('"', '""')}"`;
+    const { table, expression } = matchExpression(query);
     const rows = this.db.prepare(`SELECT d.record_id, d.turn_id, d.ordinal,
       substr(d.text,max(1,instr(d.folded,?)-50),length(?)+160) AS snippet,
       COUNT(*) OVER() AS hit_count FROM ${table} f JOIN documents d ON d.id=f.rowid

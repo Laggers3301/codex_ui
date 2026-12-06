@@ -1,0 +1,55 @@
+/* Sidebar conversation rows. Rename/pin/delete only take room where they can be
+   hovered: with a mouse they float over the row end and the title fades under
+   them; on touch layouts the wrapper is display: contents and the buttons stay
+   the grid cells they always were. */
+.threadRowActions { display: contents; }
+
+@media (hover: hover) {
+  .threadList .v2WorkspaceThreads .threadRow {
+    --thread-actions-width: 78px;
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .threadList .v2WorkspaceThreads .threadRow:has(.threadDeleteButton.confirm) { --thread-actions-width: 100px; }
+  .threadList .v2WorkspaceThreads .threadRowActions {
+    position: absolute;
+    z-index: 2;
+    top: 50%;
+    right: 3px;
+    display: flex;
+    align-items: center;
+    gap: 1px;
+    opacity: 0;
+    pointer-events: none;
+    transform: translateY(-50%);
+    transition: opacity 120ms ease;
+  }
+  .threadList .v2WorkspaceThreads .threadRowActions > :is(.threadRenameButton, .threadDeleteButton) { opacity: 1; }
+  .threadList .v2WorkspaceThreads .threadRowActions > .threadDeleteButton {
+    width: 25px;
+    min-width: 25px;
+    height: 25px;
+    min-height: 25px;
+    padding: 0;
+    border-radius: 5px;
+  }
+  .threadList .v2WorkspaceThreads .threadRowActions > .threadDeleteButton.confirm {
+    width: auto;
+    padding: 0 8px;
+    white-space: nowrap;
+  }
+  .threadList .v2WorkspaceThreads .threadRowActions > .threadDeleteButton:disabled { opacity: 0.35; }
+  /* Keyboard focus (not a mouse click that leaves focus behind) and a pending
+     delete confirmation keep the actions visible after the pointer leaves. */
+  .threadList .v2WorkspaceThreads .threadRow:is(:hover, :has(:focus-visible), :has(.threadDeleteButton.confirm)) .threadRowActions {
+    opacity: 1;
+    pointer-events: auto;
+  }
+  .threadList .v2WorkspaceThreads .threadRow:is(:hover, :has(:focus-visible), :has(.threadDeleteButton.confirm)) .threadSelectButton {
+    -webkit-mask-image: linear-gradient(to left, transparent var(--thread-actions-width), #000 calc(var(--thread-actions-width) + 22px));
+    mask-image: linear-gradient(to left, transparent var(--thread-actions-width), #000 calc(var(--thread-actions-width) + 22px));
+  }
+}
+
+@media (hover: hover) and (prefers-reduced-motion: reduce) {
+  .threadList .v2WorkspaceThreads .threadRowActions { transition: none; }
+}

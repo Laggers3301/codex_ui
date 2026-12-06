@@ -1,0 +1,45 @@
+/* One-click "换号继续": the action is a solid button at the error, not an underlined link. */
+.accountSwitchBanner .turnRecoveryActions .accountSwitchPrimary {
+  min-height: 26px;
+  padding: 3px 10px;
+  border-radius: 7px;
+  background: rgba(255, 229, 224, .16);
+  font-weight: 600;
+  text-decoration: none;
+  cursor: pointer;
+  transition: background .2s ease, opacity .2s ease;
+}
+.accountSwitchBanner .turnRecoveryActions .accountSwitchPrimary:hover:not(:disabled) { background: rgba(255, 229, 224, .28); }
+.accountSwitchBanner .turnRecoveryActions .accountSwitchPrimary:disabled { opacity: .62; cursor: progress; }
+:root[data-theme="light"] .accountSwitchBanner .turnRecoveryActions .accountSwitchPrimary { background: #8a2923; color: #fff; }
+:root[data-theme="light"] .accountSwitchBanner .turnRecoveryActions .accountSwitchPrimary:hover:not(:disabled) { background: #73201b; }
+
+/* The receipt is information, not an error. */
+.errorBanner.accountSwitchReceipt {
+  border-color: var(--ui-divider);
+  background: rgba(38, 40, 38, .94);
+  color: var(--ui-content);
+  font-size: 13px;
+  line-height: 1.5;
+  animation: providerErrorBannerIn .28s cubic-bezier(.16, 1, .3, 1) both;
+}
+:root[data-theme="light"] .errorBanner.accountSwitchReceipt { border-color: rgba(28, 29, 28, .12); background: #f2f5f2; color: #1c1d1c; }
+.accountSwitchReceipt .turnRecoveryActions { display: flex; flex: 0 1 auto; flex-wrap: wrap; gap: 4px; margin: 0; }
+.accountSwitchReceipt .turnRecoveryActions button {
+  min-height: 24px;
+  border: 0;
+  padding: 2px 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-decoration: underline;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.accountSwitchReceipt .turnRecoveryActions button:disabled { opacity: .55; cursor: progress; }
+@media (max-width: 720px) {
+  .accountSwitchReceipt { display: grid; grid-template-columns: minmax(0, 1fr) 24px; gap: 5px 8px; }
+  .accountSwitchReceipt > .errorBannerMessage { grid-column: 1; grid-row: 1; }
+  .accountSwitchReceipt > .errorBannerDismiss { grid-column: 2; grid-row: 1; }
+  .accountSwitchReceipt > .turnRecoveryActions { grid-column: 1 / -1; grid-row: 2; justify-content: flex-start; }
+}

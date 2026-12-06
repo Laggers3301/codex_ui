@@ -1,6 +1,68 @@
 import { codexHasAllowance, codexHasCredits, codexRemainingPercent } from "../shared/codexAllowance";
 import type { CodexAccountPool, CodexAccountPoolAccount, Turn } from "./types";
 import type { TurnProgress } from "./turnProgress";
+import type { ProviderFailureNotice } from "./providerFailure";
+
+/** Why the conversation's account cannot take this turn while another pool account can. */
+export type AccountSwitchReason = "reauth" | "quota";
+
+/** One-click "换号继续" offered at the error itself (no dialog). */
+export interface AccountSwitchOffer {
+  threadId: string;
+  projectId: string;
+  reason: AccountSwitchReason;
+  message: string;
+  /** Prompt as submitted (with upload references) when the turn never started. */
+  prompt: string;
+  visiblePrompt: string;
+  /** The failed turn to leave out of the branch; null when turn/start was refused. */
+  failedTurnId: string | null;
+}
+
+/** Shown in the branch after a switch: where it came from, and how to go back. */
+export interface AccountSwitchReceipt {
+  sourceThreadId: string;
+  branchThreadId: string;
+  projectId: string;
+  sourceLabel: string | null;
+  targetLabel: string;
+  prompt: string;
+  resent: boolean;
+}
+
+/** Turn-start refusals from the pool (see accountPoolBridge assertAccountServesTurns). */
+export function accountSwitchReasonForAppError(error: unknown): AccountSwitchReason | null {
+  const code = error && typeof error === "object" ? (error as { code?: unknown }).code : null;
+  if (code === "account_reauth_required") return "reauth";
+  if (code === "account_quota_exhausted") return "quota";
+  return null;
+}
+
+/** A GPT turn that failed because its account is signed out or out of allowance. Other
+ * providers (Ark, ReClaude) are not pool accounts, so switching would not help. */
+export function accountSwitchReasonForFailure(notice: ProviderFailureNotice | null): AccountSwitchReason | null {
+  if (!notice || !/^gpt-/.test(notice.model)) return null;
+  if (notice.kind === "auth") return "reauth";
+  return notice.kind === "limit" && notice.limitType === "quota" ? "quota" : null;
+}
+
+/** A refused turn/start is shown by the one-click switch banner; the recovery notice for the
+ * same error (no interrupted turn, no retry job) would only repeat it. */
+export function withoutRefusedStart<T extends { interruption?: unknown; job?: unknown | null }>(state: T | undefined, offerActive: boolean): T | undefined {
+  return offerActive && state && !state.interruption && !state.job ? undefined : state;
+}
+
+const routingBlockedLabels: Record<string, string> = {
+  quota_logout: "额度用尽已下线",
+  paused: "已暂停分配",
+  plus: "Plus 已停用",
+  reauth: "需重新登录，不接新会话",
+  quota_exhausted: "额度已用尽，不接新会话"
+};
+
+export function routingBlockedLabel(account: Pick<CodexAccountPoolAccount, "routingBlockedReason">, fallback: string): string {
+  return (account.routingBlockedReason && routingBlockedLabels[account.routingBlockedReason]) || fallback;
+}
 
 /** What "换号继续" carries through the branch dialog. */
 export interface SwitchAccountContinuation {

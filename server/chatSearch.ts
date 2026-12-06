@@ -43,6 +43,7 @@ export function startChatSearch(): Worker {
   worker = instance;
   instance.on("message", (message) => {
     if (message.warning) { console.warn("Chat search index:", message.warning); return; }
+    if (message.info) { console.log("Chat search index:", message.info); return; }
     const entry = pending.get(message.id);
     if (!entry) return;
     pending.delete(message.id);

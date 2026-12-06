@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { X, RefreshCcw as RefreshCw, Link as ExternalLink } from "./PanelIcons";
 import "./FeishuOffice.css";
 import { useConfirmDialog } from "./ConfirmDialog";
+import { announceFeishuActivity } from "./threadEvents";
 
 type Status = { configured: boolean; connected: boolean; identity?: string; scopes: string; requestedScopes?: string; needsAuthorization?: boolean; needsAdditionalAuthorization?: boolean; capabilities?: string[]; pendingVerificationCapabilities?: string[]; unavailable: { name: string; reason: string }[] };
 type Proposal = { id: string; operation: string; args: Record<string, unknown>; summary: string; threadId: string; status: string; actor?: string };
@@ -92,7 +93,7 @@ export function FeishuOffice({ userId, threadId, inline = false, visible = true,
   }, [open, visible, inline, threadId]);
   const execute = async (fn: (signal: AbortSignal) => Promise<unknown>, refreshAfter = true) => {
     const c = new AbortController(); pending.current.add(c); setBusy(true); setError("");
-    try { await fn(c.signal); if (!c.signal.aborted && refreshAfter) await refresh(c.signal); } catch (e) { if (!c.signal.aborted) setError(e instanceof Error ? e.message : "操作失败"); }
+    try { await fn(c.signal); announceFeishuActivity(threadId); if (!c.signal.aborted && refreshAfter) await refresh(c.signal); } catch (e) { if (!c.signal.aborted) setError(e instanceof Error ? e.message : "操作失败"); }
     finally { pending.current.delete(c); if (!c.signal.aborted) setBusy(false); }
   };
   const confirmProposal = (proposal: Proposal, approved: boolean) => void execute(async signal => {

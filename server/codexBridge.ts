@@ -99,6 +99,29 @@ export function memoryPressureWindow(headroom: number | null, since: number | nu
   return { since: started, pause: now - started >= 30_000 };
 }
 
+/**
+ * Restart delay after an app-server exit: 1 s, 2 s, 4 s ... capped at 60 s.
+ * The sequence starts over once a process has stayed up for five minutes, so a
+ * crash loop (bad binary, lease conflict, broken credentials) backs off while an
+ * occasional crash still restarts quickly.
+ */
+export class RestartBackoff {
+  private attempts = 0;
+  private startedAt: number | null = null;
+  constructor(readonly baseMs = 1_000, readonly maxMs = 60_000, readonly stableMs = 5 * 60_000) {}
+  /** The process finished initializing. */
+  markReady(now = Date.now()): void { this.startedAt = now; }
+  /** Delay before the next restart, given that the process just exited. */
+  nextDelay(now = Date.now()): number {
+    if (this.startedAt !== null && now - this.startedAt >= this.stableMs) this.attempts = 0;
+    this.startedAt = null;
+    const delay = Math.min(this.maxMs, this.baseMs * 2 ** Math.min(this.attempts, 16));
+    this.attempts += 1;
+    return delay;
+  }
+  get consecutiveFailures(): number { return this.attempts; }
+}
+
 export class CodexBridge extends EventEmitter {
   private proc: ChildProcessWithoutNullStreams | null = null;
   private nextId = 1;
@@ -106,6 +129,11 @@ export class CodexBridge extends EventEmitter {
   private serverRequests = new Map<number | string, ServerRequestRecord>();
   private readyPromise: Promise<void> | null = null;
   private restarting = false;
+  private restartTimer: NodeJS.Timeout | null = null;
+  private readonly restartBackoff = new RestartBackoff();
+  /** Delay chosen for the most recent automatic restart (diagnostics/tests). */
+  lastRestartDelayMs: number | null = null;
+  private initialized = false;
   private stopped = false;
   private resourceMonitor: ReturnType<typeof setInterval> | null = null;
   private pressureReported = false;
@@ -122,16 +150,36 @@ export class CodexBridge extends EventEmitter {
     if (this.readyPromise) {
       return this.readyPromise;
     }
+    if (this.restartTimer) {
+      // In a crash loop, a request must not bypass the backoff by spawning
+      // another process; it fails fast until the scheduled restart. After a
+      // single crash the request may start the process right away, as before.
+      if (this.restartBackoff.consecutiveFailures > 1) {
+        return Promise.reject(new AppError("runtime_not_connected", "运行时连续异常退出，正在按退避间隔自动重启，请稍后重试。"));
+      }
+      clearTimeout(this.restartTimer);
+      this.restartTimer = null;
+      this.restarting = false;
+    }
 
     this.stopped = false;
     this.readyPromise = this.spawnServer();
     return this.readyPromise;
   }
 
+  /** The app-server process is running and has completed initialize. */
+  isReady(): boolean {
+    return this.initialized && this.proc !== null && !this.stopped;
+  }
+
   stop(): void {
     this.idleReclaimer.clear();this.unsubscribedThreads.clear();this.activeThreadIds.clear();
     if (this.resourceMonitor) clearInterval(this.resourceMonitor);
     this.resourceMonitor = null;
+    // A pending automatic restart must not revive a bridge that was stopped on purpose.
+    if (this.restartTimer) clearTimeout(this.restartTimer);
+    this.restartTimer = null;
+    this.restarting = false;
     this.stopped = true;
     this.proc?.kill();
     this.proc = null;
@@ -294,6 +342,7 @@ export class CodexBridge extends EventEmitter {
     });
 
     proc.on("exit", (code, signal) => {
+      if (this.proc === proc) this.initialized = false;
       this.idleReclaimer.clear();this.unsubscribedThreads.clear();this.activeThreadIds.clear();
       if (this.resourceMonitor) clearInterval(this.resourceMonitor);
       this.resourceMonitor = null;
@@ -321,6 +370,8 @@ export class CodexBridge extends EventEmitter {
       }
     });
     this.notify("initialized", {});
+    this.initialized = true;
+    this.restartBackoff.markReady();
     this.emit("status", { state: "ready" });
     if (this.launch.scope) {
       this.pressureReported = false;
@@ -344,12 +395,17 @@ export class CodexBridge extends EventEmitter {
       return;
     }
     this.restarting = true;
-    setTimeout(() => {
+    const delay = this.restartBackoff.nextDelay();
+    this.lastRestartDelayMs = delay;
+    if (delay > 1_000) console.warn("[runtime.restart.backoff]", JSON.stringify({ scope: this.launch.scope?.unitPrefix ?? null, delayMs: delay, consecutiveFailures: this.restartBackoff.consecutiveFailures }));
+    this.restartTimer = setTimeout(() => {
+      this.restartTimer = null;
       this.restarting = false;
+      if (this.stopped) return;
       void this.start().catch((error) => {
         this.emit("errorEvent", String(error instanceof Error ? error.message : error));
       });
-    }, 1_000);
+    }, delay);
   }
 
   private sendRequest(method: string, params?: unknown, timeoutMs = 120_000): Promise<unknown> {

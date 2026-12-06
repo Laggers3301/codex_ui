@@ -69,3 +69,19 @@ it('shows an honest application fallback without exposing the raw exception', as
     expect(node.textContent).toContain('test-error-id');
   } finally { await act(() => root.unmount()); }
 });
+it('keeps the page up when a panel or dialog breaks, offering retry and close', async () => {
+  const { node, root } = fixture(); let broken = true; const close = vi.fn();
+  function Diagnostics() { if (broken) throw new TypeError('rows.map is not a function'); return <p>panel ok</p>; }
+  try {
+    await act(() => root.render(<><nav>sidebar</nav><RenderBoundary scope="panel" variant="dialog" label="系统诊断" onClose={close}><Diagnostics /></RenderBoundary><textarea /></>));
+    expect(node.textContent).toContain('sidebar');expect(node.querySelector('textarea')).not.toBeNull();
+    expect(node.textContent).toContain('系统诊断出错');expect(node.textContent).not.toContain('rows.map');
+    expect(node.querySelector('[aria-modal="true"] .panelRenderFallback')).not.toBeNull();
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    expect(close).toHaveBeenCalledOnce();
+    broken = false;
+    await act(() => [...node.querySelectorAll('button')].find(button => button.textContent === '重试')!.click());
+    expect(node.textContent).toContain('panel ok');
+    expect(vi.mocked(reportClientError)).toHaveBeenCalledWith(expect.any(TypeError), 'panel', expect.any(String));
+  } finally { await act(() => root.unmount()); }
+});

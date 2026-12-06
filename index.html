@@ -280,6 +280,16 @@
         document.addEventListener("click", (event) => {
           if (!plusMenu.contains(event.target) && !event.target.closest(".v2ComposerPlus")) closePlusMenu();
         });
+        // Escape closes this menu instead of reaching the window-level "stop the running turn" shortcut.
+        document.addEventListener("keydown", (event) => {
+          if (event.key !== "Escape" || event.isComposing || event.keyCode === 229 || event.defaultPrevented) return;
+          if (plusMenu.hidden || plusMenu.classList.contains("uiClosing")) return;
+          event.preventDefault();
+          event.stopPropagation();
+          closePlusMenu();
+          const anchor = document.querySelector(".v2ComposerPlus");
+          if (anchor && !matchMedia("(max-width:720px)").matches) anchor.focus();
+        }, true);
       })();
     </script>
   </body>

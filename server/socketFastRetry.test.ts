@@ -9,7 +9,7 @@ import WebSocket from "ws";
 vi.mock("./webPush.js", async importOriginal => ({ ...await importOriginal<typeof import("./webPush.js")>(), sendUserPush: vi.fn(async () => undefined) }));
 
 import { createSessionCookie } from "./auth.js";
-import { FAST_RETRY_CONTINUATION, type CapacityFastRetryOptions } from "./capacityFastRetry.js";
+import { FAST_RETRY_CONTINUATION, stallContinuationText, type CapacityFastRetryOptions } from "./capacityFastRetry.js";
 import type { CodexBridge } from "./codexBridge.js";
 import { ProjectStore } from "./db.js";
 import { diagnostics } from "./diagnosticsRecorder.js";
@@ -160,5 +160,54 @@ describe("socket capacity fast retry", () => {
       expect(h.bridge.count("turn/interrupt")).toBe(0);
       expect(h.bridge.count("turn/start")).toBe(1);
     } finally { await h.close(); }
+  }, 15_000);
+});
+
+describe("socket stall continuation", () => {
+  it("continues a turn the watchdog found silent instead of stopping it and asking for “继续”", async () => {
+    vi.stubEnv("TURN_AUTO_INTERRUPT_MS", "1000");
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
+    const h = await setup({});
+    try {
+      vi.advanceTimersByTime(16_000); // one watchdog tick with turn-1 silent past the limit
+      await vi.waitFor(() => expect(h.bridge.count("turn/start")).toBe(2));
+      const banner = progressFor(h.page.messages, "turn-1").find(data => data.stallContinue);
+      expect(banner).toMatchObject({ state: "upstream_retry", stallContinue: { attempt: 1, maxAttempts: 2 } });
+      expect(banner.fastRetry).toBeUndefined();
+      expect(banner.message).toContain("号池已自动中断并在当前会话继续（第 1/2 次）");
+      const continuation = h.bridge.parameters.filter(row => row.method === "turn/start")[1].params;
+      expect(continuation.input[0].text).toMatch(/^<codex_internal_retry>[\s\S]*没有任何进展[\s\S]*<\/codex_internal_retry>$/);
+      expect(JSON.stringify(continuation)).not.toContain(ORIGINAL);
+      await vi.waitFor(() => expect(progressFor(h.page.messages, "turn-2")).toContainEqual(expect.objectContaining({ stallContinue: { attempt: 1, maxAttempts: 2 } })));
+      // Not a stop: no recovery card, no auto-interrupt alert or push.
+      expect(h.store.getTurnRecoveryState("thread-a")?.interruption).toBeUndefined();
+      expect(h.store.getTurnRecoveryState("thread-a")?.error ?? null).toBeNull();
+      expect(diagnostics.recentAutoInterrupts()).toEqual([]);
+      expect(vi.mocked(sendUserPush).mock.calls.filter(call => call[2].type === "failed")).toEqual([]);
+      expect(diagnostics.recentFastRetries()).toEqual([]);
+    } finally { vi.useRealTimers(); vi.unstubAllEnvs(); await h.close(); }
+  }, 15_000);
+
+  it("runs “中断并继续” for the owner only after a real silence", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
+    const h = await setup({});
+    try {
+      h.page.send({ type: "turn.stall.continue", requestId: "early", threadId: "thread-a", turnId: "turn-1" });
+      await vi.waitFor(() => expect(h.page.messages.find(message => message.requestId === "early")).toBeTruthy());
+      expect(h.page.messages.find(message => message.requestId === "early")).toMatchObject({ ok: false });
+      expect(h.bridge.count("turn/interrupt")).toBe(0);
+
+      h.page.send({ type: "turn.stall.continue", requestId: "stranger", threadId: "thread-b", turnId: "turn-1" });
+      await vi.waitFor(() => expect(h.page.messages.find(message => message.requestId === "stranger")).toMatchObject({ ok: false }));
+
+      vi.setSystemTime(Date.now() + 150_000); // moves the clock without firing the socket heartbeat
+      h.page.send({ type: "turn.stall.continue", requestId: "press", threadId: "thread-a", turnId: "turn-1" });
+      await vi.waitFor(() => expect(h.page.messages.find(message => message.requestId === "press")).toMatchObject({ ok: true }));
+      await vi.waitFor(() => expect(h.bridge.count("turn/start")).toBe(2));
+      const continuation = h.bridge.parameters.filter(row => row.method === "turn/start")[1].params;
+      expect(continuation.input[0].text).toBe(stallContinuationText(150_000, "user"));
+      expect(h.store.getTurnRecoveryState("thread-a")?.stopRequestedTurnId).toBeUndefined();
+      expect(vi.mocked(sendUserPush).mock.calls.filter(call => call[2].type === "failed")).toEqual([]);
+    } finally { vi.useRealTimers(); await h.close(); }
   }, 15_000);
 });

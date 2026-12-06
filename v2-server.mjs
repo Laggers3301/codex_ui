@@ -47,7 +47,8 @@ function hasSessionCookie(request) {
 
 function isPublicPath(requestUrl) {
   const pathname = new URL(requestUrl ?? "/", "http://localhost").pathname;
-  return pathname === "/login" || pathname === "/api/auth/login";
+  // /healthz is the backend's unauthenticated health probe (200 "ok" / 503, no details).
+  return pathname === "/login" || pathname === "/api/auth/login" || pathname === "/healthz";
 }
 
 function requireAuthorization(request, response) {

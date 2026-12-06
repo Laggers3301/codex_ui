@@ -1,4 +1,12 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
+import { feishuActivityEvent, onThreadEvent } from "./threadEvents";
+
+/** Safety read while nothing signals a change (another device, a missed event). */
+export const feishuAttentionIdleMs = 15 * 60_000;
+/** Feishu tool events come in bursts (start, output, completion): read once they settle. */
+export const feishuActivitySettleMs = 1_500;
+/** Coming back to the tab reads again at most this often. */
+const wakeMinGapMs = 30_000;
 
 export function needsFeishuAuthorization(item: unknown): boolean {
   if (!item || typeof item !== "object") return false;
@@ -11,20 +19,25 @@ export function needsFeishuAuthorization(item: unknown): boolean {
     || /needsAuthorization(?:\\?"\s*:\s*)true/.test(text);
 }
 
-/** Small authenticated local query; never contacts Feishu or executes a write. */
-export function useFeishuAttention(userId: string, threadId: string | undefined, onOpen: () => void, turnActive = false) {
+/**
+ * Small authenticated local query; never contacts Feishu or executes a write.
+ * Proposals only appear when a Feishu tool runs, so the page reads them when the thread
+ * opens, shortly after a Feishu tool event or a handled proposal (threadEvents.ts), when the
+ * tab becomes visible again, and otherwise every 15 minutes. It used to read every 5 s while
+ * any turn ran and every minute otherwise, although Feishu was used a handful of times.
+ */
+export function useFeishuAttention(userId: string, threadId: string | undefined, onOpen: () => void) {
   const [count, setCount] = useState(0);
-  const turnActiveRef = useRef(turnActive);
-  turnActiveRef.current = turnActive;
-  const kickRef = useRef<() => void>(() => {});
   useEffect(() => {
     setCount(0);
     if (!threadId) return;
-    let disposed = false, timer: ReturnType<typeof setTimeout> | undefined, inFlight = false;
+    let disposed = false, inFlight = false, again = false, lastReadAt = 0;
+    let settle: ReturnType<typeof setTimeout> | undefined;
     const controller = new AbortController(), seen = new Set<string>();
-    const refresh = async () => {
-      if (disposed || inFlight || document.hidden) return;
-      inFlight = true;
+    const refresh = async (): Promise<void> => {
+      if (disposed || document.hidden) return;
+      if (inFlight) { again = true; return; }
+      inFlight = true; lastReadAt = Date.now();
       try {
         const response = await fetch("/api/feishu/proposals", { credentials: "same-origin", cache: "no-store", signal: controller.signal });
         if (!response.ok) return;
@@ -36,21 +49,21 @@ export function useFeishuAttention(userId: string, threadId: string | undefined,
         for (const proposal of fresh) seen.add(proposal.id);
         if (fresh.length) onOpen();
       } catch { /* A temporary disconnect must not interrupt the conversation. */ }
-      finally { inFlight = false; }
+      finally {
+        inFlight = false;
+        if (again && !disposed) { again = false; void refresh(); }
+      }
     };
-    // Proposals are created by Feishu tool calls inside a running turn: poll fast only then.
-    const poll = async () => {
-      await refresh();
-      if (disposed) return;
-      clearTimeout(timer);
-      timer = setTimeout(poll, turnActiveRef.current ? 5000 : 60_000);
+    const activity = () => { clearTimeout(settle); settle = setTimeout(() => void refresh(), feishuActivitySettleMs); };
+    const wake = () => { if (Date.now() - lastReadAt >= wakeMinGapMs) void refresh(); };
+    void refresh();
+    const timer = setInterval(() => void refresh(), feishuAttentionIdleMs);
+    window.addEventListener("focus", wake); document.addEventListener("visibilitychange", wake);
+    const stopActivity = onThreadEvent(feishuActivityEvent, threadId, activity);
+    return () => {
+      disposed = true; controller.abort(); clearInterval(timer); clearTimeout(settle); stopActivity();
+      window.removeEventListener("focus", wake); document.removeEventListener("visibilitychange", wake);
     };
-    kickRef.current = () => { if (!disposed) { clearTimeout(timer); void poll(); } };
-    const activate = () => void refresh();
-    void poll(); window.addEventListener("focus", activate); document.addEventListener("visibilitychange", activate);
-    return () => { disposed = true; controller.abort(); clearTimeout(timer); window.removeEventListener("focus", activate); document.removeEventListener("visibilitychange", activate); };
   }, [userId, threadId, onOpen]);
-  // A turn starting or ending switches cadence and checks once right away.
-  useEffect(() => { kickRef.current(); }, [turnActive]);
   return count;
 }

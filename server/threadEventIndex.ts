@@ -5,7 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { serverConfig } from "./config.js";
 import { isInternalUserMessageText } from "./internalUserMessage.js";
 import { readThreadFromJsonl, readThreadSummaryFromJsonl } from "./threadFallback.js";
-import {rolloutLogicalStat, rolloutStat,openReadableRollout} from './rolloutStorage.js';
+import {rolloutLogicalStat, openReadableRollout} from './rolloutStorage.js';
 import { HistoryReadScheduler } from './historyReadScheduler.js';
 
 type JsonRecord = Record<string, unknown>;
@@ -49,8 +49,11 @@ const indexPath = process.env.CODEX_THREAD_INDEX_DB
   ?? path.join(serverConfig.dataDir, "thread-events.sqlite");
 await fs.mkdir(path.dirname(indexPath), { recursive: true });
 const db = new DatabaseSync(indexPath);
+// auto_vacuum only takes effect on a database that has no tables yet, and must precede
+// journal_mode=WAL to do so. Existing files keep their mode (see reclaimIndexSpace below).
 db.exec(`
   PRAGMA busy_timeout = 5000;
+  PRAGMA auto_vacuum = INCREMENTAL;
   PRAGMA journal_mode = WAL;
   PRAGMA synchronous = NORMAL;
   PRAGMA journal_size_limit = 268435456;
@@ -105,6 +108,82 @@ try {
 
 const updateLocks = new Map<string, Promise<void>>();
 let writeQueue: Promise<void> = Promise.resolve();
+let activeIndexWrites = 0;
+
+// Space reclaim. Rebuilding a large thread (or the whole index) frees gigabytes that an
+// auto_vacuum=NONE file never returns: the production index kept 15 GB of free pages in 26 GB.
+// A database created as auto_vacuum=INCREMENTAL (new files, and the offline compaction in
+// scripts/compact-thread-events.mjs) is shrunk here in small batches, only while no index
+// write is queued or running, at most one round per hour. NONE databases are left alone.
+const RECLAIM_MIN_FREE_BYTES = 256 * 1024 * 1024;
+const RECLAIM_BATCH_PAGES = 4096;
+const RECLAIM_MAX_BATCHES = 64;
+const RECLAIM_PAUSE_MS = 250;
+const RECLAIM_ROUND_INTERVAL_MS = 60 * 60 * 1000;
+const RECLAIM_CHECK_INTERVAL_MS = 5 * 60 * 1000;
+let lastReclaimRound = 0;
+let reclaimRunning = false;
+
+function indexIdle(): boolean {
+  return updateLocks.size === 0 && activeIndexWrites === 0;
+}
+
+function pragmaNumber(name: string): number {
+  return Number(Object.values(db.prepare(`PRAGMA ${name}`).get() as Record<string, unknown>)[0] ?? 0);
+}
+
+export interface IndexReclaimResult { batches: number; freedPages: number; freePagesLeft: number; stoppedForWrites: boolean }
+
+export async function reclaimIndexSpace(options: {
+  force?: boolean; minFreeBytes?: number; batchPages?: number; maxBatches?: number; pauseMs?: number;
+  log?: (message: string) => void;
+} = {}): Promise<IndexReclaimResult | null> {
+  const now = Date.now();
+  if (reclaimRunning || !indexIdle()) return null;
+  if (!options.force && now - lastReclaimRound < RECLAIM_ROUND_INTERVAL_MS) return null;
+  if (pragmaNumber("auto_vacuum") !== 2) return null; // 2 = INCREMENTAL
+  const pageSize = pragmaNumber("page_size");
+  const minFreeBytes = options.minFreeBytes ?? RECLAIM_MIN_FREE_BYTES;
+  if (pragmaNumber("freelist_count") * pageSize <= minFreeBytes) return null;
+  const batchPages = Math.max(1, Math.floor(options.batchPages ?? RECLAIM_BATCH_PAGES));
+  const maxBatches = options.maxBatches ?? RECLAIM_MAX_BATCHES;
+  const pauseMs = options.pauseMs ?? RECLAIM_PAUSE_MS;
+  const log = options.log ?? ((message: string) => console.log(message));
+  lastReclaimRound = now;
+  reclaimRunning = true;
+  const result: IndexReclaimResult = { batches: 0, freedPages: 0, freePagesLeft: pragmaNumber("freelist_count"), stoppedForWrites: false };
+  try {
+    while (result.batches < maxBatches && result.freePagesLeft > 0) {
+      // Through the writer queue, so a batch never interleaves with an index transaction.
+      const batch = writeQueue.then(() => {
+        if (!indexIdle()) return null;
+        const before = pragmaNumber("freelist_count");
+        const started = performance.now();
+        db.exec(`PRAGMA incremental_vacuum(${batchPages})`);
+        return { before, after: pragmaNumber("freelist_count"), ms: performance.now() - started };
+      });
+      writeQueue = batch.then(() => undefined, () => undefined);
+      const done = await batch;
+      if (!done) { result.stoppedForWrites = true; break; }
+      result.batches += 1;
+      result.freedPages += done.before - done.after;
+      result.freePagesLeft = done.after;
+      log(`[thread-index] incremental_vacuum batch ${result.batches}: ${done.before - done.after} pages in ${done.ms.toFixed(0)} ms, ${done.after} free pages left`);
+      if (done.before === done.after) break;
+      await new Promise<void>(resolve => setTimeout(resolve, pauseMs));
+      if (!indexIdle()) { result.stoppedForWrites = true; break; }
+    }
+  } finally {
+    reclaimRunning = false;
+  }
+  log(`[thread-index] space reclaim round: ${result.batches} batches, ${(result.freedPages * pageSize / 1048576).toFixed(0)} MiB returned, ${result.freePagesLeft} free pages left${result.stoppedForWrites ? " (paused for index writes)" : ""}`);
+  return result;
+}
+
+const reclaimTimer = setInterval(() => {
+  void reclaimIndexSpace().catch(error => console.warn("[thread-index] space reclaim failed:", error instanceof Error ? error.message : error));
+}, RECLAIM_CHECK_INTERVAL_MS);
+reclaimTimer.unref();
 
 function asRecord(value: unknown): JsonRecord {
   return value && typeof value === "object" && !Array.isArray(value) ? value as JsonRecord : {};
@@ -146,6 +225,10 @@ function turnIdFromPayload(payload: JsonRecord, fallback: string | null): string
   return typeof metadata.turn_id === "string" && metadata.turn_id ? metadata.turn_id : fallback;
 }
 
+// search_text is read back only for user and agent messages (chat-search imports
+// kind IN ('user','agent'); page and item reads never select it). Tool calls, tool output,
+// reasoning and images store an empty string: their text was ~64% of a 26 GB index that
+// nothing queried. Which records exist (and so paging) is unchanged.
 function recordDescriptor(payload: JsonRecord): { kind: string; recordId: string | null; callId: string | null; searchText: string } | null {
   const type = typeof payload.type === "string" ? payload.type : "";
   if (type === "message") {
@@ -160,9 +243,11 @@ function recordDescriptor(payload: JsonRecord): { kind: string; recordId: string
     };
   }
   if (type === "reasoning") {
+    // Unchanged record-selection rule (note: map passes the index as maxChars, so this is
+    // non-empty only from the second summary entry on). Changing it would change paging.
     const text = Array.isArray(payload.summary) ? payload.summary.map(boundedText).join("\n") : "";
     if (!text.trim()) return null;
-    return { kind: "reasoning", recordId: typeof payload.id === "string" ? payload.id : null, callId: null, searchText: text };
+    return { kind: "reasoning", recordId: typeof payload.id === "string" ? payload.id : null, callId: null, searchText: "" };
   }
   const isToolCall = type === "function_call" || type === "custom_tool_call" || type === "tool_call"
     || ((typeof payload.name === "string" || typeof payload.tool === "string") && ("arguments" in payload || "input" in payload || "params" in payload));
@@ -173,17 +258,12 @@ function recordDescriptor(payload: JsonRecord): { kind: string; recordId: string
       : typeof payload.tool_call_id === "string"
         ? payload.tool_call_id
         : recordId;
-    return {
-      kind: "tool",
-      recordId,
-      callId,
-      searchText: [boundedText(payload.name ?? payload.tool, 1024), boundedText(payload.arguments ?? payload.input ?? payload.params, 8 * 1024)].filter(Boolean).join("\n")
-    };
+    return { kind: "tool", recordId, callId, searchText: "" };
   }
   return null;
 }
 
-function toolOutputDescriptor(payload: JsonRecord): { callId: string; searchText: string } | null {
+function toolOutputDescriptor(payload: JsonRecord): { callId: string } | null {
   const type = typeof payload.type === "string" ? payload.type : "";
   const isOutput = type === "function_call_output" || type === "custom_tool_call_output" || type === "tool_call_output"
     || (("output" in payload || "result" in payload) && ("call_id" in payload || "tool_call_id" in payload));
@@ -193,10 +273,27 @@ function toolOutputDescriptor(payload: JsonRecord): { callId: string; searchText
     : typeof payload.tool_call_id === "string"
       ? payload.tool_call_id
       : "";
-  return callId ? { callId, searchText: boundedText(payload.output ?? payload.result ?? payload.content, 4 * 1024) } : null;
+  return callId ? { callId } : null;
 }
 
-// metadata_line is the raw session_meta record (~19 KB for typical threads). Only the
+// session_meta carries the model's full base_instructions (~21 KB of a ~21 KB line). The index
+// keeps the record only for chat-search (payload.timestamp), so the prompt is dropped and every
+// other field kept. Also keeps thread_files rows within one page: readers of index_generation
+// (stored after metadata_line) no longer walk an overflow chain per row.
+export function compactSessionMetaLine(line: string): string {
+  if (!line.includes('"base_instructions"')) return line;
+  try {
+    const record = JSON.parse(line) as JsonRecord;
+    const payload = asRecord(record.payload);
+    if (!("base_instructions" in payload)) return line;
+    const { base_instructions: _omitted, ...rest } = payload;
+    return JSON.stringify({ ...record, payload: rest });
+  } catch {
+    return line;
+  }
+}
+
+// metadata_line is the session_meta record (rows written before compactSessionMetaLine: ~21 KB). Only the
 // incremental writer needs it; the warm-up scan and page reads just compare versions, and
 // materialising it for every thread on every pass was a steady stream of garbage.
 function fileState(threadId: string, options: { metadata?: boolean } = {}): FileState | null {
@@ -254,23 +351,53 @@ async function indexedRecordBoundaryMatches(filePath: string, threadId: string):
   }
 }
 
+// A compressed rollout (<path>.zst, read through a private decompression cache) has no stable
+// inode or exact mtime: each cache refill is a new file, stamped with the archive's mtime at
+// microsecond precision or worse (production drift: 1.5-4.9 us). Treating either as a rewrite
+// rebuilt the whole thread on every cache miss: 1 GB archives were reindexed thousands of times
+// (index_generation up to 5870) and every rebuild made chat-search delete and reimport the
+// thread (~25 M deleted documents). For an archive, identity is path + logical size + mtime to
+// the millisecond, never the inode; the record-boundary check still guards appends.
+const COMPRESSED_MTIME_TOLERANCE_MS = 1;
+interface RolloutVersion { ino: number; size: number; mtimeMs: number; compressed: boolean }
+
+async function rolloutVersion(filePath: string): Promise<RolloutVersion> {
+  const plain = await fs.stat(filePath).catch((error: NodeJS.ErrnoException) => {
+    if (error?.code === "ENOENT") return null;
+    throw error;
+  });
+  if (plain) return { ino: Number(plain.ino), size: plain.size, mtimeMs: plain.mtimeMs, compressed: false };
+  // Reads only the zstd frame header (logical size); decompresses only if the header lacks it.
+  const logical = await rolloutLogicalStat(filePath);
+  return { ino: Number(logical.ino), size: logical.size, mtimeMs: logical.mtimeMs, compressed: true };
+}
+
+function sameMtime(a: number, b: number, compressed: boolean): boolean {
+  return compressed ? Math.abs(a - b) <= COMPRESSED_MTIME_TOLERANCE_MS : a === b;
+}
+
+function sameRolloutFile(state: FileState, filePath: string, version: RolloutVersion): boolean {
+  return state.filePath === filePath && (version.compressed || state.inode === version.ino);
+}
+
 async function updateThreadIndex(filePath: string, threadId: string): Promise<void> {
-  const stat = await rolloutStat(filePath);
+  const stat = await rolloutVersion(filePath);
   let state = fileState(threadId);
+  // Unchanged: return before the boundary probe, which would decompress a whole archive.
+  if (state && sameRolloutFile(state, filePath, stat) && state.size === stat.size
+    && sameMtime(stat.mtimeMs, state.mtimeMs, stat.compressed) && stat.size >= state.indexedOffset) return;
   const boundaryMatches = !state || await indexedRecordBoundaryMatches(filePath, threadId);
   const mustReset = Boolean(state && (
-    state.filePath !== filePath
-    || state.inode !== Number(stat.ino)
+    !sameRolloutFile(state, filePath, stat)
     || stat.size < state.indexedOffset
-    || (stat.size === state.size && stat.mtimeMs !== state.mtimeMs)
+    || (stat.size === state.size && !sameMtime(stat.mtimeMs, state.mtimeMs, stat.compressed))
     || !boundaryMatches
   ));
   let generation = (state?.generation ?? 0) + (mustReset ? 1 : 0);
   if (mustReset) state = null;
-  if (state && state.size === stat.size && state.mtimeMs === stat.mtimeMs) return;
 
   let currentTurnId = state?.currentTurnId ?? null;
-  let metadataLine = state?.metadataLine ?? null;
+  let metadataLine = state?.metadataLine ? compactSessionMetaLine(state.metadataLine) : null;
   let ordinal = mustReset ? 1 : nextOrdinal(threadId);
   let lineStart = state?.indexedOffset ?? 0;
   let operations: Array<() => void> = [];
@@ -294,7 +421,7 @@ async function updateThreadIndex(filePath: string, threadId: string): Promise<vo
       `).run(
         threadId,
         filePath,
-        Number(stat.ino),
+        stat.ino,
         complete ? stat.size : indexedOffset,
         stat.mtimeMs,
         indexedOffset,
@@ -323,7 +450,7 @@ async function updateThreadIndex(filePath: string, threadId: string): Promise<vo
         try { record = asRecord(JSON.parse(line)); } catch { record = null; }
         if (record) {
           const payload = asRecord(record.payload);
-          if (record.type === "session_meta") metadataLine = line;
+          if (record.type === "session_meta") metadataLine = compactSessionMetaLine(line);
           if (record.type === "turn_context" && typeof payload.turn_id === "string") {
             currentTurnId = payload.turn_id;
             const turnId = currentTurnId;
@@ -370,12 +497,11 @@ async function updateThreadIndex(filePath: string, threadId: string): Promise<vo
               const recordId = `jsonl-${lineStart}`;
               const turnId = currentTurnId;
               const startOffset = lineStart;
-              const searchText = [boundedText(payload.revised_prompt), boundedText(payload.saved_path)].filter(Boolean).join("\n");
               operations.push(() => {
                 const result = db.prepare(`
                   INSERT OR IGNORE INTO thread_records(thread_id, ordinal, record_id, turn_id, kind, call_id, start_offset, end_offset, search_text)
-                  VALUES (?, ?, ?, ?, 'image', NULL, ?, ?, ?)
-                `).run(threadId, ordinal, recordId, turnId, startOffset, lineEnd, searchText);
+                  VALUES (?, ?, ?, ?, 'image', NULL, ?, ?, '')
+                `).run(threadId, ordinal, recordId, turnId, startOffset, lineEnd);
                 if (Number(result.changes) > 0) ordinal += 1;
               });
             }
@@ -387,20 +513,20 @@ async function updateThreadIndex(filePath: string, threadId: string): Promise<vo
               if (output) {
                 const startOffset = lineStart;
                 operations.push(() => {
+                  // The output extends its call's record (offsets only; its text is not indexed).
                   const matching = db.prepare(`
-                    SELECT rowid, record_id, search_text FROM thread_records
+                    SELECT rowid FROM thread_records
                     WHERE thread_id = ? AND call_id = ? ORDER BY +ordinal DESC LIMIT 1
-                  `).get(threadId, output.callId) as { rowid?: number; record_id?: string; search_text?: string } | undefined;
+                  `).get(threadId, output.callId) as { rowid?: number } | undefined;
                   if (matching?.rowid) {
-                    const searchText = [matching.search_text ?? "", output.searchText].filter(Boolean).join("\n").slice(0, 12 * 1024);
-                    db.prepare("UPDATE thread_records SET end_offset = ?, search_text = ? WHERE rowid = ?")
-                      .run(lineEnd, searchText, matching.rowid);
+                    db.prepare("UPDATE thread_records SET end_offset = ? WHERE rowid = ?")
+                      .run(lineEnd, matching.rowid);
                   } else {
                     const recordId = `${output.callId}-output-${startOffset}`;
                     const result = db.prepare(`
                       INSERT OR IGNORE INTO thread_records(thread_id, ordinal, record_id, turn_id, kind, call_id, start_offset, end_offset, search_text)
-                      VALUES (?, ?, ?, ?, 'tool-output', ?, ?, ?, ?)
-                    `).run(threadId, ordinal, recordId, turnId, output.callId, startOffset, lineEnd, output.searchText);
+                      VALUES (?, ?, ?, ?, 'tool-output', ?, ?, ?, '')
+                    `).run(threadId, ordinal, recordId, turnId, output.callId, startOffset, lineEnd);
                     if (Number(result.changes) > 0) ordinal += 1;
                   }
                 });
@@ -436,21 +562,16 @@ export function warmThreadIndex(filePath: string, threadId: string): Promise<voi
     // large conversation must not delay a cursor jump into an indexed file.
     const state = fileState(threadId, { metadata: false });
     if (state) {
-      // Native lossless compression changes physical inode, not logical bytes.
-      // Do not inflate the entire cold corpus during background index scans.
-      if (!await fs.stat(filePath).catch(()=>null)) {
-        const logical=await rolloutLogicalStat(filePath);
-        // fs.utimes stores the decompressed cache timestamp at microsecond
-        // precision; stat of the immutable archive can retain sub-microseconds.
-        // Exact float equality missed by 0.000488ms in production, causing a
-        // full index rebuild every time an LRU-evicted cache file got a new ino.
-        if(state.filePath===filePath&&state.size===logical.size&&state.indexedOffset===logical.size&&Math.abs(state.mtimeMs-logical.mtimeMs)<=0.001) return;
-      }
-      const stat = await rolloutStat(filePath);
-      if (state.filePath === filePath && state.inode === Number(stat.ino)
-        && state.size === stat.size && state.indexedOffset === stat.size && state.mtimeMs === stat.mtimeMs) return;
+      // Native lossless compression changes physical inode, not logical bytes. An archive is
+      // checked from its zstd header only, so the cold corpus is never inflated just to compare.
+      const version = await rolloutVersion(filePath);
+      if (sameRolloutFile(state, filePath, version) && state.size === version.size
+        && state.indexedOffset === version.size && sameMtime(state.mtimeMs, version.mtimeMs, version.compressed)) return;
     }
-    const write = writeQueue.then(() => updateThreadIndex(filePath, threadId));
+    const write = writeQueue.then(async () => {
+      activeIndexWrites += 1;
+      try { await updateThreadIndex(filePath, threadId); } finally { activeIndexWrites -= 1; }
+    });
     writeQueue = write.catch(() => undefined);
     await write;
   })();

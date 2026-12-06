@@ -1,0 +1,101 @@
+/* Desktop shell affordances: the conversation being opened, shortcut help, window-wide file drop. */
+
+.threadOpeningLabel { margin-left: 10px; color: var(--ui-content-muted, inherit); font-size: 13px; }
+
+.threadOpenFailure {
+  position: absolute;
+  inset: 0 0 calc(var(--composer-height, 94px) + 18px);
+  z-index: 7;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 12px;
+  padding: 24px;
+  text-align: center;
+}
+.threadOpenFailure p { display: grid; gap: 4px; max-width: 460px; margin: 0; }
+.threadOpenFailure p span { color: var(--ui-content-muted, inherit); font-size: 13px; overflow-wrap: anywhere; }
+.threadOpenFailure button {
+  min-width: 88px;
+  min-height: 32px;
+  padding: 0 16px;
+  border: 1px solid var(--ui-glass-divider, rgba(127, 127, 127, .3));
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.threadOpenFailure button:hover { background: var(--ui-hover, rgba(127, 127, 127, .12)); }
+
+.leaderboardDialog.shortcutHelpDialog {
+  grid-template-rows: auto minmax(0, 1fr);
+  width: min(92vw, 520px);
+  min-height: 0;
+}
+.shortcutHelpList {
+  display: grid;
+  margin: 0;
+  padding: 8px 18px 16px;
+  overflow: auto;
+}
+.shortcutHelpList > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-height: 38px;
+  border-bottom: 1px solid var(--ui-glass-divider, rgba(127, 127, 127, .16));
+}
+.shortcutHelpList > div:last-child { border-bottom: 0; }
+.shortcutHelpList dt { font-size: 13px; }
+.shortcutHelpList dd { display: flex; gap: 4px; margin: 0; color: var(--ui-content-muted, inherit); font-size: 12px; text-align: right; }
+.shortcutHelpList kbd {
+  min-width: 22px;
+  padding: 2px 6px;
+  border: 1px solid var(--ui-glass-divider, rgba(127, 127, 127, .3));
+  border-radius: 6px;
+  font: inherit;
+  font-size: 12px;
+  text-align: center;
+  color: inherit;
+}
+
+.topbar .controls .threadSearchToggle {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 29px;
+  height: 29px;
+  padding: 0;
+  border-radius: 8px;
+  color: var(--ui-content-muted);
+  cursor: pointer;
+}
+.topbar .controls .threadSearchToggle[aria-pressed="true"],
+.topbar .controls .threadSearchToggle:hover { color: var(--ui-content); }
+
+.appFileDropOverlay {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+  background: rgba(10, 12, 11, .38);
+  box-shadow: inset 0 0 0 3px rgba(130, 190, 160, .7);
+  animation: appFileDropIn .14s ease-out both;
+}
+.appFileDropCard {
+  display: grid;
+  justify-items: center;
+  gap: 6px;
+  padding: 20px 28px;
+  border-radius: 16px;
+  background: var(--panel-strong, #202120);
+  color: var(--ui-content, #e1e3de);
+  box-shadow: 0 18px 54px rgba(0, 0, 0, .3);
+}
+.appFileDropCard span { color: var(--ui-content-muted, inherit); font-size: 12px; }
+:root[data-theme="light"] .appFileDropOverlay { background: rgba(240, 242, 236, .5); }
+@keyframes appFileDropIn { from { opacity: 0; } to { opacity: 1; } }

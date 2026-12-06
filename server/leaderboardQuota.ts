@@ -936,8 +936,8 @@ export async function readCodexLeaderboard(
     if (ownerUserCache.has(sessionId)) {
       return ownerUserCache.get(sessionId) ?? null;
     }
-    const owner = store.getThreadOwner(sessionId);
-    const userId = owner?.userId?.trim() || null;
+    // Usage of a conversation whose project was later removed stays with its owner.
+    const userId = store.getThreadAttributionUserId(sessionId)?.trim() || null;
     ownerUserCache.set(sessionId, userId);
     return userId;
   };

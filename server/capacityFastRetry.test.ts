@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AppError } from "./appErrors.js";
 import {
-  CapacityFastRetry, FAST_RETRY_CONTINUATION, FAST_RETRY_DELAYS_MS, capacityFastRetryEnabled, fastRetryContinuationParams, isModelProgress,
+  CapacityFastRetry, FAST_RETRY_CONTINUATION, FAST_RETRY_DELAYS_MS, STALL_CONTINUE_MAX_ATTEMPTS, capacityFastRetryEnabled, fastRetryContinuationParams, isModelProgress,
+  stallAutoContinueEnabled, stallContinuationText,
   type CapacityFastRetryDeps, type CapacityFastRetryOptions
 } from "./capacityFastRetry.js";
 import { DiagnosticsRecorder } from "./diagnosticsRecorder.js";
@@ -380,5 +381,157 @@ describe("capacity fast retry", () => {
     expect(h.fast.turnCompleted(THREAD, "turn-5", "interrupted", true)).toBe(false); // external stop (resource pressure)
     await vi.advanceTimersByTimeAsync(10_000);
     expect(h.count("turn/start")).toBe(0);
+  });
+});
+
+describe("stall continuation", () => {
+  const stall = (h: ReturnType<typeof harness>, turnId: string, source: "watchdog" | "user" = "watchdog", silentForMs = 600_000) =>
+    h.fast.stallContinue(h.turns.get(turnId)!, source, silentForMs);
+
+  it("interrupts a silent turn at once and continues it with a hidden note that says why", async () => {
+    const h = harness();
+    h.startTurn("turn-1");
+    expect(stall(h, "turn-1")).toBeNull();
+    expect(h.fast.notice("turn-1")).toMatchObject({ kind: "stall", attempt: 1, maxAttempts: STALL_CONTINUE_MAX_ATTEMPTS });
+    expect(h.fast.notice("turn-1")!.message).toContain("号池已自动中断并在当前会话继续（第 1/2 次）");
+    expect(h.progress).toContain("turn-1");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.calls.find(call => call.method === "turn/interrupt")?.params).toEqual({ threadId: THREAD, turnId: "turn-1" });
+    expect(h.fast.poolInterrupted(THREAD, "turn-1")).toBe(true);
+
+    expect(h.endTurn("turn-1", "interrupted")).toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.count("turn/start")).toBe(1);
+    const params = h.starts()[0];
+    expect(params).toMatchObject({ threadId: THREAD, model: "gpt-6.1-sol", effort: "high", approvalPolicy: "on-request" });
+    expect(params).not.toHaveProperty("sandboxPolicy");
+    const text = params.input[0].text as string;
+    expect(text).toBe(stallContinuationText(600_000, "watchdog"));
+    expect(text).toContain("约 10 分钟没有任何进展");
+    expect(isInternalUserMessageText(text)).toBe(true);
+    expect(isInternalRuntimeUserText(text)).toBe(true);
+    expect(JSON.stringify(params)).not.toContain(ORIGINAL);
+    expect(h.interrupted).toEqual([]);
+    // Capacity statistics stay about capacity.
+    expect(h.recorder.recentFastRetries()).toEqual([]);
+
+    h.startTurn("turn-2");
+    expect(h.fast.notice("turn-2")).toMatchObject({ kind: "stall", attempt: 1 });
+    expect(h.fast.progress(THREAD, "turn-2", { method: "item/agentMessage/delta", params: { delta: "继续" } })).toBe(true);
+    expect(h.fast.notice("turn-2")).toBeNull();
+  });
+
+  it("continues automatically at most twice per user turn; the user's own press still works", async () => {
+    const h = harness();
+    h.startTurn("turn-1");
+    let current = "turn-1";
+    for (let attempt = 1; attempt <= STALL_CONTINUE_MAX_ATTEMPTS; attempt += 1) {
+      expect(stall(h, current)).toBeNull();
+      expect(h.fast.notice(current)?.attempt).toBe(attempt);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(h.endTurn(current, "interrupted")).toBe(true);
+      await vi.advanceTimersByTimeAsync(0);
+      current = `turn-${attempt + 1}`;
+      h.startTurn(current);
+    }
+    expect(stall(h, current)).toBe("exhausted");
+    expect(h.count("turn/interrupt")).toBe(2);
+    expect(stall(h, current, "user", 180_000)).toBeNull();
+    expect(h.fast.notice(current)!.message).toBe("已中断静默的一轮，正在当前会话继续。已完成的步骤会保留。");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.endTurn(current, "interrupted")).toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.starts().at(-1)!.input[0].text).toBe(stallContinuationText(180_000, "user"));
+
+    // The user's next message starts a new budget.
+    h.endTurn("turn-4", "completed");
+    h.startTurn("user-turn-b");
+    expect(stall(h, "user-turn-b")).toBeNull();
+    expect(h.fast.notice("user-turn-b")?.attempt).toBe(1);
+  });
+
+  it("only the automatic continuation follows CODEX_WEB_STALL_AUTO_CONTINUE", () => {
+    expect(stallAutoContinueEnabled({})).toBe(true);
+    expect(stallAutoContinueEnabled({ CODEX_WEB_STALL_AUTO_CONTINUE: "0" })).toBe(false);
+    const h = harness({}, { stallAutoContinue: false });
+    h.startTurn("turn-1");
+    expect(stall(h, "turn-1")).toBe("disabled");
+    expect(h.count("turn/interrupt")).toBe(0);
+    expect(stall(h, "turn-1", "user")).toBeNull();
+  });
+
+  it.each<[string, (h: ReturnType<typeof harness>) => void, string]>([
+    ["a turn waiting for approval", h => { h.turns.get("turn-1")!.phase = "waiting_approval"; }, "waiting_phase"],
+    ["a turn that is no longer active", h => { h.active.set(THREAD, "turn-9"); }, "not_active_turn"],
+    ["a user stop", h => { h.recovery[THREAD].stopRequestedTurnId = "turn-1"; }, "user_stopped"],
+    ["steered input Codex may still hold", h => h.fast.userInput(THREAD, "turn-1"), "steered_input_pending"],
+    ["another recovery on the thread", h => { h.starting.add(THREAD); }, "other_recovery"]
+  ])("declines %s", (_name, arrange, reason) => {
+    const h = harness();
+    h.startTurn("turn-1");
+    arrange(h);
+    expect(stall(h, "turn-1")).toBe(reason);
+    expect(h.fast.notice("turn-1")).toBeNull();
+  });
+
+  it("declines Claude, side-chat and archived threads", () => {
+    const h = harness({ eligibleThread: () => false });
+    h.startTurn("turn-1");
+    expect(stall(h, "turn-1")).toBe("not_codex_thread");
+  });
+
+  it("hands a failed interrupt back to the caller, which then stops the turn as before", async () => {
+    const failures: unknown[] = [];
+    const h = harness();
+    const request = h.deps.bridge.request;
+    h.deps.bridge.request = async (method: string, params?: unknown) => {
+      if (method === "turn/interrupt") { h.calls.push({ method, params }); throw new Error("runtime busy"); }
+      return request(method, params);
+    };
+    h.startTurn("turn-1");
+    expect(h.fast.stallContinue(h.turns.get("turn-1")!, "watchdog", 600_000, error => failures.push(error))).toBeNull();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(failures).toHaveLength(1);
+    expect(h.fast.notice("turn-1")).toBeNull();
+    expect(h.fast.poolInterrupted(THREAD, "turn-1")).toBe(false);
+    expect(h.endTurn("turn-1", "interrupted")).toBe(false);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.count("turn/start")).toBe(0);
+  });
+
+  it("falls back to the interrupted-turn card with the stall reason when the continuation cannot start", async () => {
+    const h = harness({ beforeStart: async () => { throw new AppError("quota_exceeded", "今日额度已用完。"); } });
+    h.startTurn("turn-1");
+    expect(stall(h, "turn-1")).toBeNull();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.endTurn("turn-1", "interrupted")).toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.count("turn/start")).toBe(0);
+    expect(AppError.from(h.interrupted[0].error)).toMatchObject({ code: "stalled_turn" });
+    expect(AppError.from(h.interrupted[0].error).message).toContain("未能在当前会话自动继续");
+    expect(h.released).toEqual([THREAD]);
+  });
+
+  it("lets a user stop during the hand-over win", async () => {
+    const h = harness();
+    h.startTurn("turn-1");
+    expect(stall(h, "turn-1", "user", 200_000)).toBeNull();
+    await vi.advanceTimersByTimeAsync(0);
+    h.fast.userStop(THREAD, "turn-1");
+    expect(h.endTurn("turn-1", "interrupted")).toBe(false);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.count("turn/start")).toBe(0);
+  });
+
+  it("takes over from a capacity retry that is only scheduled", async () => {
+    const h = harness();
+    h.startTurn("turn-1");
+    h.fast.onUpstreamRetry(h.retry("turn-1"));
+    expect(h.fast.notice("turn-1")?.kind).toBe("capacity");
+    expect(stall(h, "turn-1")).toBeNull();
+    expect(h.fast.notice("turn-1")?.kind).toBe("stall");
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(h.count("turn/interrupt")).toBe(1);
+    expect(stall(h, "turn-1")).toBe("already_handling");
   });
 });

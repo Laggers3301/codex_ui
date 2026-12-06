@@ -55,6 +55,10 @@ export interface CodexAccountPoolAccount {
   health: "ready" | "degraded" | "starting";
   selectedForNewThreads: boolean;
   routingBlocked?: boolean;
+  /** quota_logout | paused | plus | reauth | quota_exhausted */
+  routingBlockedReason?: string | null;
+  /** Being re-read in the background; `lastCheckedAt` still describes the shown data. */
+  refreshing?: boolean;
   quotaLogout?: "pending" | "complete";
   assignedThreadCount: number;
   activeRequests: number;
@@ -70,6 +74,8 @@ export interface CodexAccountPool {
   currentThreadAccountId?: string | null;
   currentThreadAccountLabel?: string | null;
   accounts: CodexAccountPoolAccount[];
+  /** The server answered from its snapshot and is re-reading accounts in the background. */
+  refreshing?: boolean;
   updatedAt: string;
 }
 

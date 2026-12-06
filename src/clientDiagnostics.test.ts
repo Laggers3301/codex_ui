@@ -73,3 +73,38 @@ it('does not move an upload acknowledgement into the next signed-in user cache',
   expect(localStorage.getItem('codex-web-client-errors:v1:bob')).toBeNull();
   expect(JSON.parse(localStorage.getItem('codex-web-client-errors:v1:alice')!)[0].pending).toBe(false);
 });
+it('classifies browser-generated window reports by message and location, never keeping either text', () => {
+  const resize = clientErrorDetails(null, '', { message: 'ResizeObserver loop completed with undelivered notifications.', filename: '', lineno: 0, colno: 0 });
+  expect(resize.code).toBe('resize_observer_loop');expect(resize.frames).toEqual([]);
+  expect(clientErrorDetails(null, '', { message: 'Script error.', filename: '' }).code).toBe('cross_origin_script');
+  expect(clientErrorDetails(null, '', { message: 'Script error.', filename: 'https://pool.example/assets/index-abc.js', lineno: 1, colno: 2 }).code).not.toBe('cross_origin_script');
+  const extension = clientErrorDetails(new TypeError('x is undefined'), '', { filename: 'chrome-extension://abcdef/content.js', lineno: 3, colno: 9 });
+  expect(extension.code).toBe('extension');expect(extension.frames).toEqual([]);
+  const rejected = new Error('private');rejected.stack = 'Error: private\n    at run (moz-extension://1234/inject.js:1:2)';
+  expect(clientErrorDetails(rejected).code).toBe('extension');
+  expect(clientErrorDetails('plain string thrown').code).toBe('non_error_throw');
+  expect(clientErrorDetails(undefined).code).toBe('non_error_throw');
+  expect(clientErrorDetails({ type: 'error' }).code).toBe('non_error_throw');
+  expect(clientErrorDetails(null, '', { message: 'Uncaught SyntaxError: Unexpected token' }).code).toBe('unknown');
+  const located = clientErrorDetails(null, '', { message: 'Uncaught private text', filename: 'https://pool.example/assets/index-abc.js?v=private#x', lineno: 120, colno: 7 });
+  expect(located.frames).toEqual(['/assets/index-abc.js:120:7']);
+  expect(clientErrorDetails(null, '', { filename: 'https://pool.example/private/secret.js', lineno: 1, colno: 1 }).frames).toEqual([]);
+  for (const code of ['resize_observer_loop', 'cross_origin_script', 'extension', 'non_error_throw'] as const) {
+    expect(sanitizeClientDiagnostic({ id, scope: 'window', code })?.code).toBe(code);
+  }
+  expect(JSON.stringify(located)).not.toMatch(/private|example|Uncaught/);
+});
+it('counts ResizeObserver loop reports locally and uploads only the first of the day', async () => {
+  vi.resetModules();localStorage.setItem('codex-web-user-id', 'alice');
+  const fetcher = vi.fn().mockResolvedValue({ ok: true });vi.stubGlobal('fetch', fetcher);
+  const { installClientDiagnostics } = await import('./clientDiagnostics');
+  const remove = installClientDiagnostics();fetcher.mockClear();
+  for (let i = 0; i < 5; i++) window.dispatchEvent(new ErrorEvent('error', { message: 'ResizeObserver loop completed with undelivered notifications.' }));
+  window.dispatchEvent(new ErrorEvent('error', { message: 'Uncaught private', filename: `${location.origin}/assets/index-abc.js`, lineno: 9, colno: 4 }));
+  remove();
+  const uploads = fetcher.mock.calls.filter(call => call[0] === '/api/client-diagnostics').map(call => JSON.parse(String(call[1].body)));
+  expect(uploads.map(row => row.code)).toEqual(['resize_observer_loop', 'unknown']);
+  expect(uploads[1].frames).toEqual(['/assets/index-abc.js:9:4']);
+  const noise = JSON.parse(localStorage.getItem('codex-web-client-noise:v1')!);
+  expect(noise.counts.resize_observer_loop).toBe(5);expect(noise.day).toBe(new Date().toISOString().slice(0, 10));
+});

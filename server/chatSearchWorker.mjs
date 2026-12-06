@@ -2,6 +2,8 @@ import { parentPort, workerData } from 'node:worker_threads';
 import { ChatSearchStore } from './chatSearchStore.mjs';
 
 const store = new ChatSearchStore(workerData.sourcePath, workerData.searchPath);
+// A legacy database keeps working; it shrinks only when replaced by scripts/rebuild-chat-search.mjs.
+parentPort.postMessage({ info: `FTS layout ${store.layout}${store.layout === 'legacy' ? ' (content copies and delete markers; rebuild offline to compact)' : ''}` });
 const sync = () => void store.sync().catch(error => parentPort.postMessage({ warning: String(error) }));
 parentPort.on('message', message => {
   try {
@@ -16,3 +18,8 @@ parentPort.on('message', message => {
 });
 sync();
 setInterval(sync, 2000).unref();
+// Hourly: how many threads were dropped and re-imported, and why (a steady stream here means index churn).
+setInterval(() => {
+  const summary = store.takeClearSummary();
+  if (summary) parentPort.postMessage({ info: summary });
+}, 3_600_000).unref();

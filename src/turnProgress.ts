@@ -8,6 +8,8 @@ export interface TurnProgress {
   /** Set while the pool's capacity fast retry handles the turn (attempt n of max); absent once it
    *  gave up and Codex's own long retry is back. */
   fastRetry?: { attempt: number; maxAttempts: number };
+  /** Watchdog phase ("running", "tool_running", waiting_*); "中断并继续" is not offered while a tool runs. */
+  phase?: string;
 }
 
 function readFastRetry(value: unknown): TurnProgress["fastRetry"] | undefined {
@@ -24,6 +26,7 @@ export function readTurnProgress(value: unknown): TurnProgress | null {
   const fastRetry = readFastRetry(row.fastRetry);
   return { threadId: row.threadId, turnId: row.turnId, state: row.state, silentForMs: typeof row.silentForMs === "number" && Number.isFinite(row.silentForMs) ? Math.max(0, row.silentForMs) : 0,
     ...(typeof row.message === "string" && row.message.trim() ? { message: row.message.trim().slice(0, 400) } : {}),
+    ...(typeof row.phase === "string" && row.phase ? { phase: row.phase.slice(0, 40) } : {}),
     ...(fastRetry ? { fastRetry } : {}) };
 }
 

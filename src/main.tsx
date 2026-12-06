@@ -18,6 +18,8 @@ import "./drawerMotion.css";
 import "./accountMenuPolish.css";
 import "./citations.css";
 import "./modelMenuGlass.css";
+import "./threadRowActions.css";
+import "./markdownCodeBlock.css";
 installClientDiagnostics();
 observePhoneViewport();
 

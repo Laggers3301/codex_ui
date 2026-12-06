@@ -68,16 +68,42 @@ function ensureAuthDir(): void {
 // provisioning commands and atomic rename-replace - is picked up on the very next call.
 // Only the text is cached; callers still parse their own copy and can never share an object.
 const fileTextCache = new Map<string, { key: string; text: string }>();
+const isMissing = (error: unknown) => (error as NodeJS.ErrnoException | undefined)?.code === "ENOENT";
+/** null only when the file does not exist; any other read failure is thrown. */
 function readTextCached(filePath: string): string | null {
   let info: fs.Stats;
-  try { info = fs.statSync(filePath); } catch { fileTextCache.delete(filePath); return null; }
+  try { info = fs.statSync(filePath); } catch (error) {
+    fileTextCache.delete(filePath);
+    if (isMissing(error)) return null;
+    throw error;
+  }
   const key = `${info.mtimeMs}:${info.size}:${info.ino}`;
   const hit = fileTextCache.get(filePath);
   if (hit?.key === key) return hit.text;
   let text: string;
-  try { text = fs.readFileSync(filePath, "utf8"); } catch { fileTextCache.delete(filePath); return null; }
+  try { text = fs.readFileSync(filePath, "utf8"); } catch (error) {
+    fileTextCache.delete(filePath);
+    if (isMissing(error)) return null;
+    throw error;
+  }
   fileTextCache.set(filePath, { key, text });
   return text;
+}
+
+/** The member store exists but cannot be read or parsed. Never treated as an empty store. */
+export class AuthStoreError extends Error {
+  constructor(readonly detail: string) {
+    super("成员库暂时无法读取，已拒绝登录与鉴权。请管理员检查成员库文件（可从同目录 .bak 恢复）。");
+    this.name = "AuthStoreError";
+  }
+}
+
+// One log line per distinct failure (and again after recovery), not one per request.
+let lastAuthStoreFailure = "";
+function reportAuthStoreFailure(error: AuthStoreError): void {
+  if (error.detail === lastAuthStoreFailure) return;
+  lastAuthStoreFailure = error.detail;
+  console.error("[auth.store.unreadable]", JSON.stringify({ file: usersFilePath(), detail: error.detail }));
 }
 
 function sessionSecret(): string {
@@ -94,26 +120,59 @@ function sessionSecret(): string {
   return fs.readFileSync(filePath, "utf8").trim();
 }
 
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  Boolean(value) && typeof value === "object" && !Array.isArray(value);
+
+/**
+ * Only a missing file is an empty store (first start). A store that exists but
+ * cannot be read or parsed throws AuthStoreError: treating it as empty would
+ * deny every member and the next password change would overwrite the whole
+ * store with a single entry.
+ */
 function loadUsers(): UserDb {
-  const text = readTextCached(usersFilePath());
-  if (text === null) {
-    return { users: {} };
-  }
+  let text: string | null;
   try {
-    const parsed = JSON.parse(text) as UserDb;
-    return { ...parsed, users: parsed.users && typeof parsed.users === "object" ? parsed.users : {} };
-  } catch {
+    text = readTextCached(usersFilePath());
+  } catch (error) {
+    const failure = new AuthStoreError(`read failed: ${(error as NodeJS.ErrnoException)?.code ?? String(error)}`);
+    reportAuthStoreFailure(failure);
+    throw failure;
+  }
+  if (text === null) {
+    lastAuthStoreFailure = "";
     return { users: {} };
   }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (error) {
+    const failure = new AuthStoreError(`invalid JSON (${text.length} bytes): ${error instanceof Error ? error.message : String(error)}`);
+    reportAuthStoreFailure(failure);
+    throw failure;
+  }
+  if (!isPlainObject(parsed) || (parsed.users !== undefined && !isPlainObject(parsed.users))
+    || (parsed.deletedUsers !== undefined && !isPlainObject(parsed.deletedUsers))) {
+    const failure = new AuthStoreError("unexpected structure");
+    reportAuthStoreFailure(failure);
+    throw failure;
+  }
+  lastAuthStoreFailure = "";
+  return { ...(parsed as UserDb), users: (parsed.users ?? {}) as UserDb["users"] };
 }
 
-/** Read on use so the local deletion command takes effect without a restart. */
+/** Read on use so the local deletion command takes effect without a restart. Throws AuthStoreError. */
 export function deletedWebUserIds(): ReadonlySet<string> {
   return new Set(Object.keys(loadUsers().deletedUsers ?? {}));
 }
 
+/** Fails closed: when the member store is unreadable every user is treated as revoked. */
 export function isDeletedWebUser(userId: string): boolean {
-  return deletedWebUserIds().has(userId);
+  try {
+    return deletedWebUserIds().has(userId);
+  } catch (error) {
+    if (error instanceof AuthStoreError) return true;
+    throw error;
+  }
 }
 
 /** Local provisioning names are read on use, including for cached leaderboards. */
@@ -125,9 +184,49 @@ export function webUserDisplayNames(): ReadonlyMap<string, string> {
   }));
 }
 
+/**
+ * Crash-safe replace: the previous store is copied to <file>.bak, the new one is
+ * written to a temporary file in the same directory, fsynced, renamed over the
+ * original, and the directory entry is fsynced. A reader sees the old or the
+ * new store, never a truncated one.
+ */
+export function writeFileAtomic(filePath: string, content: string, options: { backup?: boolean; mode?: number } = {}): void {
+  const mode = options.mode ?? 0o600;
+  const directory = path.dirname(filePath);
+  if (options.backup && fs.existsSync(filePath)) {
+    const backupPath = `${filePath}.bak`;
+    const backupTemporary = `${backupPath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+    try {
+      fs.copyFileSync(filePath, backupTemporary);
+      fs.chmodSync(backupTemporary, mode);
+      fs.renameSync(backupTemporary, backupPath);
+    } finally {
+      fs.rmSync(backupTemporary, { force: true });
+    }
+  }
+  const temporary = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(temporary, "wx", mode);
+    fs.writeFileSync(fd, content);
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = undefined;
+    fs.renameSync(temporary, filePath);
+  } catch (error) {
+    if (fd !== undefined) fs.closeSync(fd);
+    fs.rmSync(temporary, { force: true });
+    throw error;
+  }
+  try {
+    const directoryFd = fs.openSync(directory, "r");
+    try { fs.fsyncSync(directoryFd); } finally { fs.closeSync(directoryFd); }
+  } catch { /* Directory fsync is best effort (unsupported on some filesystems). */ }
+}
+
 function saveUsers(db: UserDb): void {
   ensureAuthDir();
-  fs.writeFileSync(usersFilePath(), `${JSON.stringify(db, null, 2)}\n`, { mode: 0o600 });
+  writeFileAtomic(usersFilePath(), `${JSON.stringify(db, null, 2)}\n`, { backup: true, mode: 0o600 });
 }
 
 function passwordHash(password: string, salt: string): string {
@@ -175,7 +274,15 @@ export function verifyCredentials(username: string, password: string): boolean {
     return false;
   }
 
-  const db = loadUsers();
+  let db: UserDb;
+  try {
+    db = loadUsers();
+  } catch (error) {
+    // Already logged by loadUsers; an unreadable store denies every login,
+    // including the legacy administrator fallback.
+    if (error instanceof AuthStoreError) return false;
+    throw error;
+  }
   if (Object.hasOwn(db.deletedUsers ?? {}, cleanUsername)) return false;
   const stored = db.users[cleanUsername];
   if (stored) {
@@ -252,6 +359,8 @@ export function changeUserPassword(username: string, currentPassword: string, ne
   if (!cleanUsername) {
     throw new Error("用户名不能为空。");
   }
+  // Surface an unreadable store as such instead of "wrong password"; never write over it.
+  loadUsers();
   if (!verifyCredentials(cleanUsername, currentPassword)) {
     throw new Error("当前密码不正确。");
   }

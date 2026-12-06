@@ -760,7 +760,11 @@ export function attachSocketServer(httpServer: HttpServer, bridge: CodexBridge, 
   // "open" but no reply or close event arrives. Probe every 15s and terminate
   // only sockets that miss a full ping interval so the client reconnects itself.
   const heartbeat = setInterval(() => {
-    const deletedUsers = deletedWebUserIds();
+    // An unreadable member store must not throw out of this timer (process
+    // exit). Revocation is skipped for that tick only; every message on these
+    // sockets is still refused because isDeletedWebUser fails closed.
+    let deletedUsers: ReadonlySet<string>;
+    try { deletedUsers = deletedWebUserIds(); } catch { deletedUsers = new Set(); }
     terminals.sweep(user => deletedUsers.has(user));
     for (const client of wss.clients) {
       const userClient = client as UserWebSocket;
@@ -804,7 +808,8 @@ export function attachSocketServer(httpServer: HttpServer, bridge: CodexBridge, 
     sendToUser(wss, turn.userId, {
       type: "turn.progress",
       data: fast
-        ? { ...watchdogProgressData(turn, "upstream_retry", probeStatus), message: fast.message, fastRetry: { attempt: fast.attempt, maxAttempts: fast.maxAttempts } }
+        ? { ...watchdogProgressData(turn, "upstream_retry", probeStatus), message: fast.message,
+          ...(fast.kind === "stall" ? { stallContinue: { attempt: fast.attempt, maxAttempts: fast.maxAttempts } } : { fastRetry: { attempt: fast.attempt, maxAttempts: fast.maxAttempts } }) }
         : retry
         ? { ...watchdogProgressData(turn, "upstream_retry", probeStatus), message: upstreamRetryMessage(retry) }
         : watchdogProgressData(turn, state === "upstream_retry" ? "no_progress" : state, probeStatus)
@@ -1299,18 +1304,31 @@ export function attachSocketServer(httpServer: HttpServer, bridge: CodexBridge, 
     autoInterrupted.add(turnId);
     setTimeout(() => autoInterrupted.delete(turnId), 2 * 60 * 60_000).unref?.();
     const detail = { userId: turn.userId, accountId: turn.accountId, threadId: turn.threadId, turnId, silentForMs, phase: turn.phase, lastProgressMethod: turn.lastProgressMethod, compactError: compactFailure?.reason, upstreamRetry: upstreamRetry ? `${upstreamRetry.kind} ${upstreamRetry.retries}/${upstreamRetry.maxRetries}` : undefined };
-    console.warn("[turn.watchdog.auto_interrupt]", JSON.stringify(detail));
     const upstreamCapacity = !failureUnresolved && upstreamRetry && /at capacity/i.test(upstreamRetry.reason);
-    resourceStops.set(turnId, new AppError(failureUnresolved ? "compact_failed" : upstreamCapacity ? "upstream_capacity" : "stalled_turn",
-      failureUnresolved ? compactFailureMessage(compactFailure!.reason)
-        : upstreamCapacity ? `OpenAI 服务端持续返回「模型容量不足」(Selected model is at capacity)，已等待 ${Math.round(silentForMs / 60_000)} 分钟仍未恢复，本轮已自动中断。请稍后输入“继续”，或切换到其他模型。`
-        : `本轮已 ${Math.round(silentForMs / 60_000)} 分钟没有任何进展，已自动中断。请输入“继续”或重新发送。`,
-      `silentForMs=${silentForMs} phase=${turn.phase} last=${turn.lastProgressMethod ?? "unknown"}`));
-    reportAutoInterrupt(store, detail, resourceStops.get(turnId)!);
-    void bridge.request("turn/interrupt", { threadId: turn.threadId, turnId }, 10_000).catch((error) => {
-      console.error("[turn.watchdog.auto_interrupt_failed]", JSON.stringify({ ...detail, error: error instanceof Error ? error.message : String(error) }));
-      retries.failed(turn.userId, turn.threadId, turnId, error, false);
-    });
+    const stopAndAsk = () => {
+      console.warn("[turn.watchdog.auto_interrupt]", JSON.stringify(detail));
+      resourceStops.set(turnId, new AppError(failureUnresolved ? "compact_failed" : upstreamCapacity ? "upstream_capacity" : "stalled_turn",
+        failureUnresolved ? compactFailureMessage(compactFailure!.reason)
+          : upstreamCapacity ? `OpenAI 服务端持续返回「模型容量不足」(Selected model is at capacity)，已等待 ${Math.round(silentForMs / 60_000)} 分钟仍未恢复，本轮已自动中断。请稍后输入“继续”，或切换到其他模型。`
+          : `本轮已 ${Math.round(silentForMs / 60_000)} 分钟没有任何进展，已自动中断。请输入“继续”或重新发送。`,
+        `silentForMs=${silentForMs} phase=${turn.phase} last=${turn.lastProgressMethod ?? "unknown"}`));
+      reportAutoInterrupt(store, detail, resourceStops.get(turnId)!);
+      void bridge.request("turn/interrupt", { threadId: turn.threadId, turnId }, 10_000).catch((error) => {
+        console.error("[turn.watchdog.auto_interrupt_failed]", JSON.stringify({ ...detail, error: error instanceof Error ? error.message : String(error) }));
+        retries.failed(turn.userId, turn.threadId, turnId, error, false);
+      });
+    };
+    // A plain stall (not a failing compaction or a capacity wait) is interrupted and continued on the
+    // same thread with a hidden note, at most twice per user turn (capacityFastRetry.ts stallContinue).
+    if (!failureUnresolved && !upstreamCapacity) {
+      const declined = fastRetry.stallContinue(turn, "watchdog", silentForMs, stopAndAsk);
+      if (!declined) {
+        console.warn("[turn.watchdog.auto_continue]", JSON.stringify(detail));
+        return;
+      }
+      if (declined !== "disabled") console.warn("[turn.watchdog.auto_continue_declined]", JSON.stringify({ ...detail, reason: declined }));
+    }
+    stopAndAsk();
   };
 
   const runWatchdogProbe = async (claim: WatchdogProbeClaim): Promise<void> => {
@@ -1530,6 +1548,20 @@ export function attachSocketServer(httpServer: HttpServer, bridge: CodexBridge, 
   });
 
   return wss;
+}
+
+/** The page offers “中断并继续” after 2 minutes; the server accepts a little earlier for clock skew. */
+const stallContinueMinSilenceMs = 90_000;
+function stallContinueDeclinedMessage(reason: string): string {
+  switch (reason) {
+    case "waiting_phase": return "这一轮正在等待批准、回答或子代理，不能中断并继续。";
+    case "not_codex_thread": return "这个会话不支持自动续跑，请手动停止后发送“继续”。";
+    case "user_stopped": return "这一轮已经在停止。";
+    case "steered_input_pending": return "刚补充的消息还没被这一轮接收，中断会丢失它；请稍等或手动停止。";
+    case "other_recovery": case "already_handling": return "号池正在处理这一轮的重试或续跑，请稍候。";
+    case "not_active_turn": return "这一轮已经结束或已被新的轮次取代。";
+    default: return "暂时无法中断并继续，请稍后再试或手动停止。";
+  }
 }
 
 async function handleClientMessage(
@@ -2049,6 +2081,29 @@ async function handleClientMessage(
           },
           { serializeKey: `thread:${threadId}` }
         );
+        send(ws, { type: "ack", requestId, ok: true, data: result });
+        break;
+      }
+
+      // “中断并继续”: the page saw no streamed output for minutes and no running tool. Same hand-over as
+      // the watchdog's automatic continuation, on the user's request (capacityFastRetry.ts stallContinue).
+      case "turn.stall.continue": {
+        const threadId = pickString(message.threadId);
+        const turnId = pickString(message.turnId);
+        if (!threadId || !turnId) throw new Error("threadId and turnId are required.");
+        assertThreadOwnedBy(store, threadId, sessionUserId);
+        const result = await guards.requestDeduper.run({ userId: sessionUserId, requestId }, async () => {
+          const turn = turnWatchdog.forThread(sessionUserId, threadId);
+          if (!turn || turn.turnId !== turnId) throw new AppError("stall_continue_unavailable", "这一轮已经结束或已被新的轮次取代，无需中断并继续。");
+          const silentForMs = Math.max(0, Date.now() - turn.lastProgressAt);
+          if (silentForMs < stallContinueMinSilenceMs) throw new AppError("stall_continue_unavailable", "这一轮刚刚还有进展，暂不需要中断并继续。");
+          if (!guards.fastRetry) throw new AppError("stall_continue_unavailable", "续跑服务尚未就绪，请稍后再试或手动停止。");
+          const declined = guards.fastRetry.stallContinue(turn, "user", silentForMs, error => {
+            console.warn("[turn.stall_continue.interrupt_failed]", JSON.stringify({ userId: sessionUserId, threadId, turnId, error: error instanceof Error ? error.message : String(error) }));
+          });
+          if (declined) throw new AppError("stall_continue_unavailable", stallContinueDeclinedMessage(declined));
+          return { threadId, turnId, silentForMs };
+        }, { serializeKey: `thread:${threadId}` });
         send(ws, { type: "ack", requestId, ok: true, data: result });
         break;
       }

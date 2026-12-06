@@ -16,12 +16,69 @@ export interface AuthorizationHost {
 type Phase="starting"|"awaiting_authorization"|"authorized_waiting_idle"|"verifying"|"completed"|"failed";
 interface Session {id:string;accountId:string;status:Phase;createdAt:string;updatedAt:string;expected:Target["expected"];replacement?:AccountReplacementConfirmation;code?:string;verificationUrl?:string;error?:string;native?:CodexBridge;working?:boolean;nextTryAt?:number}
 const value=(x:unknown):Record<string,unknown>=>x&&typeof x==="object"?x as Record<string,unknown>:{};
+
+/** Staging directories are kept this long after their session last changed. */
+export const STAGING_RETENTION_MS=7*24*60*60_000;
+const STAGING_CLEANUP_INTERVAL_MS=24*60*60_000;
+const SESSION_ID=/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
+/** Exactly what DeviceAuthorization writes into <root>/<session id>/. */
+const STAGING_ENTRIES=new Set(["session.json","session.json.tmp","home"]);
+/** Device codes expire long before seven days, so these are abandoned logins. */
+const EXPIRED_STATUSES=new Set(["starting","awaiting_authorization"]);
+const FINISHED_STATUSES=new Set(["completed","failed"]);
+export interface StagingCleanupResult {removed:string[];kept:Array<{id:string;reason:string}>}
+
+/**
+ * Remove device-authorization staging directories whose session completed,
+ * failed or expired more than `retentionMs` ago. Only directories that match
+ * what DeviceAuthorization creates are touched: a UUID-named real directory
+ * (not a link) containing only session.json[.tmp] and home/, whose session.json
+ * names the same id. Sessions still waiting to install or verify credentials,
+ * sessions the running manager still owns, and staging homes that retain a
+ * replaced account's previous credentials (home/previous-auth.json) are kept.
+ */
+export async function cleanupStagingDirectories(root:string,options:{now?:number;retentionMs?:number;activeIds?:ReadonlySet<string>;dryRun?:boolean}={}):Promise<StagingCleanupResult> {
+  const now=options.now??Date.now(),retention=options.retentionMs??STAGING_RETENTION_MS;
+  const result:StagingCleanupResult={removed:[],kept:[]};
+  let names:string[];
+  try{names=fs.readdirSync(root);}catch(error){if((error as NodeJS.ErrnoException).code==="ENOENT")return result;throw error;}
+  for(const id of names.sort()){
+    const keep=(reason:string)=>{result.kept.push({id,reason});};
+    if(!SESSION_ID.test(id)){keep("unexpected-name");continue;}
+    const dir=path.join(root,id);
+    try{
+      if(!fs.lstatSync(dir).isDirectory()){keep("not-a-directory");continue;}
+      const entries=fs.readdirSync(dir);
+      if(!entries.includes("session.json")||entries.some(entry=>!STAGING_ENTRIES.has(entry))){keep("unexpected-layout");continue;}
+      const manifestPath=path.join(dir,"session.json"),manifest=fs.lstatSync(manifestPath);
+      if(!manifest.isFile()){keep("unexpected-layout");continue;}
+      if(entries.includes("home")&&!fs.lstatSync(path.join(dir,"home")).isDirectory()){keep("unexpected-layout");continue;}
+      const row=value(JSON.parse(fs.readFileSync(manifestPath,"utf8")));
+      if(row.id!==id||typeof row.status!=="string"){keep("unexpected-manifest");continue;}
+      if(options.activeIds?.has(id)){keep("active");continue;}
+      if(!FINISHED_STATUSES.has(row.status)&&!EXPIRED_STATUSES.has(row.status)){keep("pending");continue;}
+      if(fs.existsSync(path.join(dir,"home","previous-auth.json"))){keep("previous-credentials");continue;}
+      const times=[Date.parse(String(row.updatedAt)),Date.parse(String(row.createdAt)),manifest.mtimeMs].filter(Number.isFinite);
+      if(!times.length||now-Math.max(...times)<retention){keep("recent");continue;}
+      if(!options.dryRun){
+        // Re-check right before removal; rm never follows links inside the tree.
+        if(!fs.lstatSync(dir).isDirectory()){keep("not-a-directory");continue;}
+        await fs.promises.rm(dir,{recursive:true,force:true});
+      }
+      result.removed.push(id);
+    }catch{keep("unreadable");}
+  }
+  return result;
+}
 const safeError=(error:unknown)=>error instanceof Error&&["account_mismatch","authorization_conflict","invalid_credentials","replacement_confirmation_failed","duplicate_account"].includes(error.message)?error.message:"authorization_failed";
 
 export class DeviceAuthorization {
   private sessions=new Map<string,Session>();
   private timer:ReturnType<typeof setInterval>;
+  private cleanupTimer:ReturnType<typeof setInterval>;
   private stopped=false;
+  /** Staging cleanup run at construction (backend start). */
+  readonly startupCleanup:Promise<StagingCleanupResult|null>;
   constructor(private host:AuthorizationHost,private root:string,private diagnostic:(row:AuthDiagnostic)=>void=()=>{}) {
     fs.mkdirSync(root,{recursive:true,mode:0o700});fs.chmodSync(root,0o700);
     // Resume completed authorizations after deployment without re-running login.
@@ -33,6 +90,23 @@ export class DeviceAuthorization {
       }catch{/* A damaged private manifest must not modify any live account. */}
     }
     this.timer=setInterval(()=>{void this.tick();},15_000);this.timer.unref();
+    this.startupCleanup=this.cleanupStaging();
+    this.cleanupTimer=setInterval(()=>{void this.cleanupStaging();},STAGING_CLEANUP_INTERVAL_MS);this.cleanupTimer.unref();
+  }
+  /** Daily and at startup; never throws. */
+  async cleanupStaging(now=Date.now()):Promise<StagingCleanupResult|null>{
+    if(this.stopped)return null;
+    // Anything the manager is still driving stays, whatever its age.
+    const activeIds=new Set([...this.sessions.values()].filter(s=>s.working||!FINISHED_STATUSES.has(s.status)).map(s=>s.id));
+    try{
+      const result=await cleanupStagingDirectories(this.root,{now,activeIds});
+      for(const id of result.removed)this.sessions.delete(id);
+      if(result.removed.length)console.info("[device-auth.staging.cleanup]",JSON.stringify({removed:result.removed.length,kept:result.kept.length}));
+      return result;
+    }catch(error){
+      console.warn("[device-auth.staging.cleanup.failed]",error instanceof Error?error.message:String(error));
+      return null;
+    }
   }
   private home(s:Session){return path.join(this.root,s.id,"home");}
   private save(s:Session){
@@ -109,7 +183,7 @@ export class DeviceAuthorization {
       if(["authorized_waiting_idle","verifying"].includes(s.status))await this.advance(s);
     }
   }
-  close(){this.stopped=true;clearInterval(this.timer);for(const s of this.sessions.values())s.native?.stop();}
+  close(){this.stopped=true;clearInterval(this.timer);clearInterval(this.cleanupTimer);for(const s of this.sessions.values())s.native?.stop();}
 }
 
 /** Local Unix socket only. No public HTTP login/credential-upload endpoint. */

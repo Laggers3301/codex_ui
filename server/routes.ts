@@ -39,7 +39,8 @@ import { closeSideChat } from "./sideChats.js";
 import { listBrowsableDirectories } from "./directoryBrowser.js";
 import { isInternalUserMessageText } from "./internalUserMessage.js";
 import { isContextCompactionItem, isGenericContextLossReply } from "./contextRecovery.js";
-import { ensureProjectDirectory, PathPolicyError, resolveProjectFilePath } from "./pathPolicy.js";
+import { ensureProjectDirectory, PathPolicyError, ProtectedPathError, resolveProjectFilePath, UploadOwnerError, type UploadOwnerRestriction } from "./pathPolicy.js";
+import { canCreateWebMember } from "../shared/memberManagement.js";
 import { findThreadJsonlPathById, paginateThreadPayload, readThreadFromJsonl, readThreadSummaryFromJsonl, threadJsonlMatchesSearch, threadJsonlSessionsRoot, threadHistoryRuntimeHomes } from "./threadFallback.js";
 import {readArchivedThreadIndex} from "./archivedThreadIndex.js";
 import { isProjectLocalHook, listHooksForProject } from "./hookTrust.js";
@@ -163,6 +164,29 @@ function mimeTypeForPath(filePath: string): string {
   return mimeTypes[path.extname(filePath).toLowerCase()] ?? "application/octet-stream";
 }
 
+/** Rendered by the browser as a document (and able to run script) when opened inline. */
+const activeDocumentExtensions = new Set([".html", ".htm", ".svg", ".xml", ".xhtml"]);
+export const rawDocumentCsp = "sandbox; default-src 'none'; img-src 'self' data: blob:; media-src 'self'; style-src 'unsafe-inline'";
+
+/** Security headers for every raw/preview file response. */
+export function rawFileSecurityHeaders(filePath: string): Record<string, string> {
+  const headers: Record<string, string> = { "X-Content-Type-Options": "nosniff" };
+  if (activeDocumentExtensions.has(path.extname(filePath).toLowerCase())) headers["Content-Security-Policy"] = rawDocumentCsp;
+  return headers;
+}
+
+/**
+ * Upload folders shared by every member (legacy images restored without a known
+ * owner). CODEX_WEB_SHARED_UPLOAD_FOLDERS is a comma separated list.
+ */
+const sharedUploadFolders = (process.env.CODEX_WEB_SHARED_UPLOAD_FOLDERS ?? "wuming").split(",").map((item) => item.trim()).filter(Boolean);
+
+/** Administrators keep access to every upload folder; members only to their own. */
+export function uploadOwnerRestriction(userId: string): UploadOwnerRestriction | undefined {
+  if (userId === DEFAULT_USER_ID || canCreateWebMember(userId)) return undefined;
+  return { owner: safeFolderSegment(userId, "anonymous"), roots: [uploadRoot], sharedFolders: sharedUploadFolders };
+}
+
 function rawFileUrl(projectId: string, relativePath: string): string {
   return `/api/projects/${encodeURIComponent(projectId)}/files/raw?path=${encodeURIComponent(relativePath)}`;
 }
@@ -183,7 +207,8 @@ function uniqueUploadTarget(projectRoot: string, batchDirectory: string, filenam
     }
     const target = resolveProjectFilePath(projectRoot, candidate, {
       mustExist: false,
-      allowOutsideRoot: true
+      allowOutsideRoot: true,
+      purpose: "create"
     });
     if (!fs.existsSync(target.filePath)) {
       return target;
@@ -244,6 +269,7 @@ function errorStatus(error: unknown): number {
   if (error instanceof Error && "code" in error && error.code === "runtime_not_connected") return 409;
   if (error instanceof HistoryMemoryLimitError) return 413;
   if (error instanceof LegacyRollbackConflictError || error instanceof ScheduleConflictError || error instanceof BranchConflictError) return 409;
+  if (error instanceof ProtectedPathError || error instanceof UploadOwnerError) return 403;
   if (error instanceof PathPolicyError || error instanceof z.ZodError || error instanceof ThreadContextConfigError) {
     if (error instanceof PathPolicyError && error.message === "File does not exist.") {
       return 404;
@@ -1055,12 +1081,13 @@ export function registerRoutes(app: FastifyInstance, bridge: CodexBridge, store:
     }
   };
 
+  // Authenticated deployment probe (maintenance scripts read ok, branchImplementation
+  // and codexPendingApprovals). Server paths and file-access policy are not exposed;
+  // the public liveness/readiness probe is GET /healthz.
   app.get("/api/health", async (request) => ({
     ok: true,
     branchImplementation: "load-balanced-native-v3",
     codexPendingApprovals: bridge.getPendingServerRequests().length,
-    projectRoot: serverConfig.projectRoot,
-    allowOutsideProjectRoot: serverConfig.allowOutsideProjectRoot,
     systemDirectoryPickerAvailable: systemDirectoryPickerAvailableForRequest(request),
     threadContextFeatureEnabled,
     defaults
@@ -1206,7 +1233,10 @@ export function registerRoutes(app: FastifyInstance, bridge: CodexBridge, store:
           }
         };
       }
-      const snapshots = await bridge.refreshAccountData(request.query.refresh === "true", request.query.refresh === "retry");
+      // Answer from the shared snapshot; refresh=true/retry only schedule a background re-read
+      // (60 s per account) and the response says so via `refreshing` and per-account times.
+      const { accounts: snapshots, refreshing } = await bridge.readAccountPool(
+        request.query.refresh === "true" ? "refresh" : request.query.refresh === "retry" ? "retry" : "cached");
       const threadId = request.query.threadId?.trim();
       const currentThreadAccount = bridge.getKnownThreadAccount(threadId);
       const owner = threadId ? store.getThreadOwner(threadId) : null;
@@ -1226,6 +1256,8 @@ export function registerRoutes(app: FastifyInstance, bridge: CodexBridge, store:
             health: entry.health,
             selectedForNewThreads: entry.selectedForNewThreads,
             routingBlocked: entry.routingBlocked ?? false,
+            routingBlockedReason: entry.routingBlockedReason ?? null,
+            refreshing: entry.refreshing ?? false,
             quotaLogout: entry.quotaLogout,
             assignedThreadCount: entry.assignedThreadCount,
             activeRequests: entry.activeRequests,
@@ -1234,6 +1266,7 @@ export function registerRoutes(app: FastifyInstance, bridge: CodexBridge, store:
             limitsUpdatedAt: entry.limitsUpdatedAt ?? null,
             quota: sanitizeCodexQuota(entry.account, entry.limits, entry.usage, entry.errors)
           })),
+          refreshing,
           updatedAt: new Date().toISOString()
         }
       };
@@ -1670,7 +1703,8 @@ export function registerRoutes(app: FastifyInstance, bridge: CodexBridge, store:
   });
 
   app.get<{ Params: { id: string }; Querystring: { path?: string } }>("/api/projects/:id/files/preview", async (request, reply) => {
-    const project = store.getProject(request.params.id, userIdFromRequest(request, store));
+    const userId = userIdFromRequest(request, store);
+    const project = store.getProject(request.params.id, userId);
     if (!project) {
       return reply.code(404).send({ error: "Project not found." });
     }
@@ -1681,12 +1715,14 @@ export function registerRoutes(app: FastifyInstance, bridge: CodexBridge, store:
     try {
       const target = resolveProjectFilePath(project.rootPath, request.query.path, {
         allowOutsideRoot: serverConfig.allowOutsideProjectRoot,
-        allowLegacyUploadRoots: [uploadRoot]
+        allowLegacyUploadRoots: [uploadRoot],
+        uploadOwner: uploadOwnerRestriction(userId)
       });
       const stat = fs.statSync(target.filePath);
       if (!stat.isFile()) {
         return reply.code(400).send({ error: "Path is not a file." });
       }
+      reply.header("X-Content-Type-Options", "nosniff");
 
       const kind = fileKind(target.filePath);
       let content: string | undefined;
@@ -1718,7 +1754,8 @@ export function registerRoutes(app: FastifyInstance, bridge: CodexBridge, store:
   });
 
   app.get<{ Params: { id: string }; Querystring: { path?: string } }>("/api/projects/:id/files/raw", async (request, reply) => {
-    const project = store.getProject(request.params.id, userIdFromRequest(request, store));
+    const userId = userIdFromRequest(request, store);
+    const project = store.getProject(request.params.id, userId);
     if (!project) {
       return reply.code(404).send({ error: "Project not found." });
     }
@@ -1729,7 +1766,8 @@ export function registerRoutes(app: FastifyInstance, bridge: CodexBridge, store:
     try {
       const target = resolveProjectFilePath(project.rootPath, request.query.path, {
         allowOutsideRoot: serverConfig.allowOutsideProjectRoot,
-        allowLegacyUploadRoots: [uploadRoot]
+        allowLegacyUploadRoots: [uploadRoot],
+        uploadOwner: uploadOwnerRestriction(userId)
       });
       const stat = fs.statSync(target.filePath);
       if (!stat.isFile()) {
@@ -1737,6 +1775,7 @@ export function registerRoutes(app: FastifyInstance, bridge: CodexBridge, store:
       }
       const filename = path.basename(target.filePath);
       return reply
+        .headers(rawFileSecurityHeaders(target.filePath))
         .type(mimeTypeForPath(target.filePath))
         .header("Content-Length", String(stat.size))
         .header("Content-Disposition", inlineContentDisposition(filename))
@@ -1756,7 +1795,8 @@ export function registerRoutes(app: FastifyInstance, bridge: CodexBridge, store:
     try {
       const input = sendLocalFileSchema.parse(request.body);
       const target = resolveProjectFilePath(project.rootPath, input.path, {
-        allowOutsideRoot: serverConfig.allowOutsideProjectRoot
+        allowOutsideRoot: serverConfig.allowOutsideProjectRoot,
+        uploadOwner: uploadOwnerRestriction(userId)
       });
       const stat = fs.statSync(target.filePath);
       if (!stat.isFile()) {

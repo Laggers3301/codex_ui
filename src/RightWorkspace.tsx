@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode, type MouseEvent } from "react";
 import { Browser, Terminal, FileCode, FileEditing, FileText, FolderOpen, LayoutOne, List, People, Plus, X, Target, Link, RightBar, Clock, Chat } from "./PanelIcons";
+import { RenderBoundary } from "./RenderBoundary";
 import "./rightWorkspace.css";
 
 const icons = { overview: List, chat: Chat, browser: Browser, terminal: Terminal, diff: FileCode, agents: People, remote: FolderOpen, goal: Target, schedules: Clock, outputs: FileText, sources: Link, preview: FileText, writing: FileEditing, feishu: FileText, resources: LayoutOne, communication: Chat, panel: RightBar, plus: Plus, close: X, layout: LayoutOne };
@@ -78,8 +79,8 @@ export function RightWorkspace({ scope, open, active, width, tabs, overview, onS
       <button type="button" className="rightWorkspaceControl" title="隐藏右栏（Ctrl+Shift+B）" aria-label="隐藏右栏" onClick={onHide}><WorkspaceIcon name="panel" /></button>
     </header>
     <div className="rightWorkspaceStage">
-      <section className={`rightWorkspacePane${active === "overview" ? " active" : ""}`} id="right-pane-overview" role="tabpanel" aria-labelledby="right-tab-overview" aria-hidden={active !== "overview"} inert={active !== "overview"}>{overview}</section>
-      {tabs.map(tab => <section className={`rightWorkspacePane${active === tab.id ? " active" : ""}${tab.closing || closing.includes(tab.id) ? " closing" : ""}`} key={tab.id} id={`right-pane-${tab.id}`} role="tabpanel" aria-labelledby={`right-tab-${tab.id}`} aria-hidden={active !== tab.id} inert={active !== tab.id}>{tab.content}</section>)}
+      <section className={`rightWorkspacePane${active === "overview" ? " active" : ""}`} id="right-pane-overview" role="tabpanel" aria-labelledby="right-tab-overview" aria-hidden={active !== "overview"} inert={active !== "overview"}><RenderBoundary scope="panel" resetKey={scope} label="会话概览">{overview}</RenderBoundary></section>
+      {tabs.map(tab => <section className={`rightWorkspacePane${active === tab.id ? " active" : ""}${tab.closing || closing.includes(tab.id) ? " closing" : ""}`} key={tab.id} id={`right-pane-${tab.id}`} role="tabpanel" aria-labelledby={`right-tab-${tab.id}`} aria-hidden={active !== tab.id} inert={active !== tab.id}><RenderBoundary scope="panel" resetKey={scope} label={`${tab.title}窗口`} onClose={() => closeTab(tab)}>{tab.content}</RenderBoundary></section>)}
     </div>
   </aside>;
 }

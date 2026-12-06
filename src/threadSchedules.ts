@@ -1,5 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { getApiUserId } from "./api";
+import { onThreadEvent, turnCompletedEvent } from "./threadEvents";
+
+/** Refresh cadence while something can change on its own: an enabled schedule, or the open schedules window. */
+export const scheduleWatchMs = 60_000;
 
 export type ScheduleKind = "once" | "interval" | "daily" | "weekdays" | "weekly";
 export interface ThreadSchedule {
@@ -52,6 +56,10 @@ export function useThreadSchedules(projectId: string, threadId: string) {
   const loading = loadedScope !== scope;
   const schedules = result.scope === scope ? result.schedules : [];
   const error = result.scope === scope ? result.error : "";
+  const [watchers, setWatchers] = useState(0);
+  /** The schedules window registers while it is open; returns the unregister function. */
+  const watch = useCallback(() => { setWatchers(count => count + 1); return () => setWatchers(count => count - 1); }, []);
+  const anyEnabled = schedules.some(schedule => schedule.enabled);
   const refresh = useCallback(async () => {
     if (scopeRef.current !== scope) return;
     if (!projectId || !threadId) { setResult({scope, schedules: [], error: ""}); setLoadedScope(scope); return; }
@@ -87,8 +95,24 @@ export function useThreadSchedules(projectId: string, threadId: string) {
     };
     setResult({scope, schedules: [], error: ""}); setLoadedScope("");
     void load();
-    const timer = window.setInterval(() => { if (!document.hidden && !disposed) void refresh(); }, 60_000);
-    return () => { disposed = true; initial.abort(); ++requestId.current; window.clearInterval(timer); };
+    return () => { disposed = true; initial.abort(); ++requestId.current; };
   }, [scope, projectId, threadId, refresh]);
-  return { projectId, threadId, schedules, loading, error, refresh, setError };
+  // A thread without enabled schedules only changes when someone edits it: here (which refreshes
+  // after saving) or an agent through the schedules tool, whose turn then ends. It used to be read
+  // every minute for every selected thread although almost none has a schedule.
+  const watching = watchers > 0;
+  useEffect(() => {
+    if (!projectId || !threadId || (!anyEnabled && !watching)) return;
+    const timer = window.setInterval(() => { if (!document.hidden) void refresh(); }, scheduleWatchMs);
+    return () => window.clearInterval(timer);
+  }, [projectId, threadId, anyEnabled, watching, refresh]);
+  useEffect(() => {
+    if (!projectId || !threadId) return;
+    let lastWake = Date.now();
+    const wake = () => { if (!document.hidden && Date.now() - lastWake >= scheduleWatchMs) { lastWake = Date.now(); void refresh(); } };
+    const stop = onThreadEvent(turnCompletedEvent, threadId, () => void refresh());
+    document.addEventListener("visibilitychange", wake);
+    return () => { stop(); document.removeEventListener("visibilitychange", wake); };
+  }, [projectId, threadId, refresh]);
+  return { projectId, threadId, schedules, loading, error, refresh, setError, watch };
 }

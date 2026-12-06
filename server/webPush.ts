@@ -48,7 +48,7 @@ function pushRetryDelayMs(): number {
 export async function sendUserPush(
   store: ProjectStore,
   userId: string,
-  payload: { type: "completed" | "approval" | "question" | "failed" | "test"; threadId: string; projectId?: string; title: string; body: string; preview?: string }
+  payload: { type: "completed" | "approval" | "question" | "failed" | "test" | "account"; threadId: string; projectId?: string; title: string; body: string; preview?: string }
 ): Promise<{ subscriptions: number; accepted: number; failed: number }> {
   const subscriptions = store.listPushSubscriptions(userId);
   if (!subscriptions.length) return { subscriptions: 0, accepted: 0, failed: 0 };
@@ -56,7 +56,8 @@ export async function sendUserPush(
   const results = await Promise.all(subscriptions.map(async (subscription) => {
     try {
       const { preview, ...message } = payload;
-      if (subscription.includePreview !== false) {
+      // Account alerts concern no conversation: keep their own title and body.
+      if (subscription.includePreview !== false && payload.type !== "account") {
         const name = pushPreviewText(store.getThreadOwner(payload.threadId)?.displayName || "Codex 对话", 48);
         // A failure title already names the cause ("上游容量不足，已自动中断"), so it is kept as the label.
         message.title = `${name} · ${payload.type === "question" ? "等待回答" : payload.type === "completed" ? "回答完成" : payload.type === "approval" ? "等待批准" : payload.type === "failed" ? payload.title : "通知测试"}`;

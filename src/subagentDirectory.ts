@@ -14,7 +14,12 @@ export function sameSubagentDirectory(current: SubagentThreadSummary[], next: Su
   });
 }
 
-/** Discover this thread's children independently of its history window. */
+/** Refresh while the parent turn runs (children report progress). */
+export const subagentPollRunningMs = 5_000;
+/** Children still marked running after the parent turn ended (usually finishing or stale). */
+export const subagentPollIdleMs = 15_000;
+
+/** Discover this thread's children independently of its history window. Hidden pages do not poll. */
 export function useSubagentDirectory(userId: string, projectId: string | undefined, threadId: string | undefined, enabled: boolean, parentRunning: boolean): { rows: SubagentThreadSummary[]; page?: SubagentDirectoryPage } {
   const scope = `${userId}:${projectId ?? ""}:${threadId ?? ""}`;
   const [snapshot, setSnapshot] = useState<{ scope: string; rows: SubagentThreadSummary[]; page?: SubagentDirectoryPage } | null>(null);
@@ -22,19 +27,30 @@ export function useSubagentDirectory(userId: string, projectId: string | undefin
     if (!enabled || !projectId || !threadId) return;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let parkedWhileHidden = false;
+    const later = (delayMs: number) => {
+      timer = setTimeout(() => {
+        // A hidden page skips the read and resumes as soon as it is shown again.
+        if (document.hidden) { parkedWhileHidden = true; return; }
+        void load();
+      }, delayMs);
+    };
     const load = async () => {
       try {
         const response = await listSubagentThreads(projectId, threadId, controller.signal);
         if (controller.signal.aborted) return;
         setSnapshot(current => current?.scope === scope && sameSubagentDirectory(current.rows, response.data) && JSON.stringify(current.page) === JSON.stringify(response.page) ? current : { scope, rows: response.data, page: response.page });
-        if (parentRunning || (response.page?.activeCount ?? 0) > 0 || response.data.some(agent => ["running", "waiting", "dispatched"].includes(agent.state))) timer = setTimeout(load, 5000);
+        const childrenActive = (response.page?.activeCount ?? 0) > 0 || response.data.some(agent => ["running", "waiting", "dispatched"].includes(agent.state));
+        if (parentRunning || childrenActive) later(parentRunning ? subagentPollRunningMs : subagentPollIdleMs);
       } catch {
         // A historical entry remains readable even during a transient outage.
-        if (!controller.signal.aborted && parentRunning) timer = setTimeout(load, 10000);
+        if (!controller.signal.aborted && parentRunning) later(10_000);
       }
     };
+    const shown = () => { if (!document.hidden && parkedWhileHidden) { parkedWhileHidden = false; void load(); } };
+    document.addEventListener("visibilitychange", shown);
     void load();
-    return () => { controller.abort(); clearTimeout(timer); };
+    return () => { controller.abort(); clearTimeout(timer); document.removeEventListener("visibilitychange", shown); };
   }, [scope, projectId, threadId, enabled, parentRunning]);
   return enabled && snapshot?.scope === scope ? snapshot : emptyDirectory;
 }

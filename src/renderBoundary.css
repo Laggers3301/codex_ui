@@ -11,3 +11,19 @@
 .messageRenderFallback pre { white-space: pre-wrap; font: inherit; max-height: 50vh; overflow: auto; }
 .messageRenderFallback button { font: inherit; color: inherit; background: transparent; border: 1px solid var(--border, #5555); border-radius: 8px; padding: 6px 10px; }
 .messageRenderFallback small, .appRenderFallback small { display: block; margin-top: 8px; opacity: .7; overflow-wrap: anywhere; }
+.panelRenderFallback {
+  margin: 12px;
+  padding: 14px 16px;
+  border: 1px solid var(--border, #5555);
+  border-radius: 12px;
+  color: inherit;
+  font: inherit;
+  overflow-wrap: anywhere;
+}
+.panelRenderFallback p { margin: 0 0 10px; }
+.panelRenderFallbackActions { display: flex; flex-wrap: wrap; gap: 8px; }
+.panelRenderFallbackActions button { font: inherit; color: inherit; background: transparent; border: 1px solid var(--border, #5555); border-radius: 8px; padding: 6px 12px; cursor: pointer; }
+.panelRenderFallback small { display: block; margin-top: 8px; opacity: .7; }
+.modalBackdrop .settingsDialog.panelRenderFallbackDialog { width: min(420px, calc(100vw - 32px)); min-width: 0; height: auto; max-height: none; padding: 4px; resize: none; }
+.modalBackdrop .panelRenderFallbackDialog .panelRenderFallback { margin: 0; border: 0; }
+.modalBackdrop .panelRenderFallbackDialog .panelRenderFallbackActions button { border: 1px solid var(--border, #5555); background: transparent; }

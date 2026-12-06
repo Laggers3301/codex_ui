@@ -417,6 +417,12 @@ export class ProjectStore {
     this.db.close();
   }
 
+  /** Health probe: one trivial query against the main database (throws when unusable). */
+  ping(): void {
+    const row = this.db.prepare("SELECT 1 AS ok").get() as { ok?: number } | undefined;
+    if (row?.ok !== 1) throw new Error("Database health query returned an unexpected row.");
+  }
+
   listUsers(): UserProfile[] {
     const rows = this.db.prepare("SELECT * FROM users ORDER BY updated_at DESC, name ASC").all() as UserRow[];
     return rows.map(toUser);
@@ -665,6 +671,12 @@ export class ProjectStore {
   }
 
   deleteProject(id: string, userId = DEFAULT_USER_ID): boolean {
+    // Removing a project from the sidebar must not erase who ran its conversations: keep the
+    // attribution (usage, leaderboard) before the ownership rows go.
+    this.db.prepare(
+      `INSERT OR REPLACE INTO thread_owner_archive (thread_id, user_id, project_id, root_path, removed_at, reason)
+       SELECT thread_id, user_id, project_id, root_path, ?, 'project_deleted' FROM thread_owners WHERE project_id = ? AND user_id = ?`
+    ).run(new Date().toISOString(), id, userId);
     this.db.prepare("DELETE FROM unuse WHERE project_id = ? AND user_id = ?").run(id, userId);
     this.db.prepare("DELETE FROM thread_owners WHERE project_id = ? AND user_id = ?").run(id, userId);
     const result = this.db.prepare("DELETE FROM projects WHERE id = ? AND user_id = ?").run(id, userId);
@@ -766,6 +778,17 @@ export class ProjectStore {
     if (cleanThreadId) {
       this.db.prepare("UPDATE thread_owners SET updated_at = ? WHERE thread_id = ?").run(new Date().toISOString(), cleanThreadId);
     }
+  }
+
+  /** Who ran a conversation, for usage attribution only (never for access): the live owner,
+   * or the owner recorded before its project was removed. */
+  getThreadAttributionUserId(threadId: string): string | null {
+    const cleanThreadId = threadId.trim();
+    if (!cleanThreadId) return null;
+    const live = this.db.prepare("SELECT user_id FROM thread_owners WHERE thread_id = ?").get(cleanThreadId) as { user_id: string } | undefined;
+    if (live) return live.user_id;
+    const archived = this.db.prepare("SELECT user_id FROM thread_owner_archive WHERE thread_id = ?").get(cleanThreadId) as { user_id: string } | undefined;
+    return archived?.user_id ?? null;
   }
 
   getThreadOwner(threadId: string): ThreadOwner | null {
@@ -1153,6 +1176,18 @@ export class ProjectStore {
     this.migrateProjectsTable();
     this.createThreadOwnersTable();
     this.createUnuseTable();
+    // Attribution outlives a removed project. thread_owners rows (and their FK children) go with
+    // the project, which left those conversations' usage unattributable; no FKs here on purpose.
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS thread_owner_archive (
+        thread_id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        root_path TEXT NOT NULL,
+        removed_at TEXT NOT NULL,
+        reason TEXT NOT NULL
+      );
+    `);
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS project_hook_trust (
         user_id TEXT NOT NULL,
