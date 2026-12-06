@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
+import { readFileSync } from "node:fs";
 import { expect, it, vi } from "vitest";
 import { useMobileComposerControls } from "./useMobileComposerControls";
 
@@ -106,4 +107,59 @@ it("keeps inline activity readable after keyboard blur and releases it on outsid
     expect(element.dataset.mobileDetailOpen).toBeUndefined();
     await act(async () => root.unmount());expect(vi.getTimerCount()).toBe(0);
   } finally { if(mount.childNodes.length)await act(async()=>root.unmount());element.remove();mount.remove();vi.useRealTimers();vi.unstubAllGlobals(); }
+});
+
+it("mirrors focus, open menus and folded extras of the composer as attributes", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("matchMedia", () => ({ matches: true }));
+  const element = document.createElement("div"), mount = document.createElement("div"), outside = document.createElement("button");
+  element.innerHTML = '<div class="composerBody"><div class="composerRichEditor"><div class="composerRichInput" contenteditable="true" tabindex="0"></div></div><div class="composerTools"><button>Model</button></div></div><input class="queuedEditInput">';
+  document.body.append(element, mount, outside);
+  const root = createRoot(mount), settle = () => new Promise(resolve => setTimeout(resolve, 0));
+  function Fixture() { useMobileComposerControls(element); return null; }
+  try {
+    await act(async () => root.render(<Fixture />));
+    expect(element.dataset.mobileFocusInside).toBeUndefined();
+    element.querySelector<HTMLElement>(".composerRichInput")!.focus(); await settle();
+    expect(element.dataset.mobileFocusInside).toBe("true");
+    element.querySelector<HTMLElement>(".queuedEditInput")!.focus(); await settle();
+    expect(element.dataset.mobileFocusInside).toBe("true");
+    outside.focus(); await settle();
+    expect(element.dataset.mobileFocusInside).toBeUndefined();
+    const select = document.createElement("div"); select.className = "polishedSelect";
+    element.querySelector(".composerTools")!.append(select); await settle();
+    expect(element.dataset.mobileOverlayOpen).toBeUndefined();
+    select.classList.add("open"); await settle();
+    expect(element.dataset.mobileOverlayOpen).toBe("true");
+    select.classList.remove("open"); await settle();
+    expect(element.dataset.mobileOverlayOpen).toBeUndefined();
+    const popover = document.createElement("aside"); popover.className = "threadStatusPopover";
+    element.prepend(popover); await settle();
+    expect(element.dataset.mobileOverlayOpen).toBe("true");
+    popover.remove(); await settle();
+    const strip = document.createElement("div"); strip.className = "queuedSubmissionStrip";
+    element.append(strip); await settle();
+    expect(element.dataset.mobileFoldedExtras).toBe("true");
+    strip.remove(); await settle();
+    expect(element.dataset.mobileFoldedExtras).toBeUndefined();
+    element.append(strip); await settle();
+    await act(async () => root.unmount());
+    expect(element.dataset.mobileFoldedExtras).toBeUndefined();
+    element.querySelector<HTMLElement>(".composerRichInput")!.focus(); await settle();
+    expect(element.dataset.mobileFocusInside).toBeUndefined();
+  } finally {
+    if (mount.childNodes.length) await act(async () => root.unmount());
+    element.remove(); mount.remove(); outside.remove(); vi.unstubAllGlobals();
+  }
+});
+
+it("keeps :has() out of the idle phone capsule rules", () => {
+  // Any :has() there made Chromium restyle the whole conversation on each streamed insertion.
+  const css = readFileSync("src/composerLiquidGlass.css", "utf8");
+  const idleRules = css.split("\n").filter(line => line.includes("[data-mobile-idle]"));
+  expect(idleRules.length).toBeGreaterThanOrEqual(12);
+  expect(idleRules.filter(line => line.includes(":has("))).toEqual([]);
+  expect(css).toContain(":not([data-mobile-focus-inside])");
+  expect(css).toContain(":not([data-mobile-overlay-open])");
+  expect(css).toContain("[data-mobile-folded-extras]");
 });
