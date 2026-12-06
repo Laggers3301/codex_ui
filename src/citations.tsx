@@ -1,5 +1,6 @@
 import { createContext, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from "react";
 import { createPortal } from "react-dom";
+import { Globe } from "lucide-react";
 import { readThreadCitations, type CitationSource } from "./api";
 
 /**
@@ -83,6 +84,20 @@ function siteLabel(source: CitationSource): string {
   return host.replace(/^www\./i, "");
 }
 
+function hostOf(source: CitationSource): string {
+  try { return new URL(source.url).hostname.replace(/^www\./i, ""); } catch { return source.domain; }
+}
+
+// Sites without an icon fall back to a globe once and are not asked for again.
+const missingIcons = new Set<string>();
+function SiteIcon({ source }: { source: CitationSource }) {
+  const host = hostOf(source);
+  const [failed, setFailed] = useState(() => !host || missingIcons.has(host));
+  if (failed) return <Globe className="citationFavicon citationFaviconFallback" size={12} strokeWidth={2} aria-hidden="true" />;
+  return <img className="citationFavicon" src={`/api/favicons/${encodeURIComponent(host)}`} alt="" aria-hidden="true" width={14} height={14} loading="lazy" decoding="async"
+    onError={() => { missingIcons.add(host); setFailed(true); }} />;
+}
+
 export function CitationChip({ spec }: { spec: string }) {
   const scope = useContext(CitationScopeContext);
   const isFile = spec.startsWith("file~");
@@ -92,20 +107,31 @@ export function CitationChip({ spec }: { spec: string }) {
   useEffect(() => { if (!isFile) want(scope, refs); }, [scope, refsKey, isFile]); // eslint-disable-line react-hooks/exhaustive-deps
   // The source list is portaled with fixed coordinates: inside the transcript it
   // was clipped by the message column's overflow near the right edge.
-  const [popover, setPopover] = useState<CSSProperties | null>(null);
+  const [popover, setPopover] = useState<{ style: CSSProperties; placement: "below" | "above" } | null>(null);
+  // Like the other floating menus, the list stays mounted for a short exit motion.
+  const [closing, setClosing] = useState(false);
+  const closeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const open = popover !== null;
   const groupRef = useRef<HTMLSpanElement>(null);
   const moreRef = useRef<HTMLButtonElement>(null);
   const popoverRef = useRef<HTMLSpanElement>(null);
+  const closePopover = useRef(() => {});
+  closePopover.current = () => {
+    if (!popover || closing) return;
+    setClosing(true);
+    const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+    closeTimer.current = setTimeout(() => { closeTimer.current = null; setPopover(null); setClosing(false); }, reduced ? 0 : 200);
+  };
+  useEffect(() => () => { if (closeTimer.current) clearTimeout(closeTimer.current); }, []);
   useEffect(() => {
     if (!open) return;
     const close = (event: Event) => {
       const target = event.target as Node | null;
       if (event.type === "pointerdown" && (groupRef.current?.contains(target) || popoverRef.current?.contains(target))) return;
       if (event.type === "scroll" && popoverRef.current?.contains(target)) return;
-      setPopover(null);
+      closePopover.current();
     };
-    const escape = (event: KeyboardEvent) => { if (event.key === "Escape") setPopover(null); };
+    const escape = (event: KeyboardEvent) => { if (event.key === "Escape") closePopover.current(); };
     document.addEventListener("pointerdown", close);
     document.addEventListener("scroll", close, true);
     window.addEventListener("resize", close);
@@ -118,13 +144,17 @@ export function CitationChip({ spec }: { spec: string }) {
     };
   }, [open]);
   const toggle = () => {
-    if (open) { setPopover(null); return; }
+    if (open && !closing) { closePopover.current(); return; }
+    if (closeTimer.current) { clearTimeout(closeTimer.current); closeTimer.current = null; }
+    setClosing(false);
     const rect = moreRef.current?.getBoundingClientRect();
     if (!rect) return;
     const width = Math.min(416, window.innerWidth - 16);
     const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
     const below = window.innerHeight - rect.bottom > 220 || rect.top < 220;
-    setPopover(below ? { left, top: rect.bottom + 6, maxWidth: width } : { left, bottom: window.innerHeight - rect.top + 6, maxWidth: width });
+    setPopover(below
+      ? { placement: "below", style: { left, top: rect.bottom + 6, maxWidth: width } }
+      : { placement: "above", style: { left, bottom: window.innerHeight - rect.top + 6, maxWidth: width } });
   };
 
   if (isFile) return <span className="citationChip citationFile" title={`引用了上传的文件（${refs.join("、")}）`}>文件</span>;
@@ -139,15 +169,15 @@ export function CitationChip({ spec }: { spec: string }) {
   const describe = (source: CitationSource) => `${source.title || siteLabel(source)}\n${source.url}`;
   return (
     <span className="citationGroup" ref={groupRef}>
-      <a className="citationChip" href={first.url} target="_blank" rel="noopener noreferrer" title={describe(first)}>{siteLabel(first)}</a>
+      <a className="citationChip" href={first.url} target="_blank" rel="noopener noreferrer" title={describe(first)}><SiteIcon source={first} /><span className="citationLabel">{siteLabel(first)}</span></a>
       {rest.length ? (
         <button ref={moreRef} type="button" className="citationChip citationMore" aria-expanded={open} aria-label={`另外 ${rest.length} 个来源`} onClick={toggle}>+{rest.length}</button>
       ) : null}
       {popover ? createPortal(
-        <span ref={popoverRef} className="citationPopover" role="menu" style={popover}>
+        <span ref={popoverRef} className={`citationPopover${closing ? " closing" : ""}`} data-placement={popover.placement} role="menu" style={popover.style}>
           {sources.map(source => (
-            <a key={source.url} role="menuitem" href={source.url} target="_blank" rel="noopener noreferrer" title={source.url} onClick={() => setPopover(null)}>
-              <span className="citationPopoverSite">{siteLabel(source)}</span>
+            <a key={source.url} role="menuitem" href={source.url} target="_blank" rel="noopener noreferrer" title={source.url} onClick={() => closePopover.current()}>
+              <span className="citationPopoverSite"><SiteIcon source={source} />{siteLabel(source)}</span>
               <span className="citationPopoverTitle">{source.title || source.url}</span>
             </a>
           ))}

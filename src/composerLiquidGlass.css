@@ -92,7 +92,7 @@
 .conversation > .composer.composerLiquidGlass .composerControlRow .voiceButton.recording { color:var(--text) !important; }
 .conversation > .composer.composerLiquidGlass .composerControlRow .v2FastModeButtonActive { background:var(--ui-control-glass-active) !important; color:var(--ui-content) !important; }
 .conversation > .composer.composerLiquidGlass .composerControlRow button:focus-visible { outline:2px solid var(--ui-content-muted); outline-offset:3px; }
-:is(.composerLiquidGlass .groupedModelMenu,.composerLiquidGlass .groupedModelCascade,.composerSlashMenu,#v2PlusMenu,.contextDialog,.composerLiquidGlass .composerFormatToolbar,.composerLiquidGlass .composerFormatTypeMenu,.composerLiquidGlass .voiceNotice) {
+:is(.composerSlashMenu,#v2PlusMenu,.contextDialog,.composerLiquidGlass .composerFormatToolbar,.composerLiquidGlass .composerFormatTypeMenu,.composerLiquidGlass .voiceNotice) {
   border:0 !important;
   background:var(--mobile-floating-surface,var(--composer-menu-fill,var(--ui-glass-background))) !important;
   box-shadow:var(--mobile-floating-shadow,inset 0 .5px 0 rgba(255,255,255,.06),var(--ui-glass-shadow)) !important;

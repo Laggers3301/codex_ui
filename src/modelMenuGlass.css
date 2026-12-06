@@ -1,0 +1,25 @@
+/* 模型菜单（一级 + 级联子菜单）的液态玻璃。
+   子菜单是一级菜单的子元素、却显示在它外侧；一级菜单自身带 backdrop-filter 时会成为子菜单的
+   “背景根”，子菜单的模糊只能取到一级菜单框内的内容，于是背后的正文清晰透出。
+   改为由不带滤镜的 ::before 层承担底色与模糊，元素本身不再是背景根。 */
+.groupedModelPicker :is(.groupedModelMenu, .groupedModelCascade)::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  pointer-events: none;
+  background: var(--mobile-floating-surface, var(--composer-menu-fill, var(--ui-glass-background)));
+  -webkit-backdrop-filter: blur(24px) saturate(1.25);
+  backdrop-filter: blur(24px) saturate(1.25);
+}
+.conversation > .composer.composerLiquidGlass .groupedModelPicker .groupedModelCascade {
+  box-shadow: var(--mobile-floating-shadow, inset 0 .5px 0 rgba(255, 255, 255, .06), var(--ui-glass-shadow));
+}
+/* 切换分组：新子菜单重新弹出，旧的一组在下面淡出 */
+.groupedModelCascade.groupedModelLeaving {
+  z-index: 0;
+  pointer-events: none;
+  animation: uiGlassSurfaceExit .2s cubic-bezier(.4, 0, .7, 1) both;
+}
+@media (prefers-reduced-motion: reduce) { .groupedModelCascade.groupedModelLeaving { display: none; } }

@@ -46,6 +46,7 @@ import { isProjectLocalHook, listHooksForProject } from "./hookTrust.js";
 import { assertRepositoryWithinProject, createManagedWorktree, discoverGitRepositories, removeManagedWorktree } from "./worktree.js";
 import { indexedItemStartOffset, locateIndexedThreadItem, readIndexedThreadItem, readIndexedThreadPage, warmThreadIndex } from "./threadEventIndex.js";
 import { isCitationRef, resolveCitationRefs, type CitationMap } from "./citationIndex.js";
+import { siteFavicon } from "./faviconProxy.js";
 import {displayPath,displayTransfer,readMigrationDisplay,migrationDisplayItem} from './migrationDisplay.js';
 import { branchHistoryAncestors, readBranchHistoryItem, readBranchHistoryPage } from "./branchHistory.js";
 import { searchChatThreadHits, searchChatThreads, searchMigrationDisplayHits, startChatSearch } from "./chatSearch.js";
@@ -2966,6 +2967,20 @@ export function registerRoutes(app: FastifyInstance, bridge: CodexBridge, store:
     } catch (error) {
       return reply.code(502).send({ error: error instanceof Error ? error.message : String(error) });
     }
+  });
+
+  // Site icons for citation chips, fetched by the server from a fixed icon service
+  // and cached; only raster images are ever returned (see faviconProxy.ts).
+  app.get<{ Params: { domain: string } }>("/api/favicons/:domain", async (request, reply) => {
+    userIdFromRequest(request, store);
+    const icon = await siteFavicon(request.params.domain);
+    if (!icon) return reply.code(404).header("Cache-Control", "private, max-age=86400").send({ error: "No icon for this site." });
+    return reply
+      .header("Content-Type", icon.type)
+      .header("Cache-Control", "private, max-age=604800")
+      .header("X-Content-Type-Options", "nosniff")
+      .header("Content-Security-Policy", "default-src 'none'")
+      .send(icon.body);
   });
 
   app.get<{ Params: { threadId: string; itemId: string }; Querystring: { projectId?: string } }>("/api/threads/:threadId/items/:itemId/output", async (request, reply) => {

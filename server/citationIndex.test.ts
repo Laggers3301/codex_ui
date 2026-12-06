@@ -71,3 +71,10 @@ describe("citation sources", () => {
     expect((await resolveCitationRefs(file, ["turn2search1"])).turn2search1?.url).toBe("https://replaced.example/");
   });
 });
+
+describe("source URL corrections", () => {
+  it("rewrites the mangled GitHub Fastly host the search index sometimes returns", () => {
+    const [[, source]] = extractCitationSources(searchEnd("turn26search6", "https://ithub.global.ssl.fastly.net/GalaxyGeneralRobotics/Click-and-Traverse", "GitHub - Click-and-Traverse"));
+    expect(source).toEqual({ url: "https://github.com/GalaxyGeneralRobotics/Click-and-Traverse", title: "GitHub - Click-and-Traverse", domain: "github.com" });
+  });
+});

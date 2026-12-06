@@ -24,18 +24,24 @@ export function isCitationRef(value: string): boolean {
   return value.length > 0 && value.length <= 64 && refPattern.test(value);
 }
 
+// The search index sometimes returns GitHub pages under a mangled Fastly host
+// ("ithub.global.ssl.fastly.net"), which does not serve them.
+const githubMirrorHost = /^g?ithub\.global\.ssl\.fastly\.net$/i;
+
 function safeUrl(value: unknown): string | null {
   if (typeof value !== "string" || value.length > 4096) return null;
   try {
     const url = new URL(value);
-    return url.protocol === "https:" || url.protocol === "http:" ? url.toString() : null;
+    if (url.protocol !== "https:" && url.protocol !== "http:") return null;
+    if (githubMirrorHost.test(url.hostname)) { url.protocol = "https:"; url.hostname = "github.com"; }
+    return url.toString();
   } catch {
     return null;
   }
 }
 
 function domainOf(url: string, given: unknown): string {
-  if (typeof given === "string" && given.trim()) return given.trim().replace(/^www\./i, "").slice(0, 120);
+  if (typeof given === "string" && given.trim() && !githubMirrorHost.test(given.trim())) return given.trim().replace(/^www\./i, "").slice(0, 120);
   try { return new URL(url).hostname.replace(/^www\./i, ""); } catch { return ""; }
 }
 
@@ -192,7 +198,9 @@ export async function resolveCitationRefs(file: string, refs: string[], maxOffse
   const result: CitationMap = {};
   for (const ref of wanted) {
     const row = query.get(file, ref, limit) as { url?: string; title?: string; domain?: string } | undefined;
-    if (row?.url) result[ref] = { url: row.url, title: row.title ?? "", domain: row.domain ?? "" };
+    // Rows indexed before a normalisation rule existed are corrected on the way out.
+    const url = row?.url ? safeUrl(row.url) : null;
+    if (url) result[ref] = { url, title: row!.title ?? "", domain: domainOf(url, row!.domain) };
   }
   return result;
 }

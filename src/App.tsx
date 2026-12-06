@@ -685,6 +685,20 @@ export function ModelGroupedSelect({
   const [lastBranch, setLastBranch] = useState<"gpt" | "claude" | "domestic">("domestic");
   const [provider, setProvider] = useState<ModelPickerSection | null>(null);
   const [lastProvider, setLastProvider] = useState<ModelPickerSection>("doubao");
+  // Switching group remounts the cascade (its rise motion plays again) while the
+  // previous group fades out underneath it.
+  const [branchSwap, setBranchSwap] = useState<{ serial: number; leaving: "gpt" | "claude" | "domestic" | null }>({ serial: 0, leaving: null });
+  const [providerSwap, setProviderSwap] = useState<{ serial: number; leaving: ModelPickerSection | null }>({ serial: 0, leaving: null });
+  useEffect(() => {
+    if (!branchSwap.leaving) return;
+    const timer = window.setTimeout(() => setBranchSwap((current) => ({ ...current, leaving: null })), 220);
+    return () => window.clearTimeout(timer);
+  }, [branchSwap]);
+  useEffect(() => {
+    if (!providerSwap.leaving) return;
+    const timer = window.setTimeout(() => setProviderSwap((current) => ({ ...current, leaving: null })), 220);
+    return () => window.clearTimeout(timer);
+  }, [providerSwap]);
   const menuPresence = useExitPresence(open);
   usePopoverEscape(menuPresence.present, () => {
     setOpen(false);
@@ -726,15 +740,18 @@ export function ModelGroupedSelect({
   const modelNames = [...new Set(visibleProfiles.map((profile) => profile.model))];
   const groupCount = (group: ModelPickerSection) => modelNames.filter((model) => modelPickerGroup(model) === group).length;
   const selectBranch = (next: "gpt" | "claude" | "domestic") => {
+    if (branch && branch !== next) setBranchSwap((current) => ({ serial: current.serial + 1, leaving: branch }));
     setLastBranch(next);
     setBranch(next);
     setProvider(null);
   };
   const selectProvider = (next: ModelPickerSection) => {
+    if (provider && provider !== next) setProviderSwap((current) => ({ serial: current.serial + 1, leaving: provider }));
     setLastProvider(next);
     setProvider(next);
   };
-  const branchTitle = lastBranch === "gpt" ? "GPT" : lastBranch === "claude" ? "Claude" : "国产模型";
+  const branchLabel = (value: "gpt" | "claude" | "domestic") => value === "gpt" ? "GPT" : value === "claude" ? "Claude" : "国产模型";
+  const branchTitle = branchLabel(lastBranch);
   const claudeNotice = lastBranch === "claude" && !profiles.some(profile => isReclaudeModel(profile.model) && modelIsAvailable(profile)) ? <p className="groupedModelConnectionNote" role="status">{profiles.find(profile=>isReclaudeModel(profile.model)&&profile.availability==="disabled")?.unavailableReason??"尚未连接 ReClaude。以下为模型系列预览，可用型号将在账号连接后验证。"}</p> : null;
   const profileOptions = (group: ModelPickerSection) => (group==="claude"?profilesByDescendingEffort(visibleProfiles.filter(profile=>modelPickerGroup(profile.model)===group)):visibleProfiles.filter(profile=>modelPickerGroup(profile.model)===group)).map((profile) => (
     <button className={`polishedSelectOption groupedModelProfile${profile.id === value ? " selected" : ""}`}
@@ -794,7 +811,15 @@ export function ModelGroupedSelect({
             <button className={`groupedModelRow${branch === "claude" ? " active" : ""}`} type="button" aria-expanded={branch === "claude"} onClick={() => selectBranch("claude")}><span>Claude</span><ChevronRight size={15} /></button>
             <button className={`groupedModelRow${branch === "domestic" ? " active" : ""}`} type="button" aria-expanded={branch === "domestic"} onClick={() => selectBranch("domestic")}><span>国产模型</span><ChevronRight size={15} /></button>
           </div>
-          <div className="groupedModelCascade groupedModelSecond" data-branch={lastBranch} data-visible={Boolean(branch)} aria-hidden={!branch} inert={!branch}>
+          {branchSwap.leaving ? (
+            <div key={`second-leaving-${branchSwap.serial}`} className="groupedModelCascade groupedModelSecond groupedModelLeaving" data-branch={branchSwap.leaving} data-visible="true" aria-hidden="true" inert>
+              <div className="groupedModelBack"><ChevronLeft size={16} /><span>{branchLabel(branchSwap.leaving)}</span></div>
+              <div className="groupedModelRows">{branchSwap.leaving !== "domestic" ? profileOptions(branchSwap.leaving) : domesticModelGroups.filter((group) => groupCount(group.key) > 0).map((group) => (
+                <div className="groupedModelRow" key={group.key}><span>{group.label}</span><ChevronRight size={15} /></div>
+              ))}</div>
+            </div>
+          ) : null}
+          <div key={`second-${branchSwap.serial}`} className="groupedModelCascade groupedModelSecond" data-branch={lastBranch} data-visible={Boolean(branch)} aria-hidden={!branch} inert={!branch}>
             <button className="groupedModelBack" type="button" onClick={() => { setProvider(null); setBranch(null); }} aria-label="收起子目录">
               <ChevronLeft size={16} /><span>{branchTitle}</span>
             </button>
@@ -807,7 +832,13 @@ export function ModelGroupedSelect({
                 </button>
               ))}
             </div>
-            <div className="groupedModelCascade groupedModelThird" data-visible={Boolean(provider) && branch === "domestic"} aria-hidden={!provider || branch !== "domestic"} inert={!provider || branch !== "domestic"}>
+            {providerSwap.leaving && branch === "domestic" ? (
+              <div key={`third-leaving-${providerSwap.serial}`} className="groupedModelCascade groupedModelThird groupedModelLeaving" data-visible="true" aria-hidden="true" inert>
+                <div className="groupedModelBack"><ChevronLeft size={16} /><span>{domesticModelGroups.find((group) => group.key === providerSwap.leaving)?.label ?? "模型"}</span></div>
+                <div className="groupedModelRows">{profileOptions(providerSwap.leaving)}</div>
+              </div>
+            ) : null}
+            <div key={`third-${providerSwap.serial}`} className="groupedModelCascade groupedModelThird" data-visible={Boolean(provider) && branch === "domestic"} aria-hidden={!provider || branch !== "domestic"} inert={!provider || branch !== "domestic"}>
               <button className="groupedModelBack" type="button" onClick={() => setProvider(null)} aria-label="收起模型列表">
                 <ChevronLeft size={16} /><span>{domesticModelGroups.find((group) => group.key === lastProvider)?.label ?? "模型"}</span>
               </button>
