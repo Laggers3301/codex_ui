@@ -222,14 +222,28 @@ function VirtualConversationInner(
     if (!useFlowLayout) virtualizer.measure();
   }, [threadKey, useFlowLayout, virtualizer]);
 
+  // Follow the end whenever the content or the scrollport changes size. A
+  // ResizeObserver runs after layout and before paint, at most once per frame,
+  // so the new bottom is painted in the same frame (a requestAnimationFrame here
+  // exposed an older answer for one frame) without the forced layout that an
+  // every-commit effect paid on each streamed delta.
+  const shouldFollowEndRef = useRef(shouldFollowEnd);
+  shouldFollowEndRef.current = shouldFollowEnd;
   useLayoutEffect(() => {
     const container = scrollElementRef.current;
-    if (!container || flowAnchorRef.current || scrollMotionFrameRef.current !== null || !shouldFollowEnd?.()) return;
-    // Commit the measured content height and its bottom position in the same
-    // paint. A delayed rAF here exposes an older answer for one frame.
-    const end = Math.max(0, container.scrollHeight - container.clientHeight);
-    if (Math.abs(container.scrollTop - end) > 1) container.scrollTop = end;
-  });
+    if (!container) return;
+    const followEnd = () => {
+      if (flowAnchorRef.current || scrollMotionFrameRef.current !== null || !shouldFollowEndRef.current?.()) return;
+      const end = Math.max(0, container.scrollHeight - container.clientHeight);
+      if (Math.abs(container.scrollTop - end) > 1) container.scrollTop = end;
+    };
+    if (typeof ResizeObserver === "undefined") { followEnd(); return; }
+    const observer = new ResizeObserver(followEnd);
+    observer.observe(container);
+    const content = container.firstElementChild;
+    if (content) observer.observe(content);
+    return () => observer.disconnect();
+  }, [threadKey, useFlowLayout]);
 
   useImperativeHandle(forwardedRef, () => ({
     cancelScroll() {

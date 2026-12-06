@@ -44,7 +44,12 @@ function isLikelyGfmTableRow(line: string): boolean {
  * A former global "remove spaces before punctuation" pass also rewrote code
  * such as `a ? b : c`, so it now applies only where a token is removed.
  */
+// Every message passes through stripInterruptArtifacts on each render; almost none
+// carries an interruption marker, so skip the split/filter/join for those.
+const interruptMarkerPattern = /turn_aborted|interrupted the previous turn|unified exec processes|tools\/commands were aborted/i;
+
 export function stripInterruptArtifacts(text: string): string {
+  if (!interruptMarkerPattern.test(text)) return text.trim();
   const withoutBlocks = text.replace(/<turn_aborted\b[^>]*>[\s\S]*?<\/turn_aborted>/gi, "");
   return withoutBlocks
     .split(/\r?\n/)

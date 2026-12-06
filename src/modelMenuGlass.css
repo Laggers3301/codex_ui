@@ -23,3 +23,31 @@
   animation: uiGlassSurfaceExit .2s cubic-bezier(.4, 0, .7, 1) both;
 }
 @media (prefers-reduced-motion: reduce) { .groupedModelCascade.groupedModelLeaving { display: none; } }
+
+/* 弹出全程实心：容器的 opacity 一旦小于 1，它就成为 ::before 的“背景根”，模糊取不到背后的正文，
+   菜单在动画中途显得半透明、结束才变实心。所以容器只做位移与缩放，玻璃底从第一帧就是完整的；
+   只有里面的文字渐显。关闭时先下沉，最后才淡出。 */
+@keyframes modelMenuPop { from { transform: translateY(12px) scale(.975); } to { transform: none; } }
+@keyframes modelMenuContentIn { from { opacity: 0; } to { opacity: 1; } }
+@keyframes modelMenuOut {
+  0% { opacity: 1; transform: none; }
+  60% { opacity: 1; }
+  100% { opacity: 0; transform: translateY(7px) scale(.985); }
+}
+.groupedModelPicker .groupedModelMenu,
+.v2SpeedPicker .polishedSelectMenu { animation: modelMenuPop .32s cubic-bezier(.16, 1, .3, 1) both; }
+.groupedModelCascade[data-visible="true"] {
+  transition: transform .2s ease, visibility 0s;
+  animation: modelMenuPop .34s cubic-bezier(.16, 1, .3, 1) both;
+}
+.groupedModelPicker .groupedModelMenu > :not(.groupedModelCascade),
+.groupedModelCascade > :not(.groupedModelCascade),
+.v2SpeedPicker .polishedSelectMenu > * { animation: modelMenuContentIn .18s ease-out both; }
+.groupedModelPicker .groupedModelMenu.uiClosing,
+.v2SpeedPicker .polishedSelectMenu.uiClosing,
+.groupedModelCascade.groupedModelLeaving { animation: modelMenuOut .2s cubic-bezier(.4, 0, .7, 1) both; }
+@media (prefers-reduced-motion: reduce) {
+  .groupedModelPicker .groupedModelMenu > :not(.groupedModelCascade),
+  .groupedModelCascade > :not(.groupedModelCascade),
+  .v2SpeedPicker .polishedSelectMenu > * { animation: none; }
+}
