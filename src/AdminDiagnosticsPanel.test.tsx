@@ -59,6 +59,26 @@ it("renders every section from one diagnostics response and refreshes on demand"
   }
 });
 
+it("shows the capacity fast-retry success rate and lists each fast retry with its outcome", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const summary = { attempts: 4, connected: 2, capacityAgain: 1, failed: 0, other: 1, pending: 0, successRate: 0.667 };
+  const withFast: AdminDiagnostics = { ...fixture, fastRetries: { enabled: true, last1h: summary, last24h: { ...summary, attempts: 9, connected: 6, capacityAgain: 3, successRate: 0.667 },
+    recent: [{ at: NOW - 10_000, accountId: "260707", userId: "gyj", threadId: "thread-q", turnId: "turn-q", attempt: 2, maxAttempts: 4, waitMs: 10_000, serverDelayMs: 323_997, outcome: "connected", newTurnId: "turn-q2" }] } };
+  expect(recentEvents(withFast)[0]).toMatchObject({ label: "快速重试 2/4：已接上", tone: "ok", accountId: "260707", session: "thread-q / turn-q → turn-q2" });
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => ({ data: withFast }) }));
+  const node = document.createElement("div"); document.body.append(node);
+  const root = createRoot(node);
+  try {
+    await act(async () => root.render(<AdminDiagnosticsPanel />));
+    const tile = [...node.querySelectorAll(".adminDiagTile")].find(element => element.textContent?.includes("快速重试成功率"));
+    expect(tile?.textContent).toContain("67%");
+    expect(tile?.textContent).toContain("接上 2/3 · 再次容量不足 1");
+    expect(node.textContent).toContain("快速重试 2/4：已接上");
+  } finally {
+    await act(async () => root.unmount()); node.remove();
+  }
+});
+
 it("shows the server's refusal and hides the menu entry for non-administrators", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false, status: 403, json: async () => ({ error: "仅管理员可以查看系统诊断。" }) }));

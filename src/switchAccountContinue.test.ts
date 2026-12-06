@@ -17,6 +17,11 @@ describe("isUpstreamCapacityRetry", () => {
     expect(isUpstreamCapacityRetry({ ...base, state: "stream_retrying", message: "at capacity" })).toBe(false);
     expect(isUpstreamCapacityRetry(undefined)).toBe(false);
   });
+  it("is withheld while the pool's fast retry is still trying this account", () => {
+    const base = { threadId: "t", turnId: "u", silentForMs: 0, state: "upstream_retry" };
+    expect(isUpstreamCapacityRetry({ ...base, message: "上游容量不足，正在快速重试（第 2/4 次）。", fastRetry: { attempt: 2, maxAttempts: 4 } })).toBe(false);
+    expect(isUpstreamCapacityRetry({ ...base, message: "模型请求遇到OpenAI 服务端返回「模型容量不足」，Codex 将在约 6 分钟后自动重试（第 1/5 次）。" })).toBe(true);
+  });
 });
 
 describe("pickAlternateAccount", () => {

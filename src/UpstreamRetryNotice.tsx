@@ -6,9 +6,10 @@ import { isUpstreamCapacityRetry } from "./switchAccountContinue";
 
 /** Dismissal is remembered per turn and warning state, not per message text:
  * retry messages change while counting down (remaining minutes, attempt number),
- * which used to bring a dismissed notice straight back. */
-export function upstreamRetryDismissKey(progress: Pick<TurnProgress, "turnId" | "state">): string {
-  return `${progress.turnId}:${progress.state}`;
+ * which used to bring a dismissed notice straight back. A dismissed fast-retry notice
+ * does not hide the long-wait notice (with 换号继续) that follows when fast retry gives up. */
+export function upstreamRetryDismissKey(progress: Pick<TurnProgress, "turnId" | "state" | "fastRetry">): string {
+  return `${progress.turnId}:${progress.state}${progress.fastRetry ? ":fast" : ""}`;
 }
 
 /** Upstream warnings (model at capacity, stream retry) shown in the thread notice

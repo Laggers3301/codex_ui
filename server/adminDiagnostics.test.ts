@@ -94,6 +94,19 @@ describe("diagnostics recorder", () => {
     expect(recorder.recentAutoInterrupts()).toEqual([expect.objectContaining({ at: T0 + MIN, code: "upstream_capacity", userId: "u", threadId: "th", turnId: "turn-1", silentForMs: 700_000 })]);
     expect(recorder.autoInterruptCount(24 * 60 * MIN, T0 + MIN)).toBe(1);
   });
+
+  it("summarizes capacity fast retries; stops and turns that finished on their own do not count against the rate", () => {
+    const recorder = new DiagnosticsRecorder(T0);
+    recorder.recordFastRetry({ at: T0 - 2 * 60 * MIN, accountId: "260831", userId: "u", threadId: "th", turnId: "old", attempt: 1, maxAttempts: 4, waitMs: 3_000, serverDelayMs: null, outcome: "connected" });
+    const outcomes = ["connected", "connected", "capacity_again", "start_failed", "stopped", "pending"] as const;
+    outcomes.forEach((outcome, index) => recorder.recordFastRetry({ at: T0 + index * MIN, accountId: "260831", userId: "u", threadId: "th", turnId: `turn-${index}`,
+      attempt: 1, maxAttempts: 4, waitMs: 3_000, serverDelayMs: 300_000, outcome }));
+    const now = T0 + 10 * MIN;
+    expect(recorder.fastRetrySummary(60 * MIN, now)).toEqual({ attempts: 6, connected: 2, capacityAgain: 1, failed: 1, other: 1, pending: 1, successRate: 0.5 });
+    expect(recorder.fastRetrySummary(24 * 60 * MIN, now)).toMatchObject({ attempts: 7, connected: 3, successRate: 0.6 });
+    expect(new DiagnosticsRecorder(T0).fastRetrySummary(60 * MIN, now).successRate).toBeNull();
+    expect(recorder.recentFastRetries(2).map(event => event.turnId)).toEqual(["turn-5", "turn-4"]);
+  });
 });
 
 describe("admin diagnostics route", () => {
@@ -145,6 +158,7 @@ describe("admin diagnostics route", () => {
     expect(data.slowSql.last24h.groups[0]).toMatchObject({ op: "get", sql: "SELECT ?", count: 1 });
     expect(data.upstream.accounts[0]).toMatchObject({ accountId: "acc", available: false, capacityRatio15m: null });
     expect(data.autoInterrupts).toEqual({ last24hCount: 0, recent: [] });
+    expect(data.fastRetries).toMatchObject({ enabled: true, last1h: { attempts: 0, successRate: null }, last24h: { attempts: 0 }, recent: [] });
     expect(data.files.data).toEqual([expect.objectContaining({ name: "codex-web.sqlite", bytes: 4096, walBytes: 1024 })]);
     expect(data.files.accounts).toEqual([{ accountId: "acc", logsBytes: 2048, logsWalBytes: 0, otherSqliteBytes: 512 }]);
     expect(data.process.pid).toBe(process.pid);

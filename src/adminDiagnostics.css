@@ -15,7 +15,8 @@
 @media (prefers-reduced-motion: reduce) { .adminDiagIcon .spinning { animation: none; } }
 .adminDiagError { margin: 0; padding: 8px 10px; border-radius: 8px; background: rgba(230, 121, 121, .12); color: #e67979; }
 .adminDiagEmpty { margin: 6px 0 0; color: var(--ui-content-muted, #aaa); }
-.adminDiagTiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; flex: none; }
+/* One row however many tiles the server sends (4, or 5 with the fast-retry rate). */
+.adminDiagTiles { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 8px; flex: none; }
 /* 统计块：与输入框同一材质的液态玻璃（半透明渐变底 + 背景模糊 + 细高光描边 + 柔和投影），状态用数字颜色表示 */
 .adminDiagTiles > .adminDiagTile {
   --diag-glass-fill: linear-gradient(150deg, rgba(47, 51, 47, 0.63), rgba(29, 33, 30, 0.78));
@@ -63,7 +64,8 @@
 @media (max-width: 860px), (max-height: 640px) {
   .modalBackdrop > .settingsDialog.adminDiagnosticsDialog { height: calc(100dvh - 24px); }
   .adminDiagnosticsPanel { overflow: auto; }
-  .adminDiagTiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .adminDiagTiles { grid-auto-flow: row; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .adminDiagTiles > .adminDiagTile:last-child:nth-child(odd) { grid-column: 1 / -1; }
   .adminDiagGrid { grid-template-columns: minmax(0, 1fr); grid-template-rows: none; grid-template-areas: "up" "ev" "rt" "sql" "files"; flex: none; }
   .adminDiagTable { max-height: 260px; }
 }

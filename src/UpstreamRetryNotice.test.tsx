@@ -15,6 +15,30 @@ it("keys dismissal by turn and state only", () => {
   expect(upstreamRetryDismissKey(retry("x"))).not.toBe(upstreamRetryDismissKey(retry("x", "upstream_retry", "turn-2")));
 });
 
+it("keeps a dismissed fast-retry notice from hiding the long-wait notice that follows it", () => {
+  const fast = { ...retry("上游容量不足，正在快速重试（第 1/4 次）"), fastRetry: { attempt: 1, maxAttempts: 4 } };
+  expect(upstreamRetryDismissKey(fast)).toBe(upstreamRetryDismissKey({ ...fast, fastRetry: { attempt: 3, maxAttempts: 4 } }));
+  expect(upstreamRetryDismissKey(fast)).not.toBe(upstreamRetryDismissKey(retry("约 6 分钟后自动重试")));
+});
+
+it("offers 换号继续 only once the fast retry has given up", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const stack = document.createElement("div"); stack.className = "threadNoticeStack"; document.body.append(stack);
+  const host = document.createElement("div"); document.body.append(host);
+  const root = createRoot(host);
+  const switchAccount = vi.fn();
+  try {
+    await act(async () => root.render(<UpstreamRetryNotice progress={{ ...retry("上游容量不足，正在快速重试（第 4/4 次）。"), fastRetry: { attempt: 4, maxAttempts: 4 } }} onSwitchAccount={switchAccount} />));
+    expect(stack.textContent).toContain("正在快速重试（第 4/4 次）");
+    expect(stack.textContent).not.toContain("换号继续");
+    await act(async () => root.render(<UpstreamRetryNotice progress={retry("模型请求遇到OpenAI 服务端返回「模型容量不足」(Selected model is at capacity)，Codex 将在约 6 分钟后自动重试（第 2/5 次）。")} onSwitchAccount={switchAccount} />));
+    expect(stack.textContent).toContain("约 6 分钟后自动重试");
+    expect(stack.textContent).toContain("换号继续");
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+
 it("stays dismissed when the retry text changes, but returns for a new state", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   const stack = document.createElement("div"); stack.className = "threadNoticeStack"; document.body.append(stack);

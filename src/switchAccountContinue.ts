@@ -12,9 +12,10 @@ export interface SwitchAccountContinuation {
   prompt: string;
 }
 
-/** The upstream retry is the OpenAI "model at capacity" one, where another account may get through. */
+/** The upstream retry is the OpenAI "model at capacity" one, where another account may get through.
+ *  Not while the pool's fast retry is still trying on this account: it continues within seconds. */
 export function isUpstreamCapacityRetry(progress?: TurnProgress): boolean {
-  return progress?.state === "upstream_retry" && /容量不足|at capacity/i.test(progress.message ?? "");
+  return progress?.state === "upstream_retry" && !progress.fastRetry && /容量不足|at capacity/i.test(progress.message ?? "");
 }
 
 /**

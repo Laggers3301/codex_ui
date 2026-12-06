@@ -19,4 +19,14 @@ describe("scoped turn progress", () => {
     expect(turnProgressText({ ...progress, state: "waiting_subagents" })).toContain("子代理状态更新");
     expect(turnProgressText({ ...progress, state: "no_progress" })).toContain("核对运行状态");
   });
+  it("reads the capacity fast-retry attempt and shows the server's text", () => {
+    const message = "上游容量不足，正在快速重试（第 1/4 次）。号池会在当前会话接着执行。";
+    const progress = readTurnProgress({ threadId: "a", turnId: "t", state: "upstream_retry", silentForMs: 4_000, message, fastRetry: { attempt: 1, maxAttempts: 4 } })!;
+    expect(progress.fastRetry).toEqual({ attempt: 1, maxAttempts: 4 });
+    expect(turnProgressText(progress)).toBe(message);
+    expect(turnProgressText(progress)).not.toContain("分钟后");
+    for (const fastRetry of [null, "1/4", { attempt: 0, maxAttempts: 4 }, { attempt: 5, maxAttempts: 4 }, { attempt: 1.5, maxAttempts: 4 }]) {
+      expect(readTurnProgress({ threadId: "a", turnId: "t", state: "upstream_retry", fastRetry })).not.toHaveProperty("fastRetry");
+    }
+  });
 });

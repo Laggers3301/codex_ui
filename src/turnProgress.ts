@@ -5,14 +5,26 @@ export interface TurnProgress {
   silentForMs: number;
   /** Server-written explanation (e.g. upstream "model at capacity" retry); shown verbatim. */
   message?: string;
+  /** Set while the pool's capacity fast retry handles the turn (attempt n of max); absent once it
+   *  gave up and Codex's own long retry is back. */
+  fastRetry?: { attempt: number; maxAttempts: number };
+}
+
+function readFastRetry(value: unknown): TurnProgress["fastRetry"] | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const { attempt, maxAttempts } = value as Record<string, unknown>;
+  return Number.isInteger(attempt) && Number.isInteger(maxAttempts) && (attempt as number) > 0 && (maxAttempts as number) >= (attempt as number)
+    ? { attempt: attempt as number, maxAttempts: maxAttempts as number } : undefined;
 }
 
 export function readTurnProgress(value: unknown): TurnProgress | null {
   if (!value || typeof value !== "object") return null;
   const row = value as Record<string, unknown>;
   if (typeof row.threadId !== "string" || typeof row.turnId !== "string" || typeof row.state !== "string") return null;
+  const fastRetry = readFastRetry(row.fastRetry);
   return { threadId: row.threadId, turnId: row.turnId, state: row.state, silentForMs: typeof row.silentForMs === "number" && Number.isFinite(row.silentForMs) ? Math.max(0, row.silentForMs) : 0,
-    ...(typeof row.message === "string" && row.message.trim() ? { message: row.message.trim().slice(0, 400) } : {}) };
+    ...(typeof row.message === "string" && row.message.trim() ? { message: row.message.trim().slice(0, 400) } : {}),
+    ...(fastRetry ? { fastRetry } : {}) };
 }
 
 /** Upstream/model-service warnings belong in the thread notice banner, not the composer. */

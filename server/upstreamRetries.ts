@@ -6,11 +6,13 @@
  * is merely waiting for a scheduled retry. */
 import fs from "node:fs";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { diagnostics } from "./diagnosticsRecorder.js";
 
 export interface UpstreamRetry {
   accountId: string;
+  /** Pool entry kind ("codex-account" when the pool file leaves it out, "api-provider" for API keys). */
+  accountKind?: string;
   turnId: string;
   kind: "sampling" | "compact";
   retries: number | null;
@@ -63,64 +65,114 @@ export function recordUpstreamRetry(retry: UpstreamRetry, recorder = diagnostics
   });
 }
 
-interface Source { accountId: string; file: string; db: DatabaseSync | null; lastId: number; failedAt: number }
+interface Source {
+  accountId: string; kind: string; file: string; db: DatabaseSync | null;
+  /** Prepared once per connection; the connection stays open between polls. */
+  top: StatementSync | null; rows: StatementSync | null;
+  lastId: number; failedAt: number;
+}
 
-export class UpstreamRetryMonitor {
+export interface RetryMonitorSchedule {
+  /** Every account is read at least this often (the previous fixed interval). */
+  idleIntervalMs?: number;
+  /** While `activeAccounts` names accounts with a running turn, those are read this often. */
+  activeIntervalMs?: number;
+  activeAccounts?: () => Iterable<string>;
+}
+
+/** What socket.ts needs from the monitor; tests substitute a fake. */
+export interface RetryMonitorLike { start(schedule?: number | RetryMonitorSchedule): void; stop(): void }
+
+const TOP_QUERY = "SELECT COALESCE(MAX(id), 0) AS id FROM logs";
+const ROWS_QUERY = "SELECT id, ts, feedback_log_body AS body FROM logs WHERE id > ? AND id <= ? AND level = 'WARN' AND target = 'codex_core::responses_retry' ORDER BY id LIMIT 200";
+
+export class UpstreamRetryMonitor implements RetryMonitorLike {
   private readonly sources = new Map<string, Source>();
   private accountsReadAt = 0;
+  private fullPollAt = 0;
   private timer: NodeJS.Timeout | null = null;
 
   constructor(private readonly poolFile: string | undefined, private readonly onRetry: (retry: UpstreamRetry) => void) {}
 
-  start(intervalMs = 10_000): void {
+  /** A number keeps the old fixed-interval behaviour. With `activeAccounts`, the timer runs at the
+   *  active interval but only reads the accounts that currently have a running turn, and still reads
+   *  every account once per idle interval. Each read is two indexed queries on an open read-only
+   *  connection, so the shorter interval costs little. */
+  start(schedule: number | RetryMonitorSchedule = 10_000): void {
     if (!this.poolFile || this.timer) return;
-    this.timer = setInterval(() => this.poll(), intervalMs);
+    const options = typeof schedule === "number" ? { idleIntervalMs: schedule } : schedule;
+    const idleMs = options.idleIntervalMs ?? 10_000;
+    const activeAccounts = options.activeAccounts;
+    const tickMs = activeAccounts ? Math.min(idleMs, options.activeIntervalMs ?? 2_500) : idleMs;
+    this.timer = setInterval(() => this.tick(idleMs, activeAccounts), tickMs);
     this.timer.unref?.();
   }
 
   stop(): void {
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
-    for (const source of this.sources.values()) try { source.db?.close(); } catch { /* ignore */ }
+    for (const source of this.sources.values()) this.close(source);
     this.sources.clear();
+  }
+
+  tick(idleMs: number, activeAccounts?: () => Iterable<string>, now = Date.now()): void {
+    // A little slack so a tick that fires a few ms early does not skip a full read.
+    if (now - this.fullPollAt >= idleMs - 100) {
+      this.fullPollAt = now;
+      this.poll();
+      return;
+    }
+    if (!activeAccounts) return;
+    const active = new Set(activeAccounts());
+    if (active.size) this.poll(active);
   }
 
   private refreshAccounts(): void {
     if (Date.now() - this.accountsReadAt < 60_000) return;
     this.accountsReadAt = Date.now();
     try {
-      const config = JSON.parse(fs.readFileSync(this.poolFile!, "utf8")) as { accounts?: Array<{ id?: string; codexHome?: string }> };
+      const config = JSON.parse(fs.readFileSync(this.poolFile!, "utf8")) as { accounts?: Array<{ id?: string; codexHome?: string; kind?: string }> };
       for (const account of config.accounts ?? []) {
         if (!account.id || !account.codexHome || this.sources.has(account.id)) continue;
-        this.sources.set(account.id, { accountId: account.id, file: path.join(account.codexHome, "logs_2.sqlite"), db: null, lastId: -1, failedAt: 0 });
+        this.sources.set(account.id, { accountId: account.id, kind: account.kind === "api-provider" ? "api-provider" : "codex-account",
+          file: path.join(account.codexHome, "logs_2.sqlite"), db: null, top: null, rows: null, lastId: -1, failedAt: 0 });
       }
     } catch { /* keep previous list */ }
   }
 
-  poll(): void {
+  private close(source: Source): void {
+    try { source.db?.close(); } catch { /* ignore */ }
+    source.db = null; source.top = null; source.rows = null;
+  }
+
+  poll(only?: ReadonlySet<string>): void {
     this.refreshAccounts();
     for (const source of this.sources.values()) {
+      if (only && !only.has(source.accountId)) continue;
       try {
         if (!source.db) {
           if (Date.now() - source.failedAt < 5 * 60_000 || !fs.existsSync(source.file)) continue;
           source.db = new DatabaseSync(source.file, { readOnly: true });
           source.db.exec("PRAGMA busy_timeout = 50");
-          if (source.lastId < 0) source.lastId = Number((source.db.prepare("SELECT COALESCE(MAX(id), 0) AS id FROM logs").get() as { id: number }).id);
+          source.top = source.db.prepare(TOP_QUERY);
+          source.rows = source.db.prepare(ROWS_QUERY);
+          if (source.lastId < 0) source.lastId = Number((source.top.get() as { id: number }).id);
         }
-        const top = Number((source.db.prepare("SELECT COALESCE(MAX(id), 0) AS id FROM logs").get() as { id: number }).id);
+        const top = Number((source.top!.get() as { id: number }).id);
         if (top < source.lastId) source.lastId = top; // log database was recreated
-        const rows = source.db.prepare("SELECT id, ts, feedback_log_body AS body FROM logs WHERE id > ? AND id <= ? AND level = 'WARN' AND target = 'codex_core::responses_retry' ORDER BY id LIMIT 200")
-          .all(source.lastId, top) as Array<{ id: number; ts: number; body: string | null }>;
+        if (top === source.lastId) continue;
+        const rows = source.rows!.all(source.lastId, top) as Array<{ id: number; ts: number; body: string | null }>;
         for (const row of rows) {
           const retry = parseRetryLog(String(row.body ?? ""), source.accountId, Number(row.ts) * 1000);
           if (!retry) continue;
+          retry.accountKind = source.kind;
           recordUpstreamRetry(retry);
-          this.onRetry(retry);
+          // A failing consumer must not look like a broken log database (which pauses the account for 5 min).
+          try { this.onRetry(retry); } catch (error) { console.warn("[turn.upstream_retry.consumer_error]", error instanceof Error ? error.message : String(error)); }
         }
         source.lastId = rows.length === 200 ? Number(rows[rows.length - 1].id) : top;
       } catch {
-        try { source.db?.close(); } catch { /* ignore */ }
-        source.db = null;
+        this.close(source);
         source.failedAt = Date.now();
       }
     }

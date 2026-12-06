@@ -1,6 +1,7 @@
 /** Read-only admin diagnostics: one request returns event-loop stalls, per-route latency,
  *  grouped slow SQL, per-account upstream capacity/success counts, recent watchdog
- *  auto-interrupts and the size of the main database/log files.
+ *  auto-interrupts, capacity fast retries with their outcome, and the size of the main
+ *  database/log files.
  *  Only web administrators (the same set that manages web users) may read it. Nothing here
  *  writes, resets counters or blocks the event loop for long: route/SQL/stall figures come
  *  from in-memory buffers, upstream counts from an incremental chunked scan with a
@@ -13,6 +14,7 @@ import { canCreateWebMember } from "../shared/memberManagement.js";
 import { diagnostics as processRecorder, type DiagnosticsRecorder } from "./diagnosticsRecorder.js";
 import { snapshotRouteStats } from "./requestLogging.js";
 import { readPoolAccounts, UpstreamHealthScanner, type PoolAccount } from "./upstreamHealth.js";
+import { capacityFastRetryEnabled } from "./capacityFastRetry.js";
 
 const HOUR_MS = 60 * 60_000;
 const DAY_MS = 24 * HOUR_MS;
@@ -156,6 +158,12 @@ export function registerAdminDiagnosticsRoutes(app: FastifyInstance, options: Ad
           recent: recorder.recentAutoInterrupts(30)
         },
         turnFailures: recorder.recentTurnFailures(30),
+        fastRetries: {
+          enabled: capacityFastRetryEnabled(),
+          last1h: recorder.fastRetrySummary(HOUR_MS, at),
+          last24h: recorder.fastRetrySummary(DAY_MS, at),
+          recent: recorder.recentFastRetries(30)
+        },
         files: fileReport
       }
     };

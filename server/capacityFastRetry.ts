@@ -1,0 +1,546 @@
+/** Capacity fast retry.
+ *
+ * When OpenAI answers a Codex sampling request with "Selected model is at capacity", Codex
+ * waits for the server's "try again in N s" (about 5–6 minutes, up to 5 times) and the whole
+ * turn hangs. On the affected accounts the next request succeeds about as often within a
+ * minute as after five, so that wait buys nothing.
+ *
+ * This controller reads the retry records UpstreamRetryMonitor takes from codex's log
+ * database. For an "at capacity" retry with a long wait on a thread's running turn it
+ * interrupts that turn after a short delay (3 s, 10 s, 20 s, 40 s for attempts 1–4, plus a
+ * little jitter) and, once Codex reports the turn ended, starts a new turn on the same thread
+ * (therefore the same account) with the same model, effort, permissions and working
+ * directory. Its only input is a hidden <codex_internal_retry> note asking the model to pick
+ * up where it stopped: the user's original input is already in the thread history and is
+ * never sent again.
+ *
+ * The interrupt is the pool's own. socket.ts asks `turnCompleted` before its usual
+ * interrupted-turn handling, so it is not recorded as a user stop, raises no auto-interrupt
+ * alert or push, and opens no interruption recovery card. The user stopping the turn, a new
+ * user message, the turn finishing, another recovery on the thread or the attempt limit all
+ * leave Codex's own retry in place, as before this existed.
+ *
+ * CODEX_WEB_CAPACITY_FAST_RETRY=0 turns it off. State is in memory only: a backend restart
+ * falls back to the retry queue's restart handling. */
+import { AppError } from "./appErrors.js";
+import type { ProjectStore } from "./db.js";
+import { diagnostics, type DiagnosticsRecorder, type FastRetryEvent, type FastRetryOutcome } from "./diagnosticsRecorder.js";
+import type { TurnRecoveryState } from "./turnRetry.js";
+import type { WatchdogTurn } from "./turnWatchdog.js";
+import type { UpstreamRetry } from "./upstreamRetries.js";
+
+export const FAST_RETRY_MAX_ATTEMPTS = 4;
+/** Delay before the n-th fast retry, counted from the moment its retry record was seen. */
+export const FAST_RETRY_DELAYS_MS: readonly number[] = [3_000, 10_000, 20_000, 40_000];
+/** The pool only steps in when Codex itself would wait at least this long. */
+export const FAST_RETRY_MIN_SERVER_DELAY_MS = 60_000;
+const CAPACITY = /at capacity/i;
+/** Turns waiting on an approval, a question or sub-agents are left alone. */
+const WAITING_PHASES = new Set(["waiting_approval", "waiting_user_input", "waiting_subagents"]);
+
+export function capacityFastRetryEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.CODEX_WEB_CAPACITY_FAST_RETRY?.trim() !== "0";
+}
+
+/** Hidden continuation input (internalUserMessage.ts / runtimeUserMessages.ts hide this prefix).
+ *  Codex adds its own "<turn_aborted>" note to the history on interrupt, which tells the model the
+ *  user stopped on purpose; this says otherwise. */
+export const FAST_RETRY_CONTINUATION = "<codex_internal_retry>上一轮在请求模型时遇到上游容量不足（Selected model is at capacity）。"
+  + "为免去 Codex 约 5 分钟的自动重试等待，号池中断了那一轮并立即在当前会话重试；这不是用户的中断，用户也没有新的指示。"
+  + "请从中断处继续尚未完成的原任务，沿用原始指令、授权范围和当前模型。不要重复已经完成的步骤，也不要重新开始整个任务；"
+  + "结果不明的工具先核对状态与输出，确认失败或尚未执行后才重试；如果原任务其实已经完成，直接给出结果。</codex_internal_retry>";
+
+export function fastRetryNoticeMessage(attempt: number, maxAttempts: number): string {
+  return `上游容量不足，正在快速重试（第 ${attempt}/${maxAttempts} 次）。号池会在当前会话接着执行，已完成的步骤会保留，无需等待约 5 分钟的自动重试。`;
+}
+
+export interface FastRetryNotice { attempt: number; maxAttempts: number; message: string }
+
+const record = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+
+/** turn/start parameters for the continuation: the thread's last turn template (model, effort,
+ *  collaboration mode, cwd, approval policy, context config) with the hidden note as the only input.
+ *  The sandbox override is dropped so the loaded thread keeps the policy the interrupted turn ran
+ *  with, instead of an older, possibly more permissive template value (same as turnRecovery.ts). */
+export function fastRetryContinuationParams(
+  store: Pick<ProjectStore, "getThreadOwner" | "getThreadExecutionSettings">,
+  threadId: string, userId: string, template: Record<string, unknown> | null
+): Record<string, unknown> {
+  const owner = store.getThreadOwner(threadId);
+  const execution = store.getThreadExecutionSettings(threadId, userId);
+  const model = owner?.modelOverride ?? (typeof template?.model === "string" ? template.model : undefined);
+  const effort = owner?.reasoningEffortOverride ?? (typeof template?.effort === "string" ? template.effort : undefined);
+  const params: Record<string, unknown> = { ...(template ?? {}), threadId, input: [{ type: "text", text: FAST_RETRY_CONTINUATION, text_elements: [] }] };
+  if (typeof params.cwd !== "string" && owner?.rootPath) params.cwd = owner.rootPath;
+  if (model) params.model = model; else delete params.model;
+  if (effort) params.effort = effort; else delete params.effort;
+  if (execution) params.approvalPolicy = execution.approvalPolicy;
+  delete params.sandboxPolicy;
+  if (params.collaborationMode) {
+    const mode = record(params.collaborationMode);
+    params.collaborationMode = { ...mode, settings: { ...record(mode.settings), ...(model ? { model } : {}), ...(effort ? { reasoning_effort: effort } : {}) } };
+  }
+  return params;
+}
+
+/** Progress that shows the model answered: any delta, or an item other than the turn's own user
+ *  message. A context compaction starts before its own model call, so only its completion counts. */
+export function isModelProgress(message: { method?: string; params?: unknown }): boolean {
+  const method = message.method ?? "";
+  if (/delta$/i.test(method)) return true;
+  const lifecycle = /^item\/(?:.+\/)?(started|completed)$/.exec(method);
+  if (!lifecycle) return false;
+  const type = record(record(message.params).item).type;
+  return type !== "userMessage" && !(type === "contextCompaction" && lifecycle[1] === "started");
+}
+
+export interface CapacityFastRetryDeps {
+  bridge: { request(method: string, params?: unknown, timeoutMs?: number): Promise<unknown> };
+  store: Pick<ProjectStore, "getThreadOwner" | "getThreadExecutionSettings"> & { getTurnRecoveryState(threadId: string): TurnRecoveryState | null };
+  guards: { activeTurnsByThread: Map<string, string>; startingThreads: Set<string> };
+  retries: {
+    pending(threadId: string): boolean;
+    requestStop(userId: string, threadId: string, turnId: string): void;
+    interrupted(userId: string, threadId: string, turnId: string, error?: unknown): void;
+  };
+  /** The watchdog record of a running turn, null once it ended. */
+  findTurn(turnId: string): WatchdogTurn | null;
+  /** False for threads to leave alone: Claude runtime, side chats, archived threads. */
+  eligibleThread(threadId: string, userId: string): boolean;
+  /** True while the pool runs another recovery on the thread (retry queue job, context recovery, plan continuation). */
+  otherRecovery(threadId: string, turnId: string): boolean;
+  /** The quota/policy gate every pool-started turn passes. */
+  beforeStart(userId: string, threadId: string): Promise<void>;
+  /** Makes sure the thread is loaded with its saved permissions. */
+  prepare(threadId: string, userId: string, template: Record<string, unknown> | null): Promise<void>;
+  /** Registers an accepted turn/start like every other start; returns its turn id when the reply has one. */
+  accepted(threadId: string, requestId: string, result: unknown): string | null;
+  /** The thread is free again without a continuation (queued submissions may start). */
+  released(threadId: string, userId: string): void;
+  /** Re-sends the progress banner for a running turn. */
+  progressChanged(turnId: string): void;
+}
+
+export interface CapacityFastRetryOptions {
+  enabled?: boolean;
+  maxAttempts?: number;
+  delaysMs?: readonly number[];
+  minServerDelayMs?: number;
+  /** Extra delay added to a step; default random, up to 20% of the step and at most 3 s. */
+  jitter?: (stepMs: number) => number;
+  /** How long to wait for Codex to report the interrupted turn before the banner falls back. */
+  interruptConfirmMs?: number;
+  /** How long to wait for the thread to turn idle after the interrupt. */
+  idleWaitMs?: number;
+  recorder?: DiagnosticsRecorder;
+  now?: () => number;
+  log?: (event: string, detail: Record<string, unknown>) => void;
+}
+
+type Phase = "scheduled" | "interrupting" | "starting";
+interface Action {
+  threadId: string; turnId: string; userId: string; accountId: string;
+  attempt: number; waitMs: number; retry: UpstreamRetry;
+  phase: Phase;
+  /** turn/start was sent: a turn/started on the thread is the continuation. */
+  requestSent: boolean;
+  /** Another turn started on the thread before the continuation was sent. */
+  preempted: boolean;
+  /** Codex has not confirmed the interrupt in time: the banner falls back to Codex's own retry. */
+  unconfirmed: boolean;
+  timer: ReturnType<typeof setTimeout> | null;
+  event: FastRetryEvent | null;
+  newTurnId?: string;
+}
+/** One user turn and the continuations derived from it share one attempt budget. */
+interface Chain { userId: string; attempts: number; turnIds: Set<string>; stopped: boolean; exhaustedLogged: boolean }
+interface Continuation { threadId: string; attempt: number; event: FastRetryEvent | null }
+
+const MAX_TRACKED = 2_000;
+function remember<K, V>(map: Map<K, V>, key: K, value: V): void {
+  map.delete(key); map.set(key, value);
+  if (map.size > MAX_TRACKED) map.delete(map.keys().next().value!);
+}
+
+export class CapacityFastRetry {
+  readonly enabled: boolean;
+  readonly maxAttempts: number;
+  private readonly delaysMs: readonly number[];
+  private readonly minServerDelayMs: number;
+  private readonly jitter: (stepMs: number) => number;
+  private readonly interruptConfirmMs: number;
+  private readonly idleWaitMs: number;
+  private readonly recorder: DiagnosticsRecorder;
+  private readonly now: () => number;
+  private readonly logEvent: (event: string, detail: Record<string, unknown>) => void;
+  /** At most one action per thread. */
+  private readonly actions = new Map<string, Action>();
+  private readonly chains = new Map<string, Chain>();
+  /** Continuation turns that have not shown a model response yet. */
+  private readonly continuations = new Map<string, Continuation>();
+  /** Turns the pool asked Codex to interrupt and whose end has not been reported (turn id -> thread id). */
+  private readonly poolInterrupts = new Map<string, string>();
+  /** Turns with steered input Codex may still hold: interrupting would drop it. */
+  private readonly steered = new Map<string, true>();
+  /** Continuations the user stopped through an earlier turn of their chain. */
+  private readonly userStopped = new Map<string, string>();
+  private closed = false;
+
+  constructor(private readonly deps: CapacityFastRetryDeps, options: CapacityFastRetryOptions = {}) {
+    this.enabled = options.enabled ?? capacityFastRetryEnabled();
+    this.maxAttempts = options.maxAttempts ?? FAST_RETRY_MAX_ATTEMPTS;
+    this.delaysMs = options.delaysMs?.length ? options.delaysMs : FAST_RETRY_DELAYS_MS;
+    this.minServerDelayMs = options.minServerDelayMs ?? FAST_RETRY_MIN_SERVER_DELAY_MS;
+    this.jitter = options.jitter ?? (stepMs => Math.random() * Math.min(stepMs * 0.2, 3_000));
+    this.interruptConfirmMs = options.interruptConfirmMs ?? 30_000;
+    this.idleWaitMs = options.idleWaitMs ?? 5_000;
+    this.recorder = options.recorder ?? diagnostics;
+    this.now = options.now ?? Date.now;
+    this.logEvent = options.log ?? ((event, detail) => console.warn("[turn.capacity_fast_retry]", JSON.stringify({ event, ...detail })));
+  }
+
+  close(): void {
+    this.closed = true;
+    for (const action of this.actions.values()) if (action.timer) clearTimeout(action.timer);
+    this.actions.clear();
+  }
+
+  /** Banner text for a turn the fast retry is handling (scheduled, interrupting, or a continuation still waiting for the model). */
+  notice(turnId: string): FastRetryNotice | null {
+    for (const action of this.actions.values()) {
+      if (action.turnId === turnId && action.phase !== "starting" && !action.unconfirmed) return this.makeNotice(action.attempt);
+    }
+    const continuation = this.continuations.get(turnId);
+    return continuation ? this.makeNotice(continuation.attempt) : null;
+  }
+
+  /** The pool interrupted this turn and the user has not asked to stop it. */
+  poolInterrupted(threadId: string, turnId: string): boolean {
+    return this.poolInterrupts.get(turnId) === threadId && !this.chains.get(threadId)?.stopped
+      && this.deps.store.getTurnRecoveryState(threadId)?.stopRequestedTurnId !== turnId;
+  }
+
+  /** Called for every retry record the monitor reads. */
+  onUpstreamRetry(retry: UpstreamRetry): void {
+    if (this.closed) return;
+    if (this.continuations.has(retry.turnId) && CAPACITY.test(retry.reason)) this.settle(retry.turnId, "capacity_again");
+    if (!this.enabled) return;
+    const turn = this.deps.findTurn(retry.turnId);
+    const skip = this.skipReason(retry, turn);
+    if (skip) {
+      if (skip === "exhausted") {
+        const chain = this.chains.get(turn!.threadId)!;
+        if (!chain.exhaustedLogged) { chain.exhaustedLogged = true; this.log("exhausted", { threadId: turn!.threadId, turnId: retry.turnId, accountId: retry.accountId, attempts: chain.attempts }); }
+      } else if (skip !== "not_capacity" && skip !== "short_wait") {
+        this.log("skipped", { reason: skip, turnId: retry.turnId, accountId: retry.accountId, threadId: turn?.threadId, retries: retry.retries, serverDelayMs: retry.delayMs });
+      }
+      return;
+    }
+    const { threadId, userId, turnId } = turn!;
+    let chain = this.chains.get(threadId);
+    if (!chain || !chain.turnIds.has(turnId)) {
+      chain = { userId, attempts: 0, turnIds: new Set([turnId]), stopped: false, exhaustedLogged: false };
+      remember(this.chains, threadId, chain);
+    }
+    const attempt = chain.attempts + 1;
+    const step = this.delaysMs[Math.min(attempt, this.delaysMs.length) - 1];
+    const waitMs = Math.max(0, Math.round(step + this.jitter(step)));
+    const action: Action = { threadId, turnId, userId, accountId: retry.accountId, attempt, waitMs, retry, phase: "scheduled",
+      requestSent: false, preempted: false, unconfirmed: false, timer: null, event: null };
+    action.timer = setTimeout(() => void this.fire(action), waitMs);
+    action.timer.unref?.();
+    this.actions.set(threadId, action);
+    this.log("scheduled", { ...this.ids(action), waitMs, serverDelayMs: retry.delayMs, codexRetry: `${retry.retries}/${retry.maxRetries}` });
+  }
+
+  /** Every turn/started. A turn the pool did not start is a new user turn: the attempt count starts over. */
+  turnStarted(threadId: string, turnId: string): void {
+    const action = this.actions.get(threadId);
+    const chain = this.chains.get(threadId);
+    if (action?.phase === "starting") {
+      if (action.requestSent) { this.adopt(action, turnId); return; }
+      // Something else continued the thread right after the pool's interrupt (a goal
+      // continuation, a queued submission): it keeps the chain's attempt budget, so the
+      // interrupt cannot turn into an endless 3-second loop.
+      action.preempted = true;
+      chain?.turnIds.add(turnId);
+      return;
+    }
+    if (chain && !chain.turnIds.has(turnId)) this.chains.delete(threadId);
+    // The start reply may arrive before turn/started: the banner needs the running turn.
+    if (this.continuations.has(turnId)) this.deps.progressChanged(turnId);
+  }
+
+  /** Every meaningful progress notification. Returns true when a continuation just got its first
+   *  model response (the caller then clears the banner). */
+  progress(threadId: string, turnId: string, message: { method?: string; params?: unknown }): boolean {
+    if (/^item\/(?:.+\/)?completed$/.test(message.method ?? "") && record(record(message.params).item).type === "userMessage") {
+      this.steered.delete(turnId); // Codex took the steered input into the history.
+    }
+    if (!isModelProgress(message)) return false;
+    const action = this.actions.get(threadId);
+    if (action?.turnId === turnId) {
+      // Codex got through on its own before the pool acted, or the interrupt did not take.
+      if (action.phase === "scheduled") this.cancel(action, "progressed", false);
+      else if (action.phase === "interrupting" && action.unconfirmed) {
+        // Codex never confirmed the interrupt and the turn is producing output again.
+        this.poolInterrupts.delete(turnId);
+        this.finish(action, "interrupt_failed", "turn kept running after the interrupt");
+      }
+    }
+    if (!this.continuations.has(turnId)) return false;
+    this.settle(turnId, "connected");
+    return true;
+  }
+
+  /** Every turn/completed, before the caller's own handling. Returns true when the turn ended because
+   *  of the pool's interrupt: the caller then skips the interrupted-turn recovery, alerts and queue
+   *  start, and the continuation follows. `external` marks stops the caller made itself (watchdog,
+   *  resource pressure, runtime exit). */
+  turnCompleted(threadId: string, turnId: string, status: string, external = false): boolean {
+    if (this.continuations.has(turnId)) {
+      this.settle(turnId, status === "completed" ? "connected" : status === "interrupted" ? (this.poolInterrupts.get(turnId) === threadId ? "capacity_again" : "stopped") : "failed");
+    }
+    const ours = this.poolInterrupts.get(turnId) === threadId;
+    this.poolInterrupts.delete(turnId);
+    this.steered.delete(turnId);
+    const stoppedBy = this.userStopped.get(turnId);
+    this.userStopped.delete(turnId);
+    if (stoppedBy && status === "interrupted") this.deps.retries.requestStop(stoppedBy, threadId, turnId);
+    if (status === "completed") this.chains.delete(threadId);
+    const action = this.actions.get(threadId);
+    if (!action || action.turnId !== turnId || action.phase === "starting") return false;
+    if (action.phase === "scheduled") { this.cancel(action, "turn_ended", false); return false; }
+    const chainStopped = Boolean(this.chains.get(threadId)?.stopped);
+    const userStop = chainStopped || this.deps.store.getTurnRecoveryState(threadId)?.stopRequestedTurnId === turnId;
+    // The pool's interrupt may land before the stop handler records the user's request.
+    if (chainStopped && status === "interrupted") this.deps.retries.requestStop(action.userId, threadId, turnId);
+    if (!ours || status !== "interrupted" || external || userStop) {
+      this.finish(action, status === "completed" ? "turn_completed" : userStop ? "stopped" : "preempted", `turn ended: ${status}`);
+      return false;
+    }
+    if (action.timer) clearTimeout(action.timer);
+    action.timer = null;
+    action.phase = "starting";
+    // Holds the thread so queued submissions do not take it before the continuation.
+    this.deps.guards.startingThreads.add(threadId);
+    setTimeout(() => void this.launch(action), 0).unref?.();
+    return true;
+  }
+
+  /** The user pressed stop on `turnId`. */
+  userStop(threadId: string, turnId: string): void {
+    const chain = this.chains.get(threadId);
+    const action = this.actions.get(threadId);
+    if (!chain?.turnIds.has(turnId) && action?.turnId !== turnId) return;
+    if (chain) chain.stopped = true;
+    if (action?.phase === "scheduled") this.cancel(action, "user_stopped", false);
+    // "interrupting": the end of the turn takes the normal user-stop path. "starting": launch sees
+    // `stopped`. A continuation already running when the user stopped an earlier turn of the chain
+    // (their page had not seen it yet) is stopped too.
+    const active = this.deps.guards.activeTurnsByThread.get(threadId);
+    if (chain && active && active !== turnId && chain.turnIds.has(active)) this.stopContinuation(threadId, chain.userId, active);
+  }
+
+  /** The user steered input into `turnId`. Codex may hold it until its next request; an interrupt
+   *  would drop it, so this turn is left to Codex's own retry. The attempt count starts over. */
+  userInput(threadId: string, turnId: string): void {
+    remember(this.steered, turnId, true);
+    const action = this.actions.get(threadId);
+    if (action?.phase === "scheduled") this.cancel(action, "user_input", true);
+    else if (action) this.log("user_input_during_retry", this.ids(action));
+    this.chains.delete(threadId);
+  }
+
+  private makeNotice(attempt: number): FastRetryNotice {
+    return { attempt, maxAttempts: this.maxAttempts, message: fastRetryNoticeMessage(attempt, this.maxAttempts) };
+  }
+
+  private skipReason(retry: UpstreamRetry, turn: WatchdogTurn | null): string | null {
+    if (retry.kind !== "sampling" || !CAPACITY.test(retry.reason)) return "not_capacity";
+    if (retry.delayMs === null || retry.delayMs < this.minServerDelayMs) return "short_wait";
+    if (retry.accountKind === "api-provider") return "not_codex_account";
+    if (!turn) return "turn_not_running";
+    const { threadId, userId, turnId } = turn;
+    if (turn.accountId !== retry.accountId) return "account_mismatch";
+    if (WAITING_PHASES.has(turn.phase)) return "waiting_phase";
+    if (this.deps.guards.activeTurnsByThread.get(threadId) !== turnId) return "not_active_turn";
+    if (!this.deps.eligibleThread(threadId, userId)) return "not_codex_thread";
+    // Retry records carry whole-second timestamps.
+    if (turn.lastProgressAt > retry.at + 1_000) return "progressed";
+    if (this.now() >= retry.at + retry.delayMs - 10_000) return "wait_almost_over";
+    if (this.deps.store.getTurnRecoveryState(threadId)?.stopRequestedTurnId === turnId) return "user_stopped";
+    if (this.steered.has(turnId)) return "steered_input_pending";
+    if (this.deps.guards.startingThreads.has(threadId) || this.deps.retries.pending(threadId) || this.deps.otherRecovery(threadId, turnId)) return "other_recovery";
+    if (this.actions.has(threadId)) return "already_handling";
+    const chain = this.chains.get(threadId);
+    if (chain?.turnIds.has(turnId)) {
+      if (chain.stopped) return "user_stopped";
+      if (chain.attempts >= this.maxAttempts) return "exhausted";
+    }
+    return null;
+  }
+
+  private async fire(action: Action): Promise<void> {
+    const { threadId, turnId } = action;
+    if (this.closed || this.actions.get(threadId) !== action) return;
+    action.timer = null;
+    const turn = this.deps.findTurn(turnId);
+    const chain = this.chains.get(threadId);
+    const blocked = !turn ? "turn_ended"
+      : this.deps.guards.activeTurnsByThread.get(threadId) !== turnId ? "not_active_turn"
+      : WAITING_PHASES.has(turn.phase) ? "waiting_phase"
+      : turn.lastProgressAt > action.retry.at + 1_000 ? "progressed"
+      : this.deps.store.getTurnRecoveryState(threadId)?.stopRequestedTurnId === turnId || chain?.stopped ? "user_stopped"
+      : this.steered.has(turnId) ? "steered_input_pending"
+      : this.deps.guards.startingThreads.has(threadId) || this.deps.retries.pending(threadId) || this.deps.otherRecovery(threadId, turnId) ? "other_recovery"
+      : !chain?.turnIds.has(turnId) ? "chain_reset"
+      : null;
+    if (blocked) { this.cancel(action, blocked, true); return; }
+    chain!.attempts = action.attempt;
+    action.phase = "interrupting";
+    action.event = this.recorder.recordFastRetry({ at: this.now(), accountId: action.accountId, userId: action.userId, threadId, turnId,
+      attempt: action.attempt, maxAttempts: this.maxAttempts, waitMs: action.waitMs, serverDelayMs: action.retry.delayMs, outcome: "pending" });
+    remember(this.poolInterrupts, turnId, threadId);
+    this.log("interrupt", this.ids(action));
+    let failure: unknown = null;
+    try { await this.deps.bridge.request("turn/interrupt", { threadId, turnId }, 10_000); }
+    catch (error) { failure = error; }
+    if (this.actions.get(threadId) !== action || action.phase !== "interrupting") return; // the turn already ended
+    if (failure) this.log("interrupt_unconfirmed", { ...this.ids(action), error: errorText(failure) });
+    // Keep waiting for the end of the turn (a late "interrupted" still continues), but stop
+    // promising a fast retry in the banner if Codex does not confirm soon.
+    const fallback = () => {
+      if (this.actions.get(threadId) !== action || action.phase !== "interrupting" || action.unconfirmed) return;
+      action.unconfirmed = true;
+      this.deps.progressChanged(turnId);
+    };
+    if (failure) fallback();
+    else { action.timer = setTimeout(fallback, this.interruptConfirmMs); action.timer.unref?.(); }
+  }
+
+  private async launch(action: Action): Promise<void> {
+    const { threadId, userId, turnId } = action;
+    let outcome: FastRetryOutcome | null = null, failure: unknown = null;
+    try {
+      outcome = this.launchBlocked(action);
+      if (outcome) return;
+      await this.deps.beforeStart(userId, threadId);
+      await this.waitIdle(threadId);
+      const template = this.deps.store.getTurnRecoveryState(threadId)?.template ?? null;
+      await this.deps.prepare(threadId, userId, template);
+      outcome = this.launchBlocked(action);
+      if (outcome) return;
+      const params = fastRetryContinuationParams(this.deps.store, threadId, userId, template);
+      action.requestSent = true;
+      const result = await this.deps.bridge.request("turn/start", params, 30_000);
+      const newTurnId = this.deps.accepted(threadId, `fast-retry:${turnId}:${action.attempt}`, result);
+      if (newTurnId) this.adopt(action, newTurnId);
+      if (!action.newTurnId) this.log("started_without_turn_id", this.ids(action));
+    } catch (error) {
+      if (!action.newTurnId) { outcome = "start_failed"; failure = error; }
+    } finally {
+      this.deps.guards.startingThreads.delete(threadId);
+      if (this.actions.get(threadId) === action) this.actions.delete(threadId);
+      if (outcome) this.abandon(action, outcome, failure);
+    }
+  }
+
+  private launchBlocked(action: Action): FastRetryOutcome | null {
+    if (this.closed) return "preempted";
+    if (this.chains.get(action.threadId)?.stopped || this.deps.store.getTurnRecoveryState(action.threadId)?.stopRequestedTurnId === action.turnId) return "stopped";
+    if (action.preempted || this.deps.guards.activeTurnsByThread.has(action.threadId)) return "preempted";
+    return null;
+  }
+
+  private async waitIdle(threadId: string): Promise<void> {
+    const deadline = this.now() + this.idleWaitMs;
+    for (;;) {
+      const thread = record(record(await this.deps.bridge.request("thread/read", { threadId, includeTurns: false }, 10_000)).thread);
+      const status = typeof thread.status === "string" ? thread.status : record(thread.status).type;
+      if (status !== "active" && status !== "running") return;
+      if (this.now() >= deadline) throw new Error("会话在中断后仍显示运行中，未发送快速重试。");
+      await new Promise(resolve => setTimeout(resolve, 250));
+    }
+  }
+
+  /** The continuation could not be started: Codex already ended the waiting turn, so show what a
+   *  normal interrupted turn shows (or the user's own stop) and free the thread. */
+  private abandon(action: Action, outcome: FastRetryOutcome, failure: unknown): void {
+    const { threadId, userId, turnId } = action;
+    this.resolve(action.event, outcome);
+    this.log(outcome === "start_failed" ? "start_failed" : "abandoned", { ...this.ids(action), outcome, ...(failure ? { error: errorText(failure) } : {}) });
+    if (outcome === "preempted") return; // another turn runs on the thread
+    if (outcome === "stopped") {
+      this.deps.retries.requestStop(userId, threadId, turnId);
+      this.deps.retries.interrupted(userId, threadId, turnId);
+    } else {
+      const cause = AppError.from(failure).toPublic().originalMessage;
+      this.deps.retries.interrupted(userId, threadId, turnId, new AppError("upstream_capacity",
+        "上游容量不足：号池已中断等待中的请求，但未能在当前会话自动接上。请核对上一轮结果后继续。", cause, false, "provider"));
+    }
+    this.deps.released(threadId, userId);
+  }
+
+  private adopt(action: Action, newTurnId: string): void {
+    if (action.newTurnId) return;
+    action.newTurnId = newTurnId;
+    const chain = this.chains.get(action.threadId);
+    chain?.turnIds.add(newTurnId);
+    if (action.event) action.event.newTurnId = newTurnId;
+    remember(this.continuations, newTurnId, { threadId: action.threadId, attempt: action.attempt, event: action.event });
+    this.log("continued", { ...this.ids(action), newTurnId });
+    this.deps.progressChanged(newTurnId);
+    if (chain?.stopped) this.stopContinuation(action.threadId, action.userId, newTurnId);
+  }
+
+  private stopContinuation(threadId: string, userId: string, turnId: string): void {
+    remember(this.userStopped, turnId, userId);
+    this.deps.retries.requestStop(userId, threadId, turnId);
+    this.log("stop_continuation", { threadId, turnId });
+    void this.deps.bridge.request("turn/interrupt", { threadId, turnId }, 10_000)
+      .catch(error => this.log("stop_continuation_failed", { threadId, turnId, error: errorText(error) }));
+  }
+
+  private cancel(action: Action, reason: string, refresh: boolean): void {
+    if (action.timer) clearTimeout(action.timer);
+    action.timer = null;
+    if (this.actions.get(action.threadId) === action) this.actions.delete(action.threadId);
+    this.log("cancelled", { ...this.ids(action), reason });
+    if (refresh) this.deps.progressChanged(action.turnId);
+  }
+
+  private finish(action: Action, outcome: FastRetryOutcome, detail: string): void {
+    if (action.timer) clearTimeout(action.timer);
+    action.timer = null;
+    if (this.actions.get(action.threadId) === action) this.actions.delete(action.threadId);
+    this.resolve(action.event, outcome);
+    this.log("finished", { ...this.ids(action), outcome, detail });
+  }
+
+  private settle(turnId: string, outcome: FastRetryOutcome): void {
+    const continuation = this.continuations.get(turnId);
+    if (!continuation) return;
+    this.continuations.delete(turnId);
+    this.resolve(continuation.event, outcome);
+    this.log("result", { threadId: continuation.threadId, turnId, attempt: continuation.attempt, outcome });
+  }
+
+  private resolve(event: FastRetryEvent | null, outcome: FastRetryOutcome): void {
+    if (!event || event.outcome !== "pending") return;
+    event.outcome = outcome;
+    event.resolvedAt = this.now();
+  }
+
+  private ids(action: Action) {
+    return { userId: action.userId, accountId: action.accountId, threadId: action.threadId, turnId: action.turnId, attempt: action.attempt, maxAttempts: this.maxAttempts };
+  }
+
+  private log(event: string, detail: Record<string, unknown>): void {
+    try { this.logEvent(event, detail); } catch { /* logging must not break recovery */ }
+  }
+}
+
+function errorText(error: unknown): string {
+  return (error instanceof Error ? error.message : String(error)).slice(0, 200);
+}

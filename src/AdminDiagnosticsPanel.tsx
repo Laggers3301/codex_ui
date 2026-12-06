@@ -7,6 +7,7 @@ import "./adminDiagnostics.css";
 export interface HealthCounts { capacity: number; otherRetry: number; success: number }
 export interface RouteRow { route: string; n: number; err5xx: number; totalS: number; avgMs: number; p50LeMs: number; p95LeMs: number; maxMs: number }
 export interface SlowSqlGroup { op: string; sql: string; count: number; maxMs: number; avgMs: number; lastAt: number }
+export interface FastRetrySummary { attempts: number; connected: number; capacityAgain: number; failed: number; other: number; pending: number; successRate: number | null }
 export interface AdminDiagnostics {
   generatedAt: number;
   process: { pid: number; startedAt: number; uptimeS: number; rssBytes: number; heapUsedBytes: number; nodeVersion: string };
@@ -33,6 +34,12 @@ export interface AdminDiagnostics {
     recent: Array<{ at: number; userId: string; accountId: string | null; threadId: string; turnId: string; code: string; silentForMs: number; phase: string; lastProgressMethod?: string | null; upstreamRetry?: string; compactError?: string }>;
   };
   turnFailures: Array<{ at: number; userId: string; accountId: string | null; threadId: string; turnId: string; code: string; title: string }>;
+  /** Absent from servers without capacity fast retry. */
+  fastRetries?: {
+    enabled: boolean;
+    last1h: FastRetrySummary; last24h: FastRetrySummary;
+    recent: Array<{ at: number; accountId: string; userId: string; threadId: string; turnId: string; attempt: number; maxAttempts: number; waitMs: number; serverDelayMs: number | null; outcome: string; newTurnId?: string; resolvedAt?: number }>;
+  };
   files: {
     sampledAt: number;
     disk: { path: string; totalBytes: number; freeBytes: number } | null;
@@ -67,6 +74,11 @@ const clock = (at: number) => new Date(at).toLocaleTimeString([], { hour: "2-dig
 const shortId = (value: string) => value.length > 12 ? `${value.slice(0, 8)}…` : value;
 const INTERRUPT_LABELS: Record<string, string> = { upstream_capacity: "上游容量不足", compact_failed: "压缩失败", stalled_turn: "长时间无进展" };
 const tone = (ratio: number | null) => ratio === null ? "" : ratio >= 0.4 ? " bad" : ratio >= 0.15 ? " warn" : " ok";
+const FAST_RETRY_OUTCOMES: Record<string, string> = {
+  pending: "进行中", connected: "已接上", capacity_again: "再次容量不足", failed: "续跑出错", start_failed: "未能接上", interrupt_failed: "中断未生效",
+  stopped: "用户已停止", preempted: "被其他轮次取代", turn_completed: "原轮已自行完成"
+};
+const fastRetryTone = (outcome: string) => outcome === "connected" ? "ok" : outcome === "pending" ? undefined : ["capacity_again", "failed", "start_failed", "interrupt_failed"].includes(outcome) ? "warn" : undefined;
 
 interface EventRow { key: string; at: number; label: string; tone?: string; accountId: string | null; userId: string | null; detail: string; title?: string; session?: string }
 
@@ -86,6 +98,12 @@ export function recentEvents(data: AdminDiagnostics, limit = 40): EventRow[] {
       key: `r:${item.turnId}:${item.at}:${item.retries}`, at: item.at, label: item.capacity ? "上游容量不足，等待重试" : item.kind === "compact" ? "压缩重试" : "上游重试",
       tone: item.capacity ? "warn" : undefined, accountId: item.accountId, userId: null,
       detail: `${item.retries ?? "?"}/${item.maxRetries ?? "?"}${item.delayMs === null ? "" : ` · 等待 ${ms(item.delayMs)}`}`, session: `turn ${item.turnId}`
+    })),
+    ...(data.fastRetries?.recent ?? []).map(item => ({
+      key: `q:${item.turnId}:${item.attempt}`, at: item.at, label: `快速重试 ${item.attempt}/${item.maxAttempts}：${FAST_RETRY_OUTCOMES[item.outcome] ?? item.outcome}`,
+      tone: fastRetryTone(item.outcome), accountId: item.accountId, userId: item.userId,
+      detail: `${ms(item.waitMs)} 后中断${item.serverDelayMs === null ? "" : ` · 原需等待 ${ms(item.serverDelayMs)}`}`,
+      session: `${item.threadId} / ${item.turnId}${item.newTurnId ? ` → ${item.newTurnId}` : ""}`
     }))
   ];
   return rows.sort((left, right) => right.at - left.at).slice(0, limit);
@@ -131,6 +149,8 @@ export function AdminDiagnosticsPanel({ onClose }: { onClose?: () => void }) {
   const ratio15 = capacity15 + success15 ? capacity15 / (capacity15 + success15) : null;
   const rangeLabel = range === "1h" ? "近 1 小时" : "近 24 小时";
   const events = data ? recentEvents(data) : [];
+  const fast = data?.fastRetries ? (range === "1h" ? data.fastRetries.last1h : data.fastRetries.last24h) : null;
+  const fastDecided = fast ? fast.connected + fast.capacityAgain + fast.failed : 0;
 
   return <section className="adminDiagnosticsPanel" aria-label="系统诊断">
     <header className="adminDiagHeader">
@@ -154,6 +174,9 @@ export function AdminDiagnosticsPanel({ onClose }: { onClose?: () => void }) {
         <Tile label={`慢 SQL · ${rangeLabel}`} value={`${sql.total} 条`} detail={`阈值 ≥ ${data.thresholds.slowSqlMs} ms，同语句 5 秒内只记一次`} state={sql.total ? " warn" : " ok"} />
         <Tile label="自动中断 · 近 24 小时" value={`${data.autoInterrupts.last24hCount} 次`} detail={data.autoInterrupts.recent[0] ? `最近 ${ago(data.autoInterrupts.recent[0].at, now)}` : "进程启动后无记录"} state={data.autoInterrupts.last24hCount ? " warn" : " ok"} />
         <Tile label="上游容量不足 · 近 15 分钟" value={`${capacity15} 次`} detail={`成功采样 ${success15} 次 · 失败占比 ${percent(ratio15)}`} state={tone(ratio15)} />
+        {fast ? <Tile label={`快速重试成功率 · ${rangeLabel}`} value={percent(fast.successRate)}
+          detail={!data.fastRetries!.enabled ? "已关闭（CODEX_WEB_CAPACITY_FAST_RETRY=0）" : fast.attempts ? `接上 ${fast.connected}/${fastDecided} · 再次容量不足 ${fast.capacityAgain}${fast.pending ? ` · 进行中 ${fast.pending}` : ""}` : "暂无快速重试"}
+          state={fast.successRate === null ? "" : fast.successRate >= 0.5 ? " ok" : fast.successRate >= 0.3 ? " warn" : " bad"} /> : null}
       </div>
       <div className="adminDiagGrid">
         <article className="adminDiagCard upstream">
@@ -193,7 +216,7 @@ export function AdminDiagnosticsPanel({ onClose }: { onClose?: () => void }) {
           </table>{sql.groups.length ? null : <p className="adminDiagEmpty">暂无慢 SQL。</p>}</div>
         </article>
         <article className="adminDiagCard events">
-          <h3>最近事件<small>自动中断 · 最终失败 · 上游重试</small></h3>
+          <h3>最近事件<small>自动中断 · 最终失败 · 上游重试 · 快速重试</small></h3>
           <div className="adminDiagTable"><table>
             <thead><tr><th>时间</th><th>事件</th><th>账号</th><th>用户</th><th>详情</th><th>会话</th></tr></thead>
             <tbody>{events.map(item => <tr key={item.key}>

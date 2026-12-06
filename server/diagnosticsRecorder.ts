@@ -13,6 +13,18 @@ export interface AutoInterruptEvent {
   silentForMs: number; phase: string; lastProgressMethod?: string | null; upstreamRetry?: string; compactError?: string;
 }
 export interface TurnFailureEvent { at: number; userId: string; accountId: string | null; threadId: string; turnId: string; code: string; title: string }
+/** How one capacity fast retry (pool interrupt + hidden continuation turn) ended.
+ *  connected: the continuation got a model response; capacity_again: it hit "at capacity" first;
+ *  failed: the continuation turn ended in an error; start_failed / interrupt_failed: the pool could not
+ *  start the continuation or stop the waiting turn; stopped / preempted / turn_completed: the user, another
+ *  turn or Codex itself got there first. */
+export type FastRetryOutcome = "pending" | "connected" | "capacity_again" | "failed" | "start_failed" | "interrupt_failed" | "stopped" | "preempted" | "turn_completed";
+export interface FastRetryEvent {
+  at: number; accountId: string; userId: string; threadId: string; turnId: string;
+  attempt: number; maxAttempts: number; waitMs: number; serverDelayMs: number | null;
+  outcome: FastRetryOutcome; newTurnId?: string; resolvedAt?: number;
+}
+export interface FastRetrySummary { attempts: number; connected: number; capacityAgain: number; failed: number; other: number; pending: number; successRate: number | null }
 
 export interface SlowSqlGroup { op: string; sql: string; count: number; maxMs: number; avgMs: number; lastAt: number }
 
@@ -56,6 +68,7 @@ export class DiagnosticsRecorder {
   private readonly upstreamRetries = new Ring<UpstreamRetryEvent>(500);
   private readonly autoInterrupts = new Ring<AutoInterruptEvent>(200);
   private readonly turnFailures = new Ring<TurnFailureEvent>(200);
+  private readonly fastRetries = new Ring<FastRetryEvent>(500);
 
   constructor(now = Date.now()) { this.startedAt = now; }
 
@@ -74,6 +87,8 @@ export class DiagnosticsRecorder {
   recordUpstreamRetry(event: UpstreamRetryEvent): void { this.upstreamRetries.push(event); }
   recordAutoInterrupt(event: AutoInterruptEvent): void { this.autoInterrupts.push(event); }
   recordTurnFailure(event: TurnFailureEvent): void { this.turnFailures.push(event); }
+  /** Returns the stored event: its outcome is filled in later, when the continuation turn settles. */
+  recordFastRetry(event: FastRetryEvent): FastRetryEvent { this.fastRetries.push(event); return event; }
 
   stallSummary(windowMs: number, now = Date.now()): { count: number; maxMs: number; lastAt: number | null } {
     const events = this.stalls.since(now - windowMs);
@@ -112,9 +127,28 @@ export class DiagnosticsRecorder {
   recentAutoInterrupts(limit = 30): AutoInterruptEvent[] { return this.autoInterrupts.latest(limit); }
   recentTurnFailures(limit = 30): TurnFailureEvent[] { return this.turnFailures.latest(limit); }
   autoInterruptCount(windowMs: number, now = Date.now()): number { return this.autoInterrupts.since(now - windowMs).length; }
+  recentFastRetries(limit = 30): FastRetryEvent[] { return this.fastRetries.latest(limit); }
+
+  /** Success rate = continuations that got a model response / those that got an answer either way
+   *  (response, "at capacity" again, or an error). User stops and turns that finished on their own
+   *  say nothing about upstream capacity and are counted under `other`. */
+  fastRetrySummary(windowMs: number, now = Date.now()): FastRetrySummary {
+    const summary: FastRetrySummary = { attempts: 0, connected: 0, capacityAgain: 0, failed: 0, other: 0, pending: 0, successRate: null };
+    for (const event of this.fastRetries.since(now - windowMs)) {
+      summary.attempts += 1;
+      if (event.outcome === "connected") summary.connected += 1;
+      else if (event.outcome === "capacity_again") summary.capacityAgain += 1;
+      else if (event.outcome === "failed" || event.outcome === "start_failed" || event.outcome === "interrupt_failed") summary.failed += 1;
+      else if (event.outcome === "pending") summary.pending += 1;
+      else summary.other += 1;
+    }
+    const decided = summary.connected + summary.capacityAgain + summary.failed;
+    summary.successRate = decided ? Math.round(summary.connected / decided * 1000) / 1000 : null;
+    return summary;
+  }
 
   clear(): void {
-    for (const ring of [this.stalls, this.slowSql, this.upstreamRetries, this.autoInterrupts, this.turnFailures] as Array<Ring<{ at: number }>>) ring.clear();
+    for (const ring of [this.stalls, this.slowSql, this.upstreamRetries, this.autoInterrupts, this.turnFailures, this.fastRetries] as Array<Ring<{ at: number }>>) ring.clear();
   }
 }
 

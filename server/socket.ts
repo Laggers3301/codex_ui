@@ -62,7 +62,8 @@ import { questionNotificationIdentity } from "./pushProtocol.js";
 import { parseQuestionTool, readLiveQuestionNotification } from "../shared/questionTool.js";
 import { meaningfulTurnProgressMethod, phaseFromProbe, TurnWatchdog, type WatchdogProbeClaim, type WatchdogTurn } from "./turnWatchdog.js";
 import { compactFailureMessage, parseCompactFailures } from "./compactErrors.js";
-import { UpstreamRetryMonitor, upstreamRetryMessage, type UpstreamRetry } from "./upstreamRetries.js";
+import { UpstreamRetryMonitor, upstreamRetryMessage, type RetryMonitorLike, type UpstreamRetry } from "./upstreamRetries.js";
+import { CapacityFastRetry, capacityFastRetryEnabled, type CapacityFastRetryOptions } from "./capacityFastRetry.js";
 import { reportAutoInterrupt, reportTurnFailure } from "./turnFailureAlerts.js";
 import { LatestTaskQueue } from "./streamBatch.js";
 import { requestedServiceTier, requestedTurnServiceTier } from "./serviceTier.js";
@@ -121,7 +122,16 @@ type SocketRequestGuards = {
   completedTurnsByThread: Map<string, string>;
   settledTurnIds: Set<string>;
   retries?: TurnRetryQueue;
+  /** Capacity fast retry: told about user stops and steered input. */
+  fastRetry?: CapacityFastRetry;
 };
+
+/** Test seams for attachSocketServer. */
+export interface SocketServerHooks {
+  /** Replaces the codex log retry monitor. */
+  retryMonitor?: (onRetry: (retry: UpstreamRetry) => void) => RetryMonitorLike;
+  fastRetry?: CapacityFastRetryOptions;
+}
 
 function send(ws: WebSocket, message: SocketServerMessage): void {
   if (ws.readyState === ws.OPEN) {
@@ -532,7 +542,7 @@ function runDedupedPrompt<T>(
   );
 }
 
-export function attachSocketServer(httpServer: HttpServer, bridge: CodexBridge, store: ProjectStore, browserService?: BrowserService): WebSocketServer {
+export function attachSocketServer(httpServer: HttpServer, bridge: CodexBridge, store: ProjectStore, browserService?: BrowserService, hooks?: SocketServerHooks): WebSocketServer {
   // permessage-deflate: phones pay for every byte. Live updates repeat the same
   // JSON keys, ids and tool input on every delta, so with context takeover a
   // streamed turn shrinks ~10x on the wire (socketMobileTraffic.test.ts). Memory
@@ -788,14 +798,46 @@ export function attachSocketServer(httpServer: HttpServer, bridge: CodexBridge, 
     return retry && retry.at + 1000 >= turn.lastProgressAt ? retry : null;
   };
   const sendTurnProgress = (turn: ReturnType<TurnWatchdog["start"]>, state: string, probeStatus?: string) => {
-    const retry = state === "no_progress" || state === "upstream_retry" ? pendingUpstreamRetry(turn) : null;
+    const waiting = state === "no_progress" || state === "upstream_retry";
+    const fast = waiting ? guards.fastRetry?.notice(turn.turnId) : null;
+    const retry = waiting && !fast ? pendingUpstreamRetry(turn) : null;
     sendToUser(wss, turn.userId, {
       type: "turn.progress",
-      data: retry
+      data: fast
+        ? { ...watchdogProgressData(turn, "upstream_retry", probeStatus), message: fast.message, fastRetry: { attempt: fast.attempt, maxAttempts: fast.maxAttempts } }
+        : retry
         ? { ...watchdogProgressData(turn, "upstream_retry", probeStatus), message: upstreamRetryMessage(retry) }
         : watchdogProgressData(turn, state === "upstream_retry" ? "no_progress" : state, probeStatus)
     });
   };
+
+  // "Model at capacity" fast retry (capacityFastRetry.ts): interrupts a turn Codex parked for
+  // minutes and continues it at once on the same thread and account with a hidden note.
+  const fastRetry = new CapacityFastRetry({
+    bridge, store, guards, retries,
+    findTurn: turnId => turnWatchdog.all().find(candidate => candidate.turnId === turnId) ?? null,
+    eligibleThread: (threadId, userId) => !getClaudeService(bridge)?.owns(threadId) && !store.sideChats.forThread(threadId)
+      && !store.isThreadArchivedLocal(threadId, userId),
+    otherRecovery: (threadId, turnId) => retries.pending(threadId) || contextRecoveryByTurn.has(turnId) || planContinuationByTurn.has(turnId),
+    beforeStart: (userId, threadId) => assertTrackedUserQuotaAvailable(bridge, store, userId, threadId),
+    prepare: async (threadId, userId, template) => {
+      const owner = store.getThreadOwner(threadId);
+      if (!owner) throw new Error("会话已不存在。");
+      await resumeThreadIfUnloaded(bridge, threadId, owner.rootPath, { ...asRecord(template?.config), ...browserMcpForThread(threadId) },
+        executionSettingsOverrides(store.getThreadExecutionSettings(threadId, userId)));
+    },
+    accepted: (threadId, requestId, result) => {
+      rememberAcceptedTurn(guards, threadId, requestId, result);
+      store.touchThreadOwner(threadId);
+      return turnIdFromStartResult(result);
+    },
+    released: (threadId, userId) => { setTimeout(() => void startNextQueuedTurn(userId, threadId), 0); },
+    progressChanged: turnId => {
+      const turn = turnWatchdog.all().find(candidate => candidate.turnId === turnId);
+      if (turn) sendTurnProgress(turn, fastRetry.notice(turnId) || pendingUpstreamRetry(turn) ? "upstream_retry" : turn.diagnosed ? watchdogState(turn) : "active");
+    }
+  }, { enabled: capacityFastRetryEnabled(), ...hooks?.fastRetry });
+  guards.fastRetry = fastRetry;
 
   const ownerForEnvelope = (envelope: RpcEnvelope): string | null => {
     const threadId = notificationThreadId(envelope);
@@ -879,7 +921,9 @@ export function attachSocketServer(httpServer: HttpServer, bridge: CodexBridge, 
       } else if (status === "completed") {
         guards.disconnectedThreads.delete(threadIdForWatchdog);
       }
-      if ((status === "interrupted" || status === "failed") && browserService?.get(owner, threadIdForWatchdog)) {
+      // A capacity fast-retry interrupt is followed by a continuation: leave the browser to the agent.
+      if ((status === "failed" || (status === "interrupted" && !(turnId && fastRetry.poolInterrupted(threadIdForWatchdog, turnId))))
+        && browserService?.get(owner, threadIdForWatchdog)) {
         void browserService.control(owner, threadIdForWatchdog, "human").catch(() => undefined);
       }
     }
@@ -889,6 +933,7 @@ export function attachSocketServer(httpServer: HttpServer, bridge: CodexBridge, 
         guards.recoverableTurnIds.add(turnId);
       }
       turnWatchdog.start(owner, accountId, threadIdForWatchdog, turnId);
+      fastRetry.turnStarted(threadIdForWatchdog, turnId);
     }
     const progressMethod = meaningfulTurnProgressMethod(message);
     if(turnId&&threadIdForWatchdog&&['runtime/claudeBackgroundWait','runtime/claudeTasks','runtime/claudeTaskProgress'].includes(message.method??'')){
@@ -901,7 +946,8 @@ export function attachSocketServer(httpServer: HttpServer, bridge: CodexBridge, 
       const pendingPhase = pendingRequestPhase(bridge.getPendingServerRequests(), threadIdForWatchdog, turnId);
       if (pendingPhase) turnWatchdog.setPhase(owner, accountId, threadIdForWatchdog, turnId, pendingPhase);
       // 上游重试结束后（这一轮重新有了进展）也要通知前端收起重试提示。
-      const hadUpstreamRetry = upstreamRetries.delete(turnId);
+      const fastRetryConnected = fastRetry.progress(threadIdForWatchdog, turnId, message);
+      const hadUpstreamRetry = upstreamRetries.delete(turnId) || fastRetryConnected;
       if (progress && (progress.resumed || hadUpstreamRetry)) sendTurnProgress(progress.turn, pendingPhase ?? "active");
     }
     if (message.method === "thread/status/changed" && threadIdForWatchdog) {
@@ -1096,15 +1142,24 @@ export function attachSocketServer(httpServer: HttpServer, bridge: CodexBridge, 
         && isPlanOnlyContinuationReply(latestAgentText)
         && !hasToolAfterLatestAgent;
       const runtimeExited = asRecord(message.params).runtimeExited === true;
+      // The pool's own capacity fast-retry interrupt: no stop record, recovery card, alert or push;
+      // the hidden continuation turn takes over (capacityFastRetry.ts).
+      const fastRetryContinues = Boolean(completedThreadId)
+        && fastRetry.turnCompleted(completedThreadId!, turnId, turnStatus, runtimeExited || resourceStops.has(turnId));
       const nativeError = resourceStops.get(turnId) ?? asRecord(asRecord(message.params).turn).error;
       resourceStops.delete(turnId);
-      if (completedThreadId && turnStatus === "interrupted") retries.interrupted(owner, completedThreadId, turnId, nativeError);
+      if (fastRetryContinues) {
+        // Pages without a recovery entry would read the interrupted last turn as an unexplained
+        // stop until the continuation shows up; the error-free state keeps the card closed.
+        const state = store.getTurnRecoveryState(completedThreadId!);
+        if (state) sendToUser(wss, owner, { type: "turn.recovery", data: publicRecovery(state) });
+      } else if (completedThreadId && turnStatus === "interrupted") retries.interrupted(owner, completedThreadId, turnId, nativeError);
       else if (completedThreadId && nativeError) retries.failed(owner, completedThreadId, turnId, nativeError,
         guards.recoverableTurnIds.has(turnId) || retries.pending(completedThreadId));
       else if (completedThreadId && turnStatus === "completed") retries.completed(completedThreadId, turnId);
       else if (completedThreadId && turnStatus === "failed") retries.failed(owner, completedThreadId, turnId,
         new AppError("request_failed", "本轮处理失败，运行时未提供具体错误原因。"), false);
-      if (completedThreadId && nativeError && turnStatus !== "completed") reportTurnFailure(store, { userId: owner, accountId, threadId: completedThreadId, turnId }, nativeError, retries.pending(completedThreadId));
+      if (completedThreadId && nativeError && turnStatus !== "completed" && !fastRetryContinues) reportTurnFailure(store, { userId: owner, accountId, threadId: completedThreadId, turnId }, nativeError, retries.pending(completedThreadId));
       const needsRecovery = !runtimeExited && (needsFallbackRecovery || needsPlanContinuation);
       if (completedThreadId) {
         for (const item of completedItems) {
@@ -1200,7 +1255,8 @@ export function attachSocketServer(httpServer: HttpServer, bridge: CodexBridge, 
       console.warn("[turn.compact_error]", JSON.stringify(failure));
     }
   });
-  const retryMonitor = new UpstreamRetryMonitor(process.env.CODEX_WEB_ACCOUNT_POOL_FILE, (retry) => {
+  const createRetryMonitor = hooks?.retryMonitor ?? ((onRetry: (retry: UpstreamRetry) => void) => new UpstreamRetryMonitor(process.env.CODEX_WEB_ACCOUNT_POOL_FILE, onRetry));
+  const retryMonitor = createRetryMonitor((retry) => {
     if (!upstreamRetries.has(retry.turnId)) setTimeout(() => upstreamRetries.delete(retry.turnId), 2 * 60 * 60_000).unref?.();
     upstreamRetries.set(retry.turnId, retry);
     const { reason, ...rest } = retry;
@@ -1210,10 +1266,12 @@ export function attachSocketServer(httpServer: HttpServer, bridge: CodexBridge, 
       compactFailures.set(retry.turnId, { reason: retry.reason, at: retry.at,
         final: retry.retries !== null && retry.maxRetries !== null && retry.retries >= retry.maxRetries });
     }
+    fastRetry.onUpstreamRetry(retry);
     const turn = turnWatchdog.all().find((candidate) => candidate.turnId === retry.turnId);
     if (turn) sendTurnProgress(turn, "upstream_retry");
   });
-  retryMonitor.start();
+  // With fast retry on, accounts with a running turn are read every ~2.5 s instead of 10 s.
+  retryMonitor.start(fastRetry.enabled ? { activeAccounts: () => turnWatchdog.all().map(turn => turn.accountId) } : undefined);
   // After a scheduled sampling retry, allow its delay plus this long for the retried request.
   const upstreamRetryGraceMs = Number(process.env.TURN_UPSTREAM_RETRY_GRACE_MS) || 6 * 60_000;
   const upstreamRetryHardLimitMs = Number(process.env.TURN_UPSTREAM_RETRY_HARD_LIMIT_MS) || 50 * 60_000;
@@ -1317,7 +1375,7 @@ export function attachSocketServer(httpServer: HttpServer, bridge: CodexBridge, 
     for (const claim of turnWatchdog.claimDueProbes()) void runWatchdogProbe(claim);
   }, 15_000);
   watchdogInterval.unref?.();
-  wss.on("close", () => { clearInterval(watchdogInterval); retryMonitor.stop(); });
+  wss.on("close", () => { clearInterval(watchdogInterval); retryMonitor.stop(); fastRetry.close(); });
 
   bridge.on("serverRequest", (request) => {
     const owner = ownerForEnvelope(request as RpcEnvelope);
@@ -1847,6 +1905,7 @@ async function handleClientMessage(
           "steer",
           "",
           async () => {
+            guards.fastRetry?.userInput(threadId, expectedTurnId);
             const value = await bridge.request("turn/steer", {
               threadId,
               expectedTurnId,
@@ -1949,6 +2008,7 @@ async function handleClientMessage(
         const queuedSubmissionId = pickString(message.queuedSubmissionId);
         if (!threadId || !expectedTurnId || !queuedSubmissionId) throw new Error("threadId, expectedTurnId and queuedSubmissionId are required.");
         assertThreadOwnedBy(store, threadId, sessionUserId);
+        guards.fastRetry?.userInput(threadId, expectedTurnId);
         const result = await guards.requestDeduper.run(
           { userId: sessionUserId, requestId },
           () => steerQueuedSubmission(sessionUserId, threadId, expectedTurnId, queuedSubmissionId),
@@ -1966,6 +2026,7 @@ async function handleClientMessage(
         }
         assertThreadOwnedBy(store, threadId, sessionUserId);
         guards.retries?.cancel(sessionUserId, threadId);
+        guards.fastRetry?.userStop(threadId, turnId);
         const result = await guards.requestDeduper.run(
           { userId: sessionUserId, requestId },
           async () => {
@@ -2004,6 +2065,7 @@ async function handleClientMessage(
             const activeTurnId = guards.activeTurnsByThread.get(threadId);
             if (activeTurnId && !activeTurnId.startsWith("pending:")) {
               try {
+                guards.fastRetry?.userStop(threadId, activeTurnId);
                 guards.retries?.requestStop(sessionUserId, threadId, activeTurnId);
                 await bridge.request("turn/interrupt", { threadId, turnId: activeTurnId });
               } catch {
