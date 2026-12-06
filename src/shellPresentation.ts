@@ -48,7 +48,8 @@ export function observeShellPresentation(body: HTMLElement): () => void {
     const timing = { duration: 380, easing: "cubic-bezier(.22,1,.36,1)" }, travel = Math.round(rightWidth);
     rightAnimations = [];
     if (open) {
-      rightAnimations.push(panel.animate([{ transform: `translate3d(${travel}px,0,0)`, opacity: 0 }, { transform: "none", opacity: 1 }], { ...timing, fill: "backwards" }));
+      // Slide only: the panel stays opaque for the whole motion instead of fading in alongside it.
+      rightAnimations.push(panel.animate([{ transform: `translate3d(${travel}px,0,0)` }, { transform: "none" }], { ...timing, fill: "backwards" }));
       if (canvas) rightAnimations.push(canvas.animate([{ transform: `translate3d(${travel / 2}px,0,0)` }, { transform: "none" }], { ...timing, fill: "backwards" }));
     } else {
       // Lift the closing panel out of the grid (the transcript is already full width) and slide it away.
@@ -57,7 +58,8 @@ export function observeShellPresentation(body: HTMLElement): () => void {
       panel.style.setProperty("width", `${travel}px`, "important");
       panel.style.setProperty("visibility", "visible", "important");
       panel.style.setProperty("pointer-events", "none", "important");
-      const out = panel.animate([{ transform: "none", opacity: 1 }, { transform: `translate3d(${travel}px,0,0)`, opacity: 0 }], { ...timing, fill: "forwards" });
+      // The closed panel's own style is transparent, so hold it opaque until it has slid out of view.
+      const out = panel.animate([{ transform: "none", opacity: 1 }, { transform: `translate3d(${travel}px,0,0)`, opacity: 1 }], { ...timing, fill: "forwards" });
       out.finished.then(() => clearRightPanel(panel), () => {});
       rightAnimations.push(out);
       if (canvas) rightAnimations.push(canvas.animate([{ transform: `translate3d(${-travel / 2}px,0,0)` }, { transform: "none" }], { ...timing, fill: "backwards" }));

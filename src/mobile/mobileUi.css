@@ -74,11 +74,13 @@
   inset:calc(var(--mobile-standalone-height) - var(--mobile-standalone-keyboard,0px)) 0 auto;
   translate:0 -100%;
 }
-.mobileUiSheet {opacity:1;transform:none;transition:opacity .18s ease,transform .2s cubic-bezier(.22,1,.36,1),display .2s allow-discrete,overlay .2s allow-discrete;}
-.mobileUiSheet:not([open]) {display:none;opacity:0;transform:translateY(20px);}
-.mobileUiSheet::backdrop {background:#0006;opacity:1;transition:opacity .18s ease,display .2s allow-discrete,overlay .2s allow-discrete;}
+/* Sheets stay opaque: they slide the whole way up from the bottom edge instead of fading in over
+   20px; only the dimming backdrop fades. */
+.mobileUiSheet {opacity:1;transform:none;transition:transform .28s cubic-bezier(.22,1,.36,1),display .28s allow-discrete,overlay .28s allow-discrete;}
+.mobileUiSheet:not([open]) {display:none;transform:translateY(100%);}
+.mobileUiSheet::backdrop {background:#0006;opacity:1;transition:opacity .18s ease,display .28s allow-discrete,overlay .28s allow-discrete;}
 .mobileUiSheet:not([open])::backdrop {opacity:0;}
-@starting-style {.mobileUiSheet[open]{opacity:0;transform:translateY(20px)}.mobileUiSheet[open]::backdrop{opacity:0}}
+@starting-style {.mobileUiSheet[open]{transform:translateY(100%)}.mobileUiSheet[open]::backdrop{opacity:0}}
 .mobileUiSheetHandle {width:32px;height:4px;margin:0 auto 8px;border-radius:2px;background:var(--ui-content-muted);opacity:.4;}
 .mobileUiSheet>header {display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:16px;}
 .mobileUiSheet h2 {margin:0;font:600 17px/24px var(--pool-ui-font);}
@@ -92,8 +94,9 @@
 .mobileUiSettingGroup>*+* {border-top:1px solid var(--ui-divider);}
 .mobileUiSettingGroup>button:hover {background:var(--ui-hover);}
 .mobileUiSettingGroup select {max-width:73%;min-width:0;min-height:36px;border:0;background:transparent;color:inherit;font:inherit;text-align:right;}
-.mobileUiHeaderOptions {position:absolute;top:calc(100% + 6px);left:12px;right:12px;opacity:0;transform:translateY(-8px) scale(.98);transform-origin:top center;visibility:hidden;pointer-events:none;transition:opacity .18s ease,transform .3s cubic-bezier(.22,1,.36,1),visibility 0s linear .3s;}
-.mobileUiHeaderOptions[data-open] {opacity:1;transform:none;visibility:visible;pointer-events:auto;transition:opacity .2s ease,transform .32s cubic-bezier(.22,1,.36,1),visibility 0s;}
+.mobileUiHeaderOptions {position:absolute;top:calc(100% + 6px);left:12px;right:12px;opacity:0;transform:translateY(-8px) scale(.98);transform-origin:top center;visibility:hidden;pointer-events:none;transition:transform .3s cubic-bezier(.22,1,.36,1),visibility 0s linear .3s;}
+/* Opaque as soon as it opens (only the position eases); it disappears at once when closed. */
+.mobileUiHeaderOptions[data-open] {opacity:1;transform:none;visibility:visible;pointer-events:auto;transition:transform .32s cubic-bezier(.22,1,.36,1),visibility 0s;}
 .mobileUiHeaderOptions>.controls {position:relative;display:grid;grid-template-columns:minmax(0,.9fr) minmax(0,1.3fr) minmax(0,1fr) minmax(0,.9fr);gap:6px;margin:0;padding:0;opacity:1;visibility:visible;transform:none;}
 .mobileUiHeaderOptions .controls>:is(.v2SettingsBridge,.rightWorkspaceToggle,.leaderboardButton) {display:none;}
 .mobileUiHeaderOptions :is(.quotaPopoverAnchor,.polishedSelect) {position:static;display:block;min-width:0;width:100%;}
@@ -227,11 +230,13 @@
    tint of the page colour over a blurred copy of the conversation, with a hairline
    edge. While a finger drags a drawer the blur is dropped (mobileSidebar.css) and
    the tint is made nearly opaque, so nothing shimmers; full glass returns at rest. */
-.mobileChatShell {--mobile-drawer-glass:color-mix(in srgb,var(--bg) 78%,transparent);--mobile-drawer-glass-drag:color-mix(in srgb,var(--bg) 94%,transparent);}
+/* Drawers are solid at rest and while moving: the old 78% glass dropped its blur during the slide
+   (94% tint), so the transcript showed through until the drawer settled. */
+.mobileChatShell {--mobile-drawer-glass:var(--bg);--mobile-drawer-glass-drag:var(--bg);}
 :root .mobileChatShell .workspace>.threadList:not(.collapsed),
 :root .mobileChatShell .workspace.diffPanelOpen>.rightWorkspace.diffReviewPanel {background:var(--mobile-drawer-glass-drag)!important;box-shadow:inset 0 0 0 1px var(--ui-divider),0 0 40px #0003!important;}
 :root .mobileChatShell .workspace>.threadList:not(.collapsed):not([data-moving]),
-:root .mobileChatShell .workspace.diffPanelOpen>.rightWorkspace.diffReviewPanel:not([data-moving]) {background:var(--mobile-drawer-glass)!important;-webkit-backdrop-filter:blur(28px) saturate(1.35)!important;backdrop-filter:blur(28px) saturate(1.35)!important;}
+:root .mobileChatShell .workspace.diffPanelOpen>.rightWorkspace.diffReviewPanel:not([data-moving]) {background:var(--mobile-drawer-glass)!important;-webkit-backdrop-filter:none!important;backdrop-filter:none!important;}
 :root .mobileChatShell .workspace>.threadList:not(.collapsed) {border-radius:0 28px 28px 0;}
 :root .mobileChatShell .workspace.diffPanelOpen>.rightWorkspace.diffReviewPanel {border-radius:0;}
 :root .mobileChatShell .workspace>.threadList:not(.collapsed) :is(.v2ProjectDock,.listHeader,.v2AccountDock) {background:transparent!important;}
