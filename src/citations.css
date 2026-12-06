@@ -1,0 +1,72 @@
+/* 回答中的网页引用：小号胶囊标签显示来源站点，点击打开原文；多个来源时 “+N” 展开列表 */
+.messageMarkdown .citationGroup { position: relative; display: inline-flex; align-items: center; gap: 2px; margin: 0 0.15em 0 0.3em; vertical-align: 0.08em; }
+.messageMarkdown .citationGroup > .citationChip { margin: 0; }
+.messageMarkdown .citationChip {
+  display: inline-flex;
+  align-items: center;
+  box-sizing: border-box;
+  max-width: 14em;
+  height: 1.55em;
+  margin: 0 0.15em 0 0.3em;
+  padding: 0 0.62em;
+  overflow: hidden;
+  border: 0;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ui-content, #ededed) 9%, transparent);
+  color: var(--ui-content-muted, #a3a3a3);
+  font: 500 0.72em/1.55em var(--pool-ui-font, inherit);
+  letter-spacing: 0;
+  text-decoration: none;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: 0.08em;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+.messageMarkdown a.citationChip:hover,
+.messageMarkdown a.citationChip:focus-visible,
+.messageMarkdown button.citationChip:hover,
+.messageMarkdown button.citationChip[aria-expanded="true"] {
+  background: color-mix(in srgb, var(--ui-content, #ededed) 17%, transparent);
+  color: var(--ui-content, #ededed);
+  text-decoration: none;
+}
+.messageMarkdown .citationChip.citationMore { padding: 0 0.5em; font-variant-numeric: tabular-nums; }
+.messageMarkdown .citationChip.citationLoading,
+.messageMarkdown .citationChip.citationMissing,
+.messageMarkdown .citationChip.citationFile { cursor: default; opacity: 0.7; }
+.citationPopover {
+  position: fixed;
+  z-index: 1000;
+  display: grid;
+  gap: 2px;
+  width: max-content;
+  min-width: 15rem;
+  padding: 6px;
+  border-radius: 12px;
+  background: var(--ui-surface-raised, #212121);
+  box-shadow: inset 0 0 0 1px var(--ui-divider, rgba(255, 255, 255, 0.12)), 0 10px 28px rgba(0, 0, 0, 0.28);
+  font-size: 13px;
+  line-height: 1.35;
+  white-space: normal;
+}
+.citationPopover a {
+  display: grid;
+  gap: 1px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  color: var(--ui-content, #ededed);
+  text-decoration: none;
+}
+.citationPopover a:hover,
+.citationPopover a:focus-visible { background: var(--ui-hover, rgba(255, 255, 255, 0.07)); text-decoration: none; }
+.citationPopoverSite { color: var(--ui-content-muted, #a3a3a3); font-size: 12px; }
+.citationPopoverTitle { display: -webkit-box; overflow: hidden; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+:root[data-theme="light"] .messageMarkdown .citationChip { background: rgba(20, 24, 18, 0.06); color: #5b6158; }
+:root[data-theme="light"] .messageMarkdown a.citationChip:hover,
+:root[data-theme="light"] .messageMarkdown a.citationChip:focus-visible,
+:root[data-theme="light"] .messageMarkdown button.citationChip:hover,
+:root[data-theme="light"] .messageMarkdown button.citationChip[aria-expanded="true"] { background: rgba(20, 24, 18, 0.11); color: #1c1d1b; }
+:root[data-theme="light"] .citationPopover { background: #fff; box-shadow: inset 0 0 0 1px rgba(20, 24, 18, 0.09), 0 10px 26px rgba(20, 24, 18, 0.12); }
+:root[data-theme="light"] .citationPopover a { color: #1c1d1b; }
+:root[data-theme="light"] .citationPopoverSite { color: #6a7067; }

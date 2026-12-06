@@ -697,6 +697,13 @@ export function locateIndexedThreadItem(threadId: string, itemId: string) {
   return row?.ordinal ? { ordinal: Number(row.ordinal), turnId: String(row.turn_id), cursor: encodeCursor(threadId, Number(row.ordinal) + 1) } : null;
 }
 
+/** Byte offset where an indexed record starts in its rollout (citations must precede it). */
+export function indexedItemStartOffset(threadId: string, itemId: string): number | null {
+  const row = db.prepare("SELECT start_offset FROM thread_records WHERE thread_id = ? AND record_id = ?")
+    .get(threadId, itemId) as { start_offset?: number | bigint } | undefined;
+  return row?.start_offset === undefined || row.start_offset === null ? null : Number(row.start_offset);
+}
+
 export function readIndexedThreadItem(filePath: string, threadId: string, itemId: string, options: { preferCall?: boolean; maxEndOffset?: number } = {}): Promise<JsonRecord | null> {
   return historyReads.run(() => warmThreadIndex(filePath, threadId), () => readIndexedThreadItemUnlocked(filePath, threadId, itemId, options));
 }

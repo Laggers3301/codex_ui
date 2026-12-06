@@ -16,6 +16,7 @@ import "./globalDialogs.css";
 import "./dialogControlScale.css";
 import "./drawerMotion.css";
 import "./accountMenuPolish.css";
+import "./citations.css";
 installClientDiagnostics();
 observePhoneViewport();
 

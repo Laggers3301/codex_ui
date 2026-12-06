@@ -37,16 +37,16 @@ function isLikelyGfmTableRow(line: string): boolean {
  * Remove Codex interruption markers without destroying Markdown whitespace.
  * Blank lines are semantic boundaries for tables, lists, headings and code,
  * so filtering with trim()/Boolean() here would corrupt otherwise valid GFM.
+ *
+ * Everything else the model wrote is kept verbatim, including its private-use
+ * citation tokens: the Markdown renderer turns them into source links
+ * (citationMarkdown) and plain-text sinks drop them (stripCitationMarkers).
+ * A former global "remove spaces before punctuation" pass also rewrote code
+ * such as `a ? b : c`, so it now applies only where a token is removed.
  */
 export function stripInterruptArtifacts(text: string): string {
   const withoutBlocks = text.replace(/<turn_aborted\b[^>]*>[\s\S]*?<\/turn_aborted>/gi, "");
-  // Search citations use private-use delimiters that only the first-party
-  // transcript renderer can resolve. This client has no URL map for them, so
-  // hide the transport token instead of exposing tofu boxes and turn ids.
-  const withoutInternalCitations = withoutBlocks
-    .replace(/\uE200(?:cite|filecite)\uE202[^\uE201]*\uE201/gi, "")
-    .replace(/[ \t]+([,.;:!?，。；：！？])/g, "$1");
-  return withoutInternalCitations
+  return withoutBlocks
     .split(/\r?\n/)
     .filter((line) => {
       const normalized = line.trim().toLowerCase();
@@ -61,6 +61,70 @@ export function stripInterruptArtifacts(text: string): string {
     })
     .join("\n")
     .trim();
+}
+
+// Private-use tokens: U+E200 kind U+E202 body (parts separated by U+E202) U+E201.
+const internalTokenPattern = /\uE200([a-z_]+)\uE202([^\uE201\n]*)\uE201/gi;
+const citationRefPattern = /^[a-z]+\d+[a-z_]+\d+$/i;
+const closingPunctuation = /^[,.;:!?，。；：！？、)\]）】」』]?$/;
+
+/** Display text of a non-citation token (entity tokens carry a JSON array whose
+ * second element is the name); anything unknown is dropped. */
+function tokenPlainText(kind: string, body: string): string {
+  if (kind.toLowerCase() !== "entity") return "";
+  try {
+    const value = JSON.parse(body) as unknown;
+    if (Array.isArray(value) && typeof value[1] === "string") return value[1];
+  } catch { /* not JSON */ }
+  const parts = body.split("\uE202").map((part) => part.trim()).filter(Boolean);
+  return parts.length > 1 ? parts[1] : "";
+}
+
+/** Plain text (clipboard, search snippets, notifications): drop citation tokens
+ * and the space left in front of them before punctuation or a line end. */
+export function stripCitationMarkers(text: string): string {
+  if (!text.includes("\uE200")) return text;
+  return text
+    .split("\n")
+    .map((line) => line
+      .replace(/([ \t]*)\uE200([a-z_]+)\uE202([^\uE201\n]*)\uE201(?=([^\n]?))/gi, (_match, space: string, kind: string, body: string, next: string) => {
+        const plain = tokenPlainText(kind, body);
+        if (plain) return `${space}${plain}`;
+        return closingPunctuation.test(next) ? "" : space;
+      })
+      .replace(/[ \t]*\uE200[^\uE201]*$/, "")
+      .replace(/[\uE200-\uE202]/g, ""))
+    .join("\n");
+}
+
+function escapeMarkdownText(value: string): string {
+  return value.replace(/([\\`*_[\]<>#|])/g, "\\$1");
+}
+
+/** Turn citation tokens into `[](#codex-cite:<refs>)` links for the source-chip
+ * renderer, outside fenced code. A token still streaming in is hidden. */
+export function citationMarkdown(text: string): string {
+  if (!text.includes("\uE200")) return text;
+  let fence: string | null = null;
+  return text.split("\n").map((line) => {
+    const opener = /^\s{0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+    if (fence) {
+      if (opener && opener[0] === fence[0] && opener.length >= fence.length && /^\s{0,3}[`~]+\s*$/.test(line)) fence = null;
+      return line;
+    }
+    if (opener) { fence = opener; return line; }
+    return line
+      .replace(internalTokenPattern, (_match, kind: string, body: string) => {
+        const lower = kind.toLowerCase();
+        if (lower === "cite" || lower === "filecite") {
+          const refs = body.split("\uE202").map((part) => part.trim()).filter((part) => citationRefPattern.test(part));
+          return refs.length ? `[](#codex-cite:${lower === "filecite" ? "file~" : ""}${refs.join(",")})` : "";
+        }
+        return escapeMarkdownText(tokenPlainText(lower, body));
+      })
+      .replace(/\uE200[^\uE201]*$/, "")
+      .replace(/[\uE200-\uE202]/g, "");
+  }).join("\n");
 }
 
 /** Inverse of one plain-text Markdown serialization, only for legacy math. */

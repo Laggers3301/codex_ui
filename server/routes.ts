@@ -44,9 +44,10 @@ import { findThreadJsonlPathById, paginateThreadPayload, readThreadFromJsonl, re
 import {readArchivedThreadIndex} from "./archivedThreadIndex.js";
 import { isProjectLocalHook, listHooksForProject } from "./hookTrust.js";
 import { assertRepositoryWithinProject, createManagedWorktree, discoverGitRepositories, removeManagedWorktree } from "./worktree.js";
-import { locateIndexedThreadItem, readIndexedThreadItem, readIndexedThreadPage, warmThreadIndex } from "./threadEventIndex.js";
+import { indexedItemStartOffset, locateIndexedThreadItem, readIndexedThreadItem, readIndexedThreadPage, warmThreadIndex } from "./threadEventIndex.js";
+import { isCitationRef, resolveCitationRefs, type CitationMap } from "./citationIndex.js";
 import {displayPath,displayTransfer,readMigrationDisplay,migrationDisplayItem} from './migrationDisplay.js';
-import { readBranchHistoryItem, readBranchHistoryPage } from "./branchHistory.js";
+import { branchHistoryAncestors, readBranchHistoryItem, readBranchHistoryPage } from "./branchHistory.js";
 import { searchChatThreadHits, searchChatThreads, searchMigrationDisplayHits, startChatSearch } from "./chatSearch.js";
 import { listAllCodexThreads, THREAD_LIST_PAGE_SIZE } from "./threadList.js";
 import { contextWindowMeasuredForConfig, defaultThreadContextConfig, readThreadContextUsage, resolveThreadContextConfig, ThreadContextConfigError, threadContextFeatureEnabled, threadContextConfigOverrides, threadTurnContextConfigOverrides } from "./threadContext.js";
@@ -2925,6 +2926,43 @@ export function registerRoutes(app: FastifyInstance, bridge: CodexBridge, store:
       await warmThreadIndex(filePath, request.params.threadId);
       const position = locateIndexedThreadItem(request.params.threadId, itemId);
       return position ? { data: position } : reply.code(404).send({ error: "Message was not found in the thread index." });
+    } catch (error) {
+      return reply.code(502).send({ error: error instanceof Error ? error.message : String(error) });
+    }
+  });
+
+  // Web citations in answers (private-use cite tokens) resolve to the URL and title
+  // the hosted web tool recorded in the rollout; see citationIndex.ts.
+  app.get<{ Params: { threadId: string }; Querystring: { projectId?: string; refs?: string; itemId?: string } }>("/api/threads/:threadId/citations", async (request, reply) => {
+    try {
+      const userId = userIdFromRequest(request, store);
+      const threadId = request.params.threadId;
+      const project = request.query.projectId ? store.getProject(request.query.projectId, userId) : null;
+      if (request.query.projectId && !project) return reply.code(404).send({ error: "Project not found." });
+      if (!store.userCanAccessThread(threadId, userId, project?.id)) {
+        return reply.code(403).send({ error: "Thread is not visible for this logged-in user." });
+      }
+      const refs = [...new Set(String(request.query.refs ?? "").split(",").map(ref => ref.trim()).filter(isCitationRef))].slice(0, 64);
+      if (!refs.length || getClaudeService(bridge)?.owns(threadId)) return { data: {} };
+      const filePath = await findThreadJsonlPathById(threadId);
+      if (!filePath) return { data: {} };
+      const itemId = request.query.itemId?.trim();
+      let maxOffset: number | undefined;
+      if (itemId) {
+        await warmThreadIndex(filePath, threadId);
+        maxOffset = indexedItemStartOffset(threadId, itemId) ?? undefined;
+      }
+      const data: CitationMap = await resolveCitationRefs(filePath, refs, maxOffset);
+      let missing = refs.filter(ref => !data[ref]);
+      if (missing.length) {
+        for (const ancestor of await branchHistoryAncestors(filePath, threadId, parentId => store.getThreadOwner(parentId)?.userId === userId).catch(() => [])) {
+          Object.assign(data, await resolveCitationRefs(ancestor.file, missing, ancestor.maxOffset));
+          missing = missing.filter(ref => !data[ref]);
+          if (!missing.length) break;
+        }
+      }
+      reply.header("Cache-Control", "private, max-age=30");
+      return { data };
     } catch (error) {
       return reply.code(502).send({ error: error instanceof Error ? error.message : String(error) });
     }

@@ -5,7 +5,7 @@ import rehypeKatex from "rehype-katex";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import { describe, expect, it } from "vitest";
-import { normalizeGfmTableBoundaries, normalizeMathMarkdown, stripInterruptArtifacts } from "./markdown";
+import { citationMarkdown, normalizeGfmTableBoundaries, normalizeMathMarkdown, stripCitationMarkers, stripInterruptArtifacts } from "./markdown";
 
 function renderMarkdown(markdown: string): string {
   return renderToStaticMarkup(
@@ -114,10 +114,33 @@ describe("normalizeGfmTableBoundaries", () => {
     );
   });
 
-  it("removes unresolved internal citation tokens without touching Markdown links", () => {
-    const markdown = "结论 citeturn460151view0，参考 [官方文档](https://example.com)。\n多来源 citeturn1search0turn1search1";
-    expect(stripInterruptArtifacts(markdown)).toBe(
-      "结论，参考 [官方文档](https://example.com)。\n多来源"
-    );
+  it("drops citation tokens only from plain text, keeping Markdown links", () => {
+    const markdown = "结论 \uE200cite\uE202turn460151view0\uE201，参考 [官方文档](https://example.com)。\n多来源 \uE200cite\uE202turn1search0\uE202turn1search1\uE201";
+    expect(stripCitationMarkers(markdown)).toBe("结论，参考 [官方文档](https://example.com)。\n多来源");
+    expect(stripInterruptArtifacts(markdown)).toBe(markdown);
+  });
+
+  it("keeps the model's text verbatim, including spaces before punctuation in code", () => {
+    const markdown = "用 `a ? b : c`，再看：\n\n```ts\nconst x = a ? b : c ;\n```";
+    expect(stripInterruptArtifacts(markdown)).toBe(markdown);
+  });
+
+  it("turns citation tokens into source-chip links outside fenced code", () => {
+    const text = "成功率 90%。\uE200cite\uE202turn23search6\uE202turn23search14\uE201\n\n```\nraw \uE200cite\uE202turn1search0\uE201\n```\n文件 \uE200filecite\uE202turn0file0\uE201";
+    expect(citationMarkdown(text)).toBe("成功率 90%。[](#codex-cite:turn23search6,turn23search14)\n\n```\nraw \uE200cite\uE202turn1search0\uE201\n```\n文件 [](#codex-cite:file~turn0file0)");
+  });
+
+  it("hides a citation token that is still streaming and shows entity names", () => {
+    expect(citationMarkdown("见上文。\uE200cite\uE202turn3sea")).toBe("见上文。");
+    expect(citationMarkdown("公司 \uE200entity\uE202[\"company\",\"Galbot\",\"robotics\"]\uE201 发布")).toBe("公司 Galbot 发布");
+    expect(stripCitationMarkers("公司 \uE200entity\uE202[\"company\",\"Galbot\"]\uE201 发布")).toBe("公司 Galbot 发布");
+  });
+
+  it("renders citation links through the Markdown link component", () => {
+    const html = renderToStaticMarkup(createElement(ReactMarkdown, {
+      remarkPlugins: [remarkGfm],
+      components: { a: ({ href }) => createElement("cite-chip", { "data-spec": String(href).replace("#codex-cite:", "") }) },
+    }, citationMarkdown("| 来源 | 说明 |\n|---|---|\n| NVIDIA | 博客\uE200cite\uE202turn1search0\uE201 |")));
+    expect(html).toContain('<cite-chip data-spec="turn1search0"></cite-chip>');
   });
 });

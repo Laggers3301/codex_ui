@@ -261,7 +261,8 @@ import { BrowserPanel, FeishuOffice, HostResourcePanel, LeaderboardPanel, Sessio
 import { RightWorkspace, WorkspaceOverview, WorkspaceIcon, type WorkspaceTab, type WorkspaceSection } from "./RightWorkspace";
 import { HostResourceProvider, HostResourceSummary } from "./HostResources";
 import "./sessionCommunication.css";
-import { normalizeGfmTableBoundaries, normalizeMathMarkdown, stripInterruptArtifacts } from "./markdown";
+import { citationMarkdown, normalizeGfmTableBoundaries, normalizeMathMarkdown, stripCitationMarkers, stripInterruptArtifacts } from "./markdown";
+import { CitationChip, CitationScope } from "./citations";
 import { splitStreamingMarkdown, type StreamingMarkdownBlocks } from "./streamingMarkdownBlocks";
 import { createRevealPass, emptyRevealSnapshot, StreamRevealSpan } from "./streamReveal";
 import { rehypeLatinApostrophes } from "./proseTypography";
@@ -1013,7 +1014,8 @@ function safeText(value: unknown): string {
   }
 }
 
-async function copyTextToClipboard(value: string): Promise<void> {
+async function copyTextToClipboard(rawValue: string): Promise<void> {
+  const value = stripCitationMarkers(rawValue);
   if (navigator.clipboard?.writeText) {
     try {
       await navigator.clipboard.writeText(value);
@@ -1723,7 +1725,7 @@ function createGlobalSearchMatch(
     turnId,
     itemId,
     query: normalizeSearchQuery(query),
-    snippet: searchResultSnippet(sourceText, normalizeSearchQuery(query))
+    snippet: searchResultSnippet(stripCitationMarkers(sourceText), normalizeSearchQuery(query))
   };
 }
 
@@ -2292,7 +2294,10 @@ const MarkdownMessageContent = memo(function MarkdownMessageContent({
   ), [availableInferredImages, inlineResolvedTargets, projectId]);
   const inferredImageGalleryRef = useRef(inferredImageGallery);
   useLayoutEffect(() => { inferredImageGalleryRef.current = inferredImageGallery; }, [inferredImageGallery]);
-  const sourceMarkdownText = useMemo(() => (renderMath ? normalizeMathMarkdown(text || " ") : text || " "), [renderMath, text]);
+  const sourceMarkdownText = useMemo(() => {
+    const cited = citationMarkdown(text || " ");
+    return renderMath ? normalizeMathMarkdown(cited) : cited;
+  }, [renderMath, text]);
   const markdownText = useMemo(
     () => normalizeGfmTableBoundaries(
       animateStreamingText ? remend(sourceMarkdownText, { linkMode: "text-only" }) : sourceMarkdownText
@@ -2337,6 +2342,11 @@ const MarkdownMessageContent = memo(function MarkdownMessageContent({
         return <blockquote {...props}>{children}</blockquote>;
       },
       a({ children, href, ...props }) {
+        if (typeof href === "string" && href.startsWith("#codex-cite:")) {
+          let spec = href.slice("#codex-cite:".length);
+          try { spec = decodeURIComponent(spec); } catch { /* keep raw */ }
+          return <CitationChip spec={spec} />;
+        }
         const fileTarget = fileTargetFromHref(href);
         return (
           <a
@@ -3177,7 +3187,8 @@ function skillReferencesInPrompt(text: string): { names: string[]; body: string 
   return { names, body: text.slice(match[0].length).trimStart() };
 }
 
-async function copyPlainText(text: string): Promise<void> {
+async function copyPlainText(rawText: string): Promise<void> {
+  const text = stripCitationMarkers(rawText);
   if (!text.trim()) return;
   try {
     await navigator.clipboard.writeText(text);
@@ -11073,20 +11084,11 @@ export function App() {
       if (notification.method === "item/agentMessage/delta") {
         const itemId = String(params.itemId ?? "");
         const delta = String(params.delta ?? "");
-        const cleanedDelta = stripInterruptArtifacts(delta);
-        // Markdown block boundaries often arrive as whitespace-only deltas or
-        // as leading/trailing whitespace around a text delta. The history
-        // sanitizer may trim those boundaries, which makes headings, lists and
-        // blockquotes collapse into prose until the completed history reloads.
-        const visibleDelta = delta && !delta.trim()
-          ? delta
-          : (() => {
-              const leadingWhitespace = delta.match(/^\s+/)?.[0] ?? "";
-              const trailingWhitespace = delta.match(/\s+$/)?.[0] ?? "";
-              const leading = leadingWhitespace && !cleanedDelta.startsWith(leadingWhitespace) ? leadingWhitespace : "";
-              const trailing = trailingWhitespace && !cleanedDelta.endsWith(trailingWhitespace) ? trailingWhitespace : "";
-              return `${leading}${cleanedDelta}${trailing}`;
-            })();
+        // Keep the model's text verbatim. Display filtering runs once over the whole
+        // message, exactly as for the persisted history, so live and reloaded
+        // transcripts render the same; per-delta filtering split citation tokens
+        // and dropped whitespace at chunk boundaries.
+        const visibleDelta = delta;
         if (!visibleDelta) {
           return;
         }
@@ -11690,16 +11692,16 @@ export function App() {
             <PendingUserAttachmentPreviews uploads={pendingUploads} excludeTargets={persistedAttachmentTargets} onOpenFileLink={openFilePreview} />
           </>
         ) : isLiveAgent ? (
-          <LiveAgentStreamMessage text={cleanedItemText} liveKey={liveSourceKey(String(item.sourceItemId ?? item.id))} projectId={selectedProject?.id} onOpenFileLink={openFilePreview} />
+          <CitationScope itemId={String(item.sourceItemId ?? item.id)}><LiveAgentStreamMessage text={cleanedItemText} liveKey={liveSourceKey(String(item.sourceItemId ?? item.id))} projectId={selectedProject?.id} onOpenFileLink={openFilePreview} /></CitationScope>
         ) : Array.isArray(item.changes) && item.changes.length ? (
           <button className="openDiffReviewButton" type="button" onClick={() => openDiffReview(item.changes ?? [], "本轮文件变更", turn.id, item.id)}><FileText size={14} /> 查看变更 · {item.changes.length} 个文件</button>
         ) : (
-          <MarkdownMessage
+          <CitationScope itemId={String(item.id)}><MarkdownMessage
             text={cleanedItemText || toolItemDetails(item)}
             projectId={selectedProject?.id}
             onOpenFileLink={openFilePreview}
             renderMath={itemKindValue === "agent"}
-          />
+          /></CitationScope>
         )}
         {item.aggregatedOutput ? <DeferredToolOutput text={item.aggregatedOutput} deferred={item.outputDeferred === true} threadId={selectedThread?.id} itemId={item.id} projectId={selectedProject?.id} /> : null}
         {!isUserMessage && itemKindValue !== "reasoning" ? <MessageImagePreviews item={item} projectId={selectedProject?.id} threadId={selectedThread?.id}
@@ -14187,6 +14189,7 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
                   ) : null}
                 </nav>
               ) : null}
+              <CitationScope threadId={selectedThread?.id ?? null} projectId={selectedProject?.id}>
               <VirtualConversation
                 ref={conversationVirtualRef}
                 containerRef={bindMessagesElement}
@@ -14616,6 +14619,7 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
                   <div ref={messagesEndRef} className="messagesEnd" aria-hidden="true" />
                 </div>
               </VirtualConversation>
+              </CitationScope>
               {threadSearchPanel && threadSearchPanel.threadId === selectedThread?.id ? <div className="threadSearchNavigator" role="search" aria-label="在当前会话中搜索">
                 <div className="threadSearchNavigatorInput">
                   <Search size={15} aria-hidden="true" />

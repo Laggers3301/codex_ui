@@ -950,3 +950,13 @@ export async function fetchProjectFileBlob(projectId: string, filePath: string):
   }
   return response.blob();
 }
+
+export interface CitationSource { url: string; title: string; domain: string }
+
+/** Resolve web citation refs of one answer to their source pages. */
+export function readThreadCitations(threadId: string, refs: string[], options: { itemId?: string; projectId?: string } = {}): Promise<{ data: Record<string, CitationSource> }> {
+  const params = new URLSearchParams({ refs: refs.join(",") });
+  if (options.itemId) params.set("itemId", options.itemId);
+  if (options.projectId) params.set("projectId", options.projectId);
+  return request(`/api/threads/${encodeURIComponent(threadId)}/citations?${params}`);
+}

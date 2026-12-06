@@ -75,7 +75,7 @@
   :root .threadList .v2AccountMenu button>span:nth-child(2) {font-weight:var(--mobile-sidebar-text-weight)!important;}
   :root[data-theme] :is(.threadList,.threadColumn,.rightWorkspace) {font-family:var(--pool-ui-font);font-synthesis:none;}
   :root .threadList :is(small,.v2AccountTrigger small,.threadRowMeta) {font-size:var(--mobile-sidebar-meta-size)!important;}
-  :root .messageMarkdown,:root .messageMarkdown :is(p,li,a,blockquote,table,th,td),:root :is(.reasoningSummaryPreview,.reasoningLabel,.v2ThinkingLine,.toolClusterSummary,.toolClusterItem,.toolBundleSummary,.queuedSubmissionText) {font-size:var(--mobile-text-size)!important;}
+  :root .messageMarkdown,:root .messageMarkdown :is(p,li,blockquote,table,th,td),:root .messageMarkdown a:where(:not(.citationChip)),:root :is(.reasoningSummaryPreview,.reasoningLabel,.v2ThinkingLine,.toolClusterSummary,.toolClusterItem,.toolBundleSummary,.queuedSubmissionText) {font-size:var(--mobile-text-size)!important;}
   :root .messageMarkdown {font-family:var(--pool-ui-font);font-weight:400;}
   :root .composerRichInput .is-empty:first-child::before {font-size:16px!important;font-weight:400;color:var(--ui-content-muted)!important;}
   /* Status labels must not retain the desktop thinking indicator's 650 weight.

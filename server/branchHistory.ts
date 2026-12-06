@@ -49,6 +49,26 @@ async function resolveParent(reference: ParentReference, file: string, id: strin
   return { parentId, parentFile, indexId };
 }
 
+/** Inherited rollouts of a native branch, nearest first, each bounded at the
+ * byte offset where the child forked. Stops at the first parent the user may not read. */
+export async function branchHistoryAncestors(file: string, id: string, canRead: (parentId: string) => boolean): Promise<Array<{ file: string; maxOffset: number }>> {
+  const result: Array<{ file: string; maxOffset: number }> = [];
+  const seen = new Set<string>([`${id}:${file}`]);
+  let currentFile = file, currentId = id;
+  for (let depth = 0; depth < 16; depth += 1) {
+    const reference = await parentReference(currentFile, currentId);
+    if (!reference) break;
+    let parent: Awaited<ReturnType<typeof resolveParent>>;
+    try { parent = await resolveParent(reference, currentFile, currentId, canRead); } catch { break; }
+    const key = `${parent.parentId}:${parent.parentFile}`;
+    if (seen.has(key)) break;
+    seen.add(key);
+    result.push({ file: parent.parentFile, maxOffset: reference.end });
+    currentFile = parent.parentFile; currentId = parent.parentId;
+  }
+  return result;
+}
+
 /** Read one bounded page, traversing native inherited histories without copying
  * or hydrating them. Parent access must be authorized independently. */
 export async function readBranchHistoryPage(file: string, id: string, options: Options, canRead: (parentId:string)=>boolean, ancestry: string[] = []): Promise<any> {
