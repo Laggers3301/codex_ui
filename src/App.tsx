@@ -203,7 +203,7 @@ import rehypeKatex from "rehype-katex";
 import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
-import remend from "remend";
+import { remendStreamingMarkdown } from "./streamRemend";
 import type { PluggableList } from "unified";
 import {
   createProject,
@@ -2348,7 +2348,7 @@ const MarkdownMessageContent = memo(function MarkdownMessageContent({
   }, [renderMath, text]);
   const markdownText = useMemo(
     () => normalizeGfmTableBoundaries(
-      animateStreamingText ? remend(sourceMarkdownText, { linkMode: "text-only" }) : sourceMarkdownText
+      animateStreamingText ? remendStreamingMarkdown(sourceMarkdownText) : sourceMarkdownText
     ),
     [animateStreamingText, sourceMarkdownText]
   );
