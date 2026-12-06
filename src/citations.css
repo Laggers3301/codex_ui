@@ -1,7 +1,20 @@
 /* 回答中的网页引用：小号胶囊标签显示站点图标与名称，点击打开原文；多个来源时 “+N” 展开列表 */
-.messageMarkdown .citationGroup { position: relative; display: inline; margin: 0 0.15em 0 0.3em; white-space: nowrap; }
-.messageMarkdown .citationGroup > .citationChip { margin: 0; }
+/* 多来源一组：外层是普通行内块（overflow 非 visible，基线取底边），由它负责整组的垂直位置；
+   组内标签一律顶对齐，所以 “+N” 按钮（按钮的基线规则与 span/a 不同）与站点标签等高对齐。
+   组高 = 标签高 1.55em × 0.72 = 1.116em；下移 0.187em 使中心落在基线上方约 0.37em。 */
+.messageMarkdown .citationGroup {
+  position: relative;
+  display: inline-block;
+  height: calc(1.55em * 0.72);
+  margin: 0 0.15em 0 0.3em;
+  overflow: hidden;
+  line-height: 0;
+  white-space: nowrap;
+  vertical-align: -0.187em;
+}
+.messageMarkdown .citationGroup > .citationChip { display: inline-flex; align-items: center; margin: 0; vertical-align: top; }
 .messageMarkdown .citationGroup > .citationChip + .citationChip { margin-left: 2px; }
+.messageMarkdown .citationGroup .citationLabel { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* 对齐不依赖字体度量：固定高度的行内块，overflow 非 visible 时其基线取底边，
    再按 em 下移，使胶囊中心落在正文汉字的视觉中心（基线上方约 0.37em）。
    胶囊高 1.55em（自身字号 0.72em）：0.37 / 0.72 − 1.55 / 2 ≈ −0.26em。 */
@@ -38,7 +51,7 @@
 .messageMarkdown .citationChip.citationLoading,
 .messageMarkdown .citationChip.citationMissing,
 .messageMarkdown .citationChip.citationFile { cursor: default; opacity: 0.7; }
-/* 站点图标：与站点名的小写字母中线对齐，取不到时用地球图标 */
+/* 站点图标：组内标签是居中的弹性布局，图标与文字都在胶囊正中；取不到时用地球图标 */
 .messageMarkdown .citationChip img.citationFavicon,
 .messageMarkdown .citationChip svg.citationFavicon {
   display: inline-block;
@@ -52,6 +65,7 @@
   background: none;
   box-shadow: none;
   object-fit: contain;
+  flex: none;
   vertical-align: middle;
 }
 .messageMarkdown .citationChip svg.citationFaviconFallback { opacity: 0.75; }
