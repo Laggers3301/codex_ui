@@ -337,10 +337,10 @@ function searchTerms(query: string): string[] {
   return normalizeSearchTerm(query).split(/\s+/).filter(Boolean);
 }
 
-/** A branch keeps its source's name. It no longer gets " - <account>" appended: the sidebar and
- * header show each conversation's current account, and a suffix would go stale once the
- * conversation moves. A suffix naming the source or target account (left by older branches) or
- * " · 分支" is dropped. */
+/** A branch is named after its source with " - <target account>" appended (the short label: the
+ * last four digits of a six-digit label), which is how the sidebar tells branches apart. A suffix
+ * naming the source or target account or a provider (left by the source's own branching) or
+ * " · 分支" is dropped first, so names do not pile up " - 0707 - 0831". */
 export function branchTitle(sourceName: string, targetAccountLabel: string | null, sourceAccountLabel: string | null): string {
   let base = sourceName.trim() || "会话";
   const labels = [sourceAccountLabel, targetAccountLabel, ...PROVIDER_ACCOUNT_LABELS].map(label => label?.trim()).filter((label): label is string => Boolean(label));
@@ -351,7 +351,10 @@ export function branchTitle(sourceName: string, targetAccountLabel: string | nul
       break;
     }
   }
-  return Array.from(base).slice(0, 160).join("");
+  const label = targetAccountLabel?.trim();
+  if (!label) return Array.from(base).slice(0, 160).join("");
+  const suffix = ` - ${accountShortLabel(label)}`;
+  return `${Array.from(base).slice(0, Math.max(0, 160 - Array.from(suffix).length)).join("")}${suffix}`;
 }
 
 function itemMatchesSearch(item: unknown, query: string): boolean {

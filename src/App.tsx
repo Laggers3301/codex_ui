@@ -92,8 +92,8 @@ import { syncWebAppAppearance } from "./webAppAppearance";
 import { Bell as NotificationBell, Info as SettingsInfo, LogOut as AccountLogout } from "./PanelIcons";
 import { classifyProviderFailure, providerFailureCopy, type ProviderFailureNotice } from "./providerFailure";
 import { AccountSwitchOfferBanner, AccountSwitchReceiptBanner } from "./AccountSwitchNotice";
-import { AccountSwitchHistory, AccountSwitchNotice, ThreadAccountTagView, knownAccountLabels, mergeAccountSwitches, poolThreadAccount } from "./ThreadAccount";
-import { stripAccountTitleSuffix, type ThreadAccountSwitch, type ThreadAccountTag } from "../shared/threadAccount";
+import { AccountSwitchHistory, AccountSwitchNotice, mergeAccountSwitches, poolThreadAccount } from "./ThreadAccount";
+import type { ThreadAccountSwitch, ThreadAccountTag } from "../shared/threadAccount";
 import { useAccountPoolFollowUp } from "./accountPoolFollowUp";
 import { finishActiveTurn, pendingTurnStart, rememberTerminalTurn } from "./turnLifecycle";
 import { localMessageBelongsToThread } from "./localMessageScope";
@@ -12723,17 +12723,15 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
       || Object.values(sidebarThreadLists.lists).flat().find((thread) => thread.id === pendingThreadId)?.name
       || null
     : null;
-  // Account tags: the thread payload's account, a live switch pushed since, or (older servers) the account-pool read.
-  const accountTitleLabels = useMemo(() => knownAccountLabels(accountPool, selectedThread ? [...threads, selectedThread] : threads,
-    Object.values(threadAccountUpdates).map(update => update.account)), [accountPool, threads, selectedThread, threadAccountUpdates]);
-  const displayThreadTitle = (title: string) => stripAccountTitleSuffix(title, accountTitleLabels);
+  // The conversation's account for the status popover: the thread payload's account, a live switch pushed since, or (older
+  // servers) the account-pool read. Titles are shown as stored; their " - 0707" suffix is how the sidebar tells branches apart.
   const threadAccountFor = (thread: Pick<ThreadSummary, "id" | "account"> | null | undefined): ThreadAccountTag | null =>
     thread ? threadAccountUpdates[thread.id]?.account ?? thread.account ?? null : null;
   const selectedThreadAccount = selectedThread ? threadAccountFor(selectedThread) ?? (selectedThread.account === undefined ? poolThreadAccount(accountPool) : null) : null;
   const selectedAccountSwitches = selectedThread ? mergeAccountSwitches(selectedThread.accountSwitches, threadAccountUpdates[selectedThread.id]?.switches) : [];
   const accountSwitchesByTurn = new Map<string, ThreadAccountSwitch[]>();
   for (const entry of selectedAccountSwitches) if (entry.turnId) accountSwitchesByTurn.set(entry.turnId, [...accountSwitchesByTurn.get(entry.turnId) ?? [], entry]);
-  const conversationTitle = displayThreadTitle(selectedThread?.name || selectedThread?.preview || pendingThreadTitle || (pendingThreadId ? "正在打开会话…" : "新对话"));
+  const conversationTitle = selectedThread?.name || selectedThread?.preview || pendingThreadTitle || (pendingThreadId ? "正在打开会话…" : "新对话");
   useDocumentTitle(selectedThread || pendingThreadId ? conversationTitle : null, conversationRunState === "running", `${selectedUserId}:${selectedThread?.id ?? pendingThreadId ?? "new"}`);
 
   const [shortcutHelpOpen, setShortcutHelpOpen] = useState(false);
@@ -14120,14 +14118,14 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
       ) : null}
 
       <section className="threadColumn">
-        {mobileNext ? <MobileHeader title={conversationTitle} account={selectedThreadAccount} scope={`${selectedUserId}:${selectedThread?.id ?? "new"}`}
+        {mobileNext ? <MobileHeader title={conversationTitle} scope={`${selectedUserId}:${selectedThread?.id ?? "new"}`}
           sidebarOpen={!threadListCollapsed} workspaceOpen={rightWorkspaceOpen} onSidebar={()=>setMobileSidebarOpen(threadListCollapsed)}
           onWorkspace={()=>setMobileRightWorkspaceOpen(!rightWorkspaceOpen)} controls={headerControls} openRequest={mobileOptionsRequest}
           onOptionsClose={()=>{cancelQuotaHoverClose();setQuotaPopoverPinned(false);setQuotaPopoverOpen(false);}} /> : (
         <header className="topbar" data-mobile-controls={mobileHeader.revealed ? "visible" : "hidden"}>
           <button className="mobileSidebarToggle" type="button" aria-label={threadListCollapsed ? "展开侧边栏" : "收起侧边栏"} aria-expanded={!threadListCollapsed} aria-controls="conversation-sidebar" onClick={() => setMobileSidebarOpen(threadListCollapsed)}><IconParkSmallArrow direction="left" /></button>
           <div className="projectTitle">
-            <h1><span className="desktopHeaderTitle">{conversationTitle}</span><button className="mobileHeaderTitle" type="button" aria-label={`会话设置：${conversationTitle}`} aria-expanded={mobileHeader.revealed} aria-controls="conversation-header-controls" onClick={mobileHeader.reveal}>{conversationTitle}</button><ThreadAccountTagView account={selectedThreadAccount} className="topbarAccountTag" /></h1>
+            <h1><span className="desktopHeaderTitle">{conversationTitle}</span><button className="mobileHeaderTitle" type="button" aria-label={`会话设置：${conversationTitle}`} aria-expanded={mobileHeader.revealed} aria-controls="conversation-header-controls" onClick={mobileHeader.reveal}>{conversationTitle}</button></h1>
             <p>{selectedProject?.rootPath ?? projectRoot}</p>
             {selectedProject ? <span className="recordMapping">记录来源：cwd 匹配该目录的 Codex threads</span> : null}
           </div>
@@ -14444,9 +14442,8 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
                     }}>
                       {thread.pinned ? <Pin className="threadPinnedIcon" size={14} /> : <Archive size={14} />}
                       <span>
-                        <strong>{displayThreadTitle(thread.name || thread.preview || "Untitled")}</strong>
+                        <strong>{thread.name || thread.preview || "Untitled"}</strong>
                         <small>{formatTime(thread.updatedAt)}</small>
-                        <ThreadAccountTagView account={threadAccountFor(thread)} />
                       </span>
                       {hasNewResult ? <span className="threadResultDot" aria-label="有新结果" title="有新结果" /> : threadRunning ? <span className="threadRunningSpinner" role="status" aria-label="对话运行中" title="对话运行中" /> : null}
                     </button>
@@ -15215,7 +15212,7 @@ function getRunningTurnIdForThread(thread?: ThreadSummary | null): string | null
                   <header><strong>会话状态</strong><button type="button" aria-label="关闭会话状态" tabIndex={statusPopoverVisible ? 0 : -1} onClick={closeStatusPopover}><X size={15} /></button></header>
                   <dl>
                     <dt>工作区</dt><dd>{selectedProject?.name || selectedProject?.rootPath}</dd>
-                    <dt>会话</dt><dd>{displayThreadTitle(selectedThread.name || selectedThread.preview || selectedThread.id)}</dd>
+                    <dt>会话</dt><dd>{selectedThread.name || selectedThread.preview || selectedThread.id}</dd>
                     <AccountSwitchHistory account={selectedThreadAccount} switches={selectedAccountSwitches} />
                     <dt>模型</dt><dd>{selectedModelProfile.model} / {selectedModelProfile.effort}</dd>
                     <dt>上下文</dt><dd>{threadContextStatus?.usedTokens == null || threadContextStatus.contextWindow == null ? "等待下一轮 token 统计" : `${formatNumber(threadContextStatus.usedTokens)} / ${formatNumber(threadContextStatus.contextWindow)} token（${threadContextStatus.usedPercent?.toFixed(1) ?? "--"}%）`}</dd>

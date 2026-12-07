@@ -4,8 +4,6 @@ import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { stripAccountTitleSuffix, threadAccountTag, type ThreadAccountSwitch } from "../shared/threadAccount";
 import { AccountSwitchHistory, AccountSwitchNotice, ThreadAccountTagView, knownAccountLabels, mergeAccountSwitches, poolThreadAccount } from "./ThreadAccount";
-import { MobileHeader } from "./mobile/MobileHeader";
-import { MobileLayerProvider } from "./mobile/MobileLayerProvider";
 import type { CodexAccountPool } from "./types";
 
 const at = Date.parse("2026-12-07T02:18:00Z");
@@ -46,13 +44,6 @@ describe("thread account display", () => {
     const items = [...element.querySelectorAll(".accountSwitchHistory li")].map(node => node.textContent);
     expect(items[0]).toContain("260831 → 261125连续 4 次容量不足");
     expect(items[1]).toContain("261125 → 260707近 15 分钟该模型容量失败率 75%，260707 为 20%");
-    await unmount();
-  });
-
-  it("shows the account in the phone header next to the title", async () => {
-    const { element, unmount } = await render(<MobileLayerProvider enabled={false}><MobileHeader title="重构计费模块" account={threadAccountTag("acct-0707", "260707")} scope="u:t" sidebarOpen={false} workspaceOpen={false}
-      onSidebar={() => {}} onWorkspace={() => {}} controls={null} openRequest={0} onOptionsClose={() => {}} /></MobileLayerProvider>);
-    expect(element.querySelector(".mobileUiTitle")?.textContent).toBe("重构计费模块0707");
     await unmount();
   });
 
