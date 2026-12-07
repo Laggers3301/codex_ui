@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AppError } from "./appErrors.js";
 import {
-  CapacityFastRetry, FAST_RETRY_CONTINUATION, FAST_RETRY_DELAYS_MS, STALL_CONTINUE_MAX_ATTEMPTS, capacityFastRetryEnabled, fastRetryContinuationParams, isModelProgress,
+  CapacityFastRetry, FAST_RETRY_COMPACT_CONTINUATION, FAST_RETRY_CONTINUATION, FAST_RETRY_DELAYS_MS, STALL_CONTINUE_MAX_ATTEMPTS, capacityFastRetryEnabled, fastRetryContinuationParams, isModelProgress,
   stallAutoContinueEnabled, stallContinuationText,
   type CapacityFastRetryDeps, type CapacityFastRetryOptions
 } from "./capacityFastRetry.js";
@@ -159,7 +159,8 @@ describe("capacity fast retry", () => {
   it.each<[string, (h: ReturnType<typeof harness>) => UpstreamRetry]>([
     ["another upstream error", h => h.retry("turn-1", { reason: "stream disconnected before completion" })],
     ["a short server wait", h => h.retry("turn-1", { delayMs: 30_000 })],
-    ["a compaction retry", h => h.retry("turn-1", { kind: "compact", delayMs: null })],
+    ["a compaction failing for another reason", h => h.retry("turn-1", { kind: "compact", delayMs: null, retries: 1, maxRetries: 2, reason: "stream disconnected before completion" })],
+    ["a compaction whose retry wait is almost over", h => { h.turns.get("turn-1")!.lastProgressAt = Date.now() - 330_000; return h.retry("turn-1", { kind: "compact", delayMs: null, retries: 1, maxRetries: 2, at: Date.now() - 325_000 }); }],
     ["an API-provider account (ark, mimo)", h => h.retry("turn-1", { accountKind: "api-provider" })],
     ["a record from another account", h => h.retry("turn-1", { accountId: "acct-2" })],
     ["a turn that has already ended", h => { h.endTurn("turn-1", "failed"); return h.retry("turn-1"); }],
@@ -533,5 +534,119 @@ describe("stall continuation", () => {
     await vi.advanceTimersByTimeAsync(5_000);
     expect(h.count("turn/interrupt")).toBe(1);
     expect(stall(h, "turn-1")).toBe("already_handling");
+  });
+});
+
+describe("capacity account failover", () => {
+  it("retries locally once, then resumes on untried accounts without replaying the original prompt", async () => {
+    const failover = vi.fn()
+      .mockResolvedValueOnce({ sourceAccountId: "acct-1", targetAccountId: "acct-2" })
+      .mockResolvedValueOnce(null);
+    const h = harness({ capacityFailover: failover });
+    h.startTurn("turn-1", "acct-1");
+    h.fast.onUpstreamRetry(h.retry("turn-1"));
+    await vi.advanceTimersByTimeAsync(3_000);
+    h.endTurn("turn-1", "interrupted");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(failover).not.toHaveBeenCalled();
+
+    h.startTurn("turn-2", "acct-1");
+    h.fast.onUpstreamRetry(h.retry("turn-2"));
+    await vi.advanceTimersByTimeAsync(10_000);
+    h.endTurn("turn-2", "interrupted");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(failover).toHaveBeenCalledTimes(1);
+    expect([...failover.mock.calls[0][0].triedAccountIds]).toEqual(["acct-1"]);
+    expect(h.starts()).toHaveLength(2);
+    expect(JSON.stringify(h.starts()[1])).not.toContain(ORIGINAL);
+
+    h.startTurn("turn-3", "acct-2");
+    h.fast.onUpstreamRetry(h.retry("turn-3", { accountId: "acct-2" }));
+    await vi.advanceTimersByTimeAsync(20_000);
+    h.endTurn("turn-3", "interrupted");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(failover).toHaveBeenCalledTimes(2);
+    expect([...failover.mock.calls[1][0].triedAccountIds].sort()).toEqual(["acct-1", "acct-2"]);
+    expect(h.starts()).toHaveLength(3);
+  });
+});
+
+describe("capacity fast retry for context compaction", () => {
+  const compact = (h: ReturnType<typeof harness>, turnId: string, retries = 1) =>
+    h.retry(turnId, { kind: "compact", delayMs: null, retries, maxRetries: 2 });
+
+  it("interrupts a compaction parked on 'at capacity' and continues with a compaction-specific hidden note", async () => {
+    const h = harness();
+    h.startTurn("turn-1");
+    h.fast.onUpstreamRetry(compact(h, "turn-1"));
+    expect(h.fast.notice("turn-1")).toMatchObject({ kind: "capacity", attempt: 1, maxAttempts: 4 });
+    expect(h.fast.notice("turn-1")!.message).toContain("上下文压缩遇到上游容量不足，正在快速重试（第 1/4 次）");
+
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(h.count("turn/interrupt")).toBe(1);
+    expect(h.endTurn("turn-1", "interrupted")).toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.starts()[0].input).toEqual([{ type: "text", text: FAST_RETRY_COMPACT_CONTINUATION, text_elements: [] }]);
+    expect(JSON.stringify(h.starts()[0])).not.toContain(ORIGINAL);
+
+    // Codex compacts again before the continuation's first request; a finished compaction is the continuation getting through.
+    h.startTurn("turn-2");
+    expect(h.fast.notice("turn-2")!.message).toContain("上下文压缩");
+    expect(h.fast.progress(THREAD, "turn-2", { method: "item/started", params: { item: { type: "contextCompaction" } } })).toBe(false);
+    expect(h.fast.progress(THREAD, "turn-2", { method: "item/completed", params: { item: { type: "contextCompaction" } } })).toBe(true);
+    expect(h.fast.notice("turn-2")).toBeNull();
+    expect(h.recorder.recentFastRetries()).toEqual([expect.objectContaining({ turnId: "turn-1", newTurnId: "turn-2", outcome: "connected", serverDelayMs: null })]);
+  });
+
+  it("hides the compaction note like the other continuation notes", () => {
+    expect(isInternalUserMessageText(FAST_RETRY_COMPACT_CONTINUATION)).toBe(true);
+    expect(isInternalRuntimeUserText(FAST_RETRY_COMPACT_CONTINUATION)).toBe(true);
+    expect(isInternalAgentMessageText(FAST_RETRY_COMPACT_CONTINUATION)).toBe(true);
+    expect(FAST_RETRY_COMPACT_CONTINUATION).toMatch(/^<codex_internal_retry>[\s\S]*<\/codex_internal_retry>$/);
+    expect(FAST_RETRY_COMPACT_CONTINUATION).toContain("不是用户的中断");
+  });
+
+  it("keeps its own budget: four compaction attempts even after model-request retries, then leaves Codex to wait", async () => {
+    const h = harness();
+    let current = "turn-1";
+    h.startTurn(current);
+    // Two model-request retries first (as in the 2026-12-06 incident).
+    for (let i = 0; i < 2; i += 1) {
+      h.fast.onUpstreamRetry(h.retry(current));
+      await vi.advanceTimersByTimeAsync(FAST_RETRY_DELAYS_MS[i]);
+      h.endTurn(current, "interrupted");
+      await vi.advanceTimersByTimeAsync(0);
+      current = `turn-${i + 2}`;
+      h.startTurn(current);
+    }
+    for (let i = 0; i < 4; i += 1) {
+      h.fast.onUpstreamRetry(compact(h, current));
+      expect(h.fast.notice(current)).toMatchObject({ attempt: i + 1 });
+      await vi.advanceTimersByTimeAsync(FAST_RETRY_DELAYS_MS[i]);
+      expect(h.endTurn(current, "interrupted")).toBe(true);
+      await vi.advanceTimersByTimeAsync(0);
+      current = `turn-${i + 4}`;
+      h.startTurn(current);
+    }
+    expect(h.count("turn/start")).toBe(6);
+    h.fast.onUpstreamRetry(compact(h, current));
+    expect(h.fast.notice(current)).toBeNull();
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(h.count("turn/interrupt")).toBe(6);
+    // Model-request retries still have their remaining two attempts.
+    h.fast.onUpstreamRetry(h.retry(current));
+    expect(h.fast.notice(current)).toMatchObject({ attempt: 3 });
+  });
+
+  it("continues a turn whose compaction kept failing with a note that says so", async () => {
+    const h = harness();
+    h.startTurn("turn-1");
+    expect(h.fast.stallContinue(h.turns.get("turn-1")!, "watchdog", 480_000, undefined, "compact_failed")).toBeNull();
+    expect(h.endTurn("turn-1", "interrupted")).toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    const text = h.starts()[0].input[0].text as string;
+    expect(text).toBe(stallContinuationText(480_000, "watchdog", "compact_failed"));
+    expect(text).toContain("压缩上下文时多次遇到上游错误");
+    expect(isInternalUserMessageText(text)).toBe(true);
   });
 });

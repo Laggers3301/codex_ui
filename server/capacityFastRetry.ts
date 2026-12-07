@@ -9,8 +9,8 @@
  * database. For an "at capacity" retry with a long wait on a thread's running turn it
  * interrupts that turn after a short delay (3 s, 10 s, 20 s, 40 s for attempts 1–4, plus a
  * little jitter) and, once Codex reports the turn ended, starts a new turn on the same thread
- * (therefore the same account) with the same model, effort, permissions and working
- * directory. Its only input is a hidden <codex_internal_retry> note asking the model to pick
+ * with the same model, effort, permissions and working directory. A repeated failure can migrate
+ * that same thread to an untried account. Its only input is a hidden <codex_internal_retry> note asking the model to pick
  * up where it stopped: the user's original input is already in the thread history and is
  * never sent again.
  *
@@ -19,6 +19,11 @@
  * alert or push, and opens no interruption recovery card. The user stopping the turn, a new
  * user message, the turn finishing, another recovery on the thread or the attempt limit all
  * leave Codex's own retry in place, as before this existed.
+ *
+ * A remote context compaction that hits "at capacity" is handled the same way, with its own
+ * budget of attempts: Codex waits about 5.5 minutes before retrying a failed compaction, and the
+ * continuation turn compacts again before its first request (Codex's pre-sampling compaction),
+ * so the hand-over amounts to retrying the compaction at once.
  *
  * CODEX_WEB_CAPACITY_FAST_RETRY=0 turns it off. State is in memory only: a backend restart
  * falls back to the retry queue's restart handling.
@@ -41,6 +46,8 @@ export const FAST_RETRY_MAX_ATTEMPTS = 4;
 export const FAST_RETRY_DELAYS_MS: readonly number[] = [3_000, 10_000, 20_000, 40_000];
 /** The pool only steps in when Codex itself would wait at least this long. */
 export const FAST_RETRY_MIN_SERVER_DELAY_MS = 60_000;
+/** Codex logs no delay for a failed remote compaction; it waits about 5.5 minutes (observed 333–342 s). */
+export const COMPACT_SERVER_DELAY_MS = 330_000;
 const CAPACITY = /at capacity/i;
 /** Turns waiting on an approval, a question or sub-agents are left alone. */
 const WAITING_PHASES = new Set(["waiting_approval", "waiting_user_input", "waiting_subagents"]);
@@ -57,13 +64,25 @@ export const FAST_RETRY_CONTINUATION = "<codex_internal_retry>上一轮在请求
   + "请从中断处继续尚未完成的原任务，沿用原始指令、授权范围和当前模型。不要重复已经完成的步骤，也不要重新开始整个任务；"
   + "结果不明的工具先核对状态与输出，确认失败或尚未执行后才重试；如果原任务其实已经完成，直接给出结果。</codex_internal_retry>";
 
-export function fastRetryNoticeMessage(attempt: number, maxAttempts: number): string {
-  return `上游容量不足，正在快速重试（第 ${attempt}/${maxAttempts} 次）。号池会在当前会话接着执行，已完成的步骤会保留，无需等待约 5 分钟的自动重试。`;
+/** Hidden continuation input after a context compaction hit "at capacity" (same hidden prefix). */
+export const FAST_RETRY_COMPACT_CONTINUATION = "<codex_internal_retry>上一轮在压缩上下文时遇到上游容量不足（Selected model is at capacity）。"
+  + "为免去 Codex 约 5 分钟的自动重试等待，号池中断了那一轮并立即在当前会话重试；这不是用户的中断，用户也没有新的指示。"
+  + "请从中断处继续尚未完成的原任务，沿用原始指令、授权范围和当前模型。不要重复已经完成的步骤，也不要重新开始整个任务；"
+  + "结果不明的工具先核对状态与输出，确认失败或尚未执行后才重试；如果原任务其实已经完成，直接给出结果。</codex_internal_retry>";
+
+export type CapacityStage = "sampling" | "compact";
+
+export function fastRetryNoticeMessage(attempt: number, maxAttempts: number, stage: CapacityStage = "sampling"): string {
+  return stage === "compact"
+    ? `上下文压缩遇到上游容量不足，正在快速重试（第 ${attempt}/${maxAttempts} 次）。号池会在当前会话重新压缩并接着执行，已完成的步骤会保留，无需等待约 5 分钟的自动重试。`
+    : `上游容量不足，正在快速重试（第 ${attempt}/${maxAttempts} 次）。号池会在当前会话接着执行，已完成的步骤会保留，无需等待约 5 分钟的自动重试。`;
 }
 
 /** Automatic stall continuations per user turn (the user's “中断并继续” presses count too). */
 export const STALL_CONTINUE_MAX_ATTEMPTS = 2;
 export type StallSource = "watchdog" | "user";
+/** Why the watchdog continues a turn: no progress at all, or a context compaction that kept failing. */
+export type StallCause = "stall" | "compact_failed";
 
 export function stallAutoContinueEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return env.CODEX_WEB_STALL_AUTO_CONTINUE?.trim() !== "0";
@@ -72,11 +91,13 @@ export function stallAutoContinueEnabled(env: NodeJS.ProcessEnv = process.env): 
 const minutesText = (ms: number) => Math.max(1, Math.round(ms / 60_000));
 
 /** Hidden continuation input after a stalled turn was interrupted (same hidden prefix as above). */
-export function stallContinuationText(silentForMs: number, source: StallSource): string {
+export function stallContinuationText(silentForMs: number, source: StallSource, cause: StallCause = "stall"): string {
   return "<codex_internal_retry>"
     + (source === "user"
       ? `上一轮已约 ${minutesText(silentForMs)} 分钟没有新的输出，用户选择了“中断并继续”。`
-      : `上一轮已约 ${minutesText(silentForMs)} 分钟没有任何进展（模型流或工具可能卡住），号池自动中断了那一轮并在当前会话继续。`)
+      : cause === "compact_failed"
+        ? "上一轮压缩上下文时多次遇到上游错误，号池自动中断了那一轮并在当前会话继续（会重新压缩）。"
+        : `上一轮已约 ${minutesText(silentForMs)} 分钟没有任何进展（模型流或工具可能卡住），号池自动中断了那一轮并在当前会话继续。`)
     + "这不是要求停止任务，用户也没有新的指示。请从中断处继续尚未完成的原任务，沿用原始指令、授权范围和当前模型。"
     + "不要重复已经完成的步骤，也不要重新开始整个任务；中断时仍在运行或结果不明的工具先核对状态与输出（长时间运行的命令可能已部分完成），"
     + "确认失败或尚未执行后才重试，并避免再次无限期等待同一操作；如果原任务其实已经完成，直接给出结果。</codex_internal_retry>";
@@ -145,6 +166,8 @@ export interface CapacityFastRetryDeps {
   otherRecovery(threadId: string, turnId: string): boolean;
   /** The quota/policy gate every pool-started turn passes. */
   beforeStart(userId: string, threadId: string): Promise<void>;
+  /** On a repeated capacity failure, resume the same thread on an untried account. */
+  capacityFailover?(input: { threadId: string; userId: string; turnId: string; model: string; triedAccountIds: ReadonlySet<string> }): Promise<{ sourceAccountId: string; targetAccountId: string } | null>;
   /** Makes sure the thread is loaded with its saved permissions. */
   prepare(threadId: string, userId: string, template: Record<string, unknown> | null): Promise<void>;
   /** Registers an accepted turn/start like every other start; returns its turn id when the reply has one. */
@@ -183,7 +206,9 @@ interface Action {
   /** The capacity record that scheduled it; null for a stall continuation. */
   retry: UpstreamRetry | null;
   /** Stall continuation only: who asked, and how long the turn had been silent. */
-  source?: StallSource; silentForMs?: number;
+  source?: StallSource; silentForMs?: number; cause?: StallCause;
+  /** Capacity only: which upstream request hit "at capacity". */
+  stage?: CapacityStage;
   /** Stall continuation only: the interrupt request failed (the caller falls back to its own handling). */
   onInterruptFailed?: (error: unknown) => void;
   phase: Phase;
@@ -198,8 +223,12 @@ interface Action {
   newTurnId?: string;
 }
 /** One user turn and the continuations derived from it share one attempt budget (one per kind). */
-interface Chain { userId: string; attempts: number; stallAttempts: number; turnIds: Set<string>; stopped: boolean; exhaustedLogged: boolean }
-interface Continuation { threadId: string; attempt: number; event: FastRetryEvent | null; kind: ActionKind; source?: StallSource }
+interface Chain { userId: string; attempts: number; compactAttempts: number; stallAttempts: number; turnIds: Set<string>; accountIds: Set<string>; stopped: boolean; exhaustedLogged: boolean }
+interface Continuation { threadId: string; attempt: number; event: FastRetryEvent | null; kind: ActionKind; source?: StallSource; stage?: CapacityStage }
+const newChain = (userId: string, turnId: string, accountId: string): Chain =>
+  ({ userId, attempts: 0, compactAttempts: 0, stallAttempts: 0, turnIds: new Set([turnId]), accountIds: new Set([accountId]), stopped: false, exhaustedLogged: false });
+const stageOf = (retry: UpstreamRetry): CapacityStage => retry.kind === "compact" ? "compact" : "sampling";
+const serverDelayOf = (retry: UpstreamRetry): number => retry.delayMs ?? COMPACT_SERVER_DELAY_MS;
 
 const MAX_TRACKED = 2_000;
 function remember<K, V>(map: Map<K, V>, key: K, value: V): void {
@@ -257,10 +286,10 @@ export class CapacityFastRetry {
   /** Banner text for a turn the fast retry is handling (scheduled, interrupting, or a continuation still waiting for the model). */
   notice(turnId: string): FastRetryNotice | null {
     for (const action of this.actions.values()) {
-      if (action.turnId === turnId && action.phase !== "starting" && !action.unconfirmed) return this.makeNotice(action.kind, action.attempt, action.source);
+      if (action.turnId === turnId && action.phase !== "starting" && !action.unconfirmed) return this.makeNotice(action.kind, action.attempt, action.source, action.stage);
     }
     const continuation = this.continuations.get(turnId);
-    return continuation ? this.makeNotice(continuation.kind, continuation.attempt, continuation.source) : null;
+    return continuation ? this.makeNotice(continuation.kind, continuation.attempt, continuation.source, continuation.stage) : null;
   }
 
   /**
@@ -268,7 +297,7 @@ export class CapacityFastRetry {
    * note (watchdog limit, or the user's “中断并继续”). Returns null once the interrupt is on
    * its way, otherwise why it declined; the caller then keeps its previous behaviour.
    */
-  stallContinue(turn: WatchdogTurn, source: StallSource, silentForMs: number, onInterruptFailed?: (error: unknown) => void): string | null {
+  stallContinue(turn: WatchdogTurn, source: StallSource, silentForMs: number, onInterruptFailed?: (error: unknown) => void, cause: StallCause = "stall"): string | null {
     if (this.closed) return "closed";
     if (source === "watchdog" && !this.stallAutoContinue) return "disabled";
     const { threadId, userId, turnId } = turn;
@@ -286,15 +315,15 @@ export class CapacityFastRetry {
     if (source === "watchdog" && chain?.turnIds.has(turnId) && chain.stallAttempts >= this.stallMaxAttempts) return "exhausted";
     if (existing) this.cancel(existing, "stall_continue", false);
     if (!chain || !chain.turnIds.has(turnId)) {
-      chain = { userId, attempts: 0, stallAttempts: 0, turnIds: new Set([turnId]), stopped: false, exhaustedLogged: false };
+      chain = newChain(userId, turnId, turn.accountId);
       remember(this.chains, threadId, chain);
     }
     chain.stallAttempts += 1;
     const action: Action = { kind: "stall", threadId, turnId, userId, accountId: turn.accountId, attempt: chain.stallAttempts, waitMs: 0, retry: null,
-      source, silentForMs, onInterruptFailed, phase: "interrupting", requestSent: false, preempted: false, unconfirmed: false, timer: null, event: null };
+      source, silentForMs, cause, onInterruptFailed, phase: "interrupting", requestSent: false, preempted: false, unconfirmed: false, timer: null, event: null };
     this.actions.set(threadId, action);
     remember(this.poolInterrupts, turnId, threadId);
-    this.log("stall_interrupt", { ...this.ids(action), source, silentForMs });
+    this.log("stall_interrupt", { ...this.ids(action), source, silentForMs, cause });
     this.deps.progressChanged(turnId);
     void this.interrupt(action);
     return null;
@@ -325,18 +354,19 @@ export class CapacityFastRetry {
     const { threadId, userId, turnId } = turn!;
     let chain = this.chains.get(threadId);
     if (!chain || !chain.turnIds.has(turnId)) {
-      chain = { userId, attempts: 0, stallAttempts: 0, turnIds: new Set([turnId]), stopped: false, exhaustedLogged: false };
+      chain = newChain(userId, turnId, retry.accountId);
       remember(this.chains, threadId, chain);
     }
-    const attempt = chain.attempts + 1;
+    const stage = stageOf(retry);
+    const attempt = (stage === "compact" ? chain.compactAttempts : chain.attempts) + 1;
     const step = this.delaysMs[Math.min(attempt, this.delaysMs.length) - 1];
     const waitMs = Math.max(0, Math.round(step + this.jitter(step)));
-    const action: Action = { kind: "capacity", threadId, turnId, userId, accountId: retry.accountId, attempt, waitMs, retry, phase: "scheduled",
+    const action: Action = { kind: "capacity", stage, threadId, turnId, userId, accountId: retry.accountId, attempt, waitMs, retry, phase: "scheduled",
       requestSent: false, preempted: false, unconfirmed: false, timer: null, event: null };
     action.timer = setTimeout(() => void this.fire(action), waitMs);
     action.timer.unref?.();
     this.actions.set(threadId, action);
-    this.log("scheduled", { ...this.ids(action), waitMs, serverDelayMs: retry.delayMs, codexRetry: `${retry.retries}/${retry.maxRetries}` });
+    this.log("scheduled", { ...this.ids(action), stage, waitMs, serverDelayMs: retry.delayMs, codexRetry: `${retry.retries}/${retry.maxRetries}` });
   }
 
   /** Every turn/started. A turn the pool did not start is a new user turn: the attempt count starts over. */
@@ -438,17 +468,18 @@ export class CapacityFastRetry {
     this.chains.delete(threadId);
   }
 
-  private makeNotice(kind: ActionKind, attempt: number, source?: StallSource): FastRetryNotice {
+  private makeNotice(kind: ActionKind, attempt: number, source?: StallSource, stage?: CapacityStage): FastRetryNotice {
     if (kind === "stall") {
       const maxAttempts = Math.max(attempt, this.stallMaxAttempts);
       return { kind, attempt, maxAttempts, message: stallContinueNoticeMessage(attempt, maxAttempts, source ?? "watchdog") };
     }
-    return { kind, attempt, maxAttempts: this.maxAttempts, message: fastRetryNoticeMessage(attempt, this.maxAttempts) };
+    return { kind, attempt, maxAttempts: this.maxAttempts, message: fastRetryNoticeMessage(attempt, this.maxAttempts, stage) };
   }
 
   private skipReason(retry: UpstreamRetry, turn: WatchdogTurn | null): string | null {
-    if (retry.kind !== "sampling" || !CAPACITY.test(retry.reason)) return "not_capacity";
-    if (retry.delayMs === null || retry.delayMs < this.minServerDelayMs) return "short_wait";
+    if (!CAPACITY.test(retry.reason)) return "not_capacity";
+    // A compaction record carries no delay: Codex always waits minutes before the next compaction attempt.
+    if (retry.kind === "sampling" && (retry.delayMs === null || retry.delayMs < this.minServerDelayMs)) return "short_wait";
     if (retry.accountKind === "api-provider") return "not_codex_account";
     if (!turn) return "turn_not_running";
     const { threadId, userId, turnId } = turn;
@@ -458,7 +489,7 @@ export class CapacityFastRetry {
     if (!this.deps.eligibleThread(threadId, userId)) return "not_codex_thread";
     // Retry records carry whole-second timestamps.
     if (turn.lastProgressAt > retry.at + 1_000) return "progressed";
-    if (this.now() >= retry.at + retry.delayMs - 10_000) return "wait_almost_over";
+    if (this.now() >= retry.at + serverDelayOf(retry) - 10_000) return "wait_almost_over";
     if (this.deps.store.getTurnRecoveryState(threadId)?.stopRequestedTurnId === turnId) return "user_stopped";
     if (this.steered.has(turnId)) return "steered_input_pending";
     if (this.deps.guards.startingThreads.has(threadId) || this.deps.retries.pending(threadId) || this.deps.otherRecovery(threadId, turnId)) return "other_recovery";
@@ -466,7 +497,7 @@ export class CapacityFastRetry {
     const chain = this.chains.get(threadId);
     if (chain?.turnIds.has(turnId)) {
       if (chain.stopped) return "user_stopped";
-      if (chain.attempts >= this.maxAttempts) return "exhausted";
+      if ((stageOf(retry) === "compact" ? chain.compactAttempts : chain.attempts) >= this.maxAttempts) return "exhausted";
     }
     return null;
   }
@@ -488,7 +519,7 @@ export class CapacityFastRetry {
       : !chain?.turnIds.has(turnId) ? "chain_reset"
       : null;
     if (blocked) { this.cancel(action, blocked, true); return; }
-    chain!.attempts = action.attempt;
+    if (action.stage === "compact") chain!.compactAttempts = action.attempt; else chain!.attempts = action.attempt;
     action.phase = "interrupting";
     action.event = this.recorder.recordFastRetry({ at: this.now(), accountId: action.accountId, userId: action.userId, threadId, turnId,
       attempt: action.attempt, maxAttempts: this.maxAttempts, waitMs: action.waitMs, serverDelayMs: retry.delayMs, outcome: "pending" });
@@ -532,10 +563,25 @@ export class CapacityFastRetry {
       await this.deps.beforeStart(userId, threadId);
       await this.waitIdle(threadId);
       const template = this.deps.store.getTurnRecoveryState(threadId)?.template ?? null;
+      const chain = this.chains.get(threadId);
+      if (action.kind === "capacity" && action.attempt > 1 && this.deps.capacityFailover && chain) {
+        const model = this.deps.store.getThreadOwner(threadId)?.modelOverride ?? template?.model;
+        if (typeof model === "string" && model) {
+          const migrated = await this.deps.capacityFailover({ threadId, userId, turnId, model, triedAccountIds: new Set(chain.accountIds) });
+          if (migrated) {
+            action.accountId = migrated.targetAccountId;
+            chain.accountIds.add(migrated.targetAccountId);
+            this.log("account_switched", { ...this.ids(action), sourceAccountId: migrated.sourceAccountId, targetAccountId: migrated.targetAccountId });
+          } else {
+            this.log("account_failover_unavailable", this.ids(action));
+          }
+        }
+      }
       await this.deps.prepare(threadId, userId, template);
       outcome = this.launchBlocked(action);
       if (outcome) return;
-      const text = action.kind === "stall" ? stallContinuationText(action.silentForMs ?? 0, action.source ?? "watchdog") : FAST_RETRY_CONTINUATION;
+      const text = action.kind === "stall" ? stallContinuationText(action.silentForMs ?? 0, action.source ?? "watchdog", action.cause)
+        : action.stage === "compact" ? FAST_RETRY_COMPACT_CONTINUATION : FAST_RETRY_CONTINUATION;
       const params = fastRetryContinuationParams(this.deps.store, threadId, userId, template, text);
       action.requestSent = true;
       const result = await this.deps.bridge.request("turn/start", params, 30_000);
@@ -597,7 +643,7 @@ export class CapacityFastRetry {
     const chain = this.chains.get(action.threadId);
     chain?.turnIds.add(newTurnId);
     if (action.event) action.event.newTurnId = newTurnId;
-    remember(this.continuations, newTurnId, { threadId: action.threadId, attempt: action.attempt, event: action.event, kind: action.kind, source: action.source });
+    remember(this.continuations, newTurnId, { threadId: action.threadId, attempt: action.attempt, event: action.event, kind: action.kind, source: action.source, stage: action.stage });
     this.log("continued", { ...this.ids(action), newTurnId });
     this.deps.progressChanged(newTurnId);
     if (chain?.stopped) this.stopContinuation(action.threadId, action.userId, newTurnId);
@@ -642,7 +688,7 @@ export class CapacityFastRetry {
   }
 
   private ids(action: Action) {
-    return { kind: action.kind, userId: action.userId, accountId: action.accountId, threadId: action.threadId, turnId: action.turnId, attempt: action.attempt,
+    return { kind: action.kind, ...(action.stage === "compact" ? { stage: "compact" } : {}), userId: action.userId, accountId: action.accountId, threadId: action.threadId, turnId: action.turnId, attempt: action.attempt,
       maxAttempts: action.kind === "stall" ? this.stallMaxAttempts : this.maxAttempts };
   }
 

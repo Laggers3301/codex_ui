@@ -22,6 +22,7 @@ import { questionToolOutput } from "./questionAnswers.js";
 import { AppError } from "./appErrors.js";
 import { RetryDeferredError, TurnRetryQueue, publicRecovery } from "./turnRetry.js";
 import { runTurnRecovery } from "./turnRecovery.js";
+import { continueAfterPlannedRestart } from "./plannedRestartContinue.js";
 import { notificationIsContextCompaction, RawCompactFilter } from "./rawNotificationFilter.js";
 import { journalItem } from "./timelineJournal.js";
 import { RequestDeduper } from "./requestDeduper.js";
@@ -64,6 +65,7 @@ import { meaningfulTurnProgressMethod, phaseFromProbe, TurnWatchdog, type Watchd
 import { compactFailureMessage, parseCompactFailures } from "./compactErrors.js";
 import { UpstreamRetryMonitor, upstreamRetryMessage, type RetryMonitorLike, type UpstreamRetry } from "./upstreamRetries.js";
 import { CapacityFastRetry, capacityFastRetryEnabled, type CapacityFastRetryOptions } from "./capacityFastRetry.js";
+import { migrateThreadForCapacity } from "./capacityFailover.js";
 import { reportAutoInterrupt, reportTurnFailure } from "./turnFailureAlerts.js";
 import { LatestTaskQueue } from "./streamBatch.js";
 import { requestedServiceTier, requestedTurnServiceTier } from "./serviceTier.js";
@@ -639,6 +641,19 @@ export function attachSocketServer(httpServer: HttpServer, bridge: CodexBridge, 
   });
   guards.retries = retries;
   wss.on("close", () => { socketServerClosed = true; retries.close(); });
+  // A planned deploy restart lists the turns it interrupted; continue each once, as its owner
+  // would with 沿用任务继续 (a thread whose tool results are unknown keeps its banner).
+  void continueAfterPlannedRestart({
+    store,
+    run: ({ threadId, userId, turnId, errorAt }) => {
+      const requestId = `planned-restart-${randomUUID()}`;
+      return runTurnRecovery({ bridge, store, retries, guards, userId, threadId, turnId, errorAt, historicalError: undefined,
+        requestId, action: "continue", toolsReviewed: false,
+        beforeContinue: () => assertTrackedUserQuotaAvailable(bridge, store, userId, threadId),
+        accepted: value => rememberAcceptedTurn(guards, threadId, requestId, value) });
+    },
+    log: event => console.warn("[deploy.restart_continue]", JSON.stringify(event))
+  }).catch(error => console.warn("[deploy.restart_continue] failed", error));
   const startingQueuedThreads = new Set<string>();
   const startNextQueuedTurn = async (owner: string, threadId: string): Promise<void> => {
     if (socketServerClosed || retries.pending(threadId)) return;
@@ -817,7 +832,7 @@ export function attachSocketServer(httpServer: HttpServer, bridge: CodexBridge, 
   };
 
   // "Model at capacity" fast retry (capacityFastRetry.ts): interrupts a turn Codex parked for
-  // minutes and continues it at once on the same thread and account with a hidden note.
+  // minutes and continues it on the same thread. Repeated failures move that native history to an untried account.
   const fastRetry = new CapacityFastRetry({
     bridge, store, guards, retries,
     findTurn: turnId => turnWatchdog.all().find(candidate => candidate.turnId === turnId) ?? null,
@@ -825,6 +840,24 @@ export function attachSocketServer(httpServer: HttpServer, bridge: CodexBridge, 
       && !store.isThreadArchivedLocal(threadId, userId),
     otherRecovery: (threadId, turnId) => retries.pending(threadId) || contextRecoveryByTurn.has(turnId) || planContinuationByTurn.has(turnId),
     beforeStart: (userId, threadId) => assertTrackedUserQuotaAvailable(bridge, store, userId, threadId),
+    capacityFailover: async input => {
+      if (!isAccountPoolBridge(bridge)) return null;
+      const owner = store.getThreadOwner(input.threadId);
+      if (!owner) throw new Error("会话已不存在，未执行容量切换。");
+      const template = asRecord(store.getTurnRecoveryState(input.threadId)?.template);
+      const execution = store.getThreadExecutionSettings(input.threadId, input.userId);
+      return migrateThreadForCapacity({
+        bridge, threadId: input.threadId, model: input.model, triedAccountIds: input.triedAccountIds,
+        allowedAccountId: allowedAccountForUser(input.userId),
+        resumeParams: {
+          cwd: owner.rootPath,
+          model: input.model,
+          approvalPolicy: execution?.approvalPolicy ?? template.approvalPolicy,
+          sandbox: execution?.sandbox ?? template.sandbox,
+          config: { ...asRecord(template.config), ...browserMcpForThread(input.threadId) }
+        }
+      });
+    },
     prepare: async (threadId, userId, template) => {
       const owner = store.getThreadOwner(threadId);
       if (!owner) throw new Error("会话已不存在。");
@@ -1318,10 +1351,11 @@ export function attachSocketServer(httpServer: HttpServer, bridge: CodexBridge, 
         retries.failed(turn.userId, turn.threadId, turnId, error, false);
       });
     };
-    // A plain stall (not a failing compaction or a capacity wait) is interrupted and continued on the
+    // A stall or a compaction that kept failing (not a capacity wait) is interrupted and continued on the
     // same thread with a hidden note, at most twice per user turn (capacityFastRetry.ts stallContinue).
-    if (!failureUnresolved && !upstreamCapacity) {
-      const declined = fastRetry.stallContinue(turn, "watchdog", silentForMs, stopAndAsk);
+    // The continuation compacts again before its first request, so a failed compaction is retried at once.
+    if (!upstreamCapacity) {
+      const declined = fastRetry.stallContinue(turn, "watchdog", silentForMs, stopAndAsk, failureUnresolved ? "compact_failed" : "stall");
       if (!declined) {
         console.warn("[turn.watchdog.auto_continue]", JSON.stringify(detail));
         return;

@@ -1592,6 +1592,22 @@ export class AccountPoolBridge extends EventEmitter {
     }
   }
 
+  /** Resume the same native thread on a different account after a capacity failure.
+   * The caller supplies an immutable JSONL snapshot; only a successful native
+   * resume changes the sticky routing, so a failed migration leaves the source bound. */
+  async resumeThreadOnAccount(accountId: string, params: unknown, timeoutMs = 120_000): Promise<unknown> {
+    const threadId = threadIdFromParams(params);
+    if (!threadId) throw new Error("Capacity migration requires a thread id.");
+    const account = this.requireAccountForModel(accountId, asRecord(params).model);
+    const result = await this.invokeAccount(account, "thread/resume", params, timeoutMs);
+    const resumedId = threadIdFromStartResult(result) ?? threadId;
+    if (resumedId !== threadId) throw new Error(`Native resume changed thread id ${threadId} to ${resumedId}.`);
+    this.threadAccounts.set(threadId, account.id);
+    this.persistState();
+    this.markReadyUnlessAuthFailure(account);
+    return result;
+  }
+
   /** Serialize a native history mutation against all pool requests. Calls
    * inside the callback use the owning bridge to avoid waiting on our barrier. */
   async withThreadMaintenance<T>(threadId: string, work: (bridge: CodexBridge) => Promise<T>): Promise<T> {
@@ -1732,10 +1748,10 @@ export class AccountPoolBridge extends EventEmitter {
    * token remain, those are used. Other requests (catalogs, skills, config) prefer usable
    * accounts but fall back to any routable runtime instead of failing.
    */
-  private chooseAccount(model?: string, serviceTier?: unknown, purpose: boolean | "request" | "new-thread" | "branch" = "request"): AccountRuntime {
+  private chooseAccount(model?: string, serviceTier?: unknown, purpose: boolean | "request" | "new-thread" | "branch" = "request", excludedAccountIds: ReadonlySet<string> = new Set()): AccountRuntime {
     const mode = purpose === true ? "new-thread" : purpose === false ? "request" : purpose;
     const now = Date.now();
-    const available = this.accounts.filter(account => !blocksRouting(account));
+    const available = this.accounts.filter(account => !blocksRouting(account) && !excludedAccountIds.has(account.id));
     const compatibleAccounts = model
       ? available.filter((account) => accountSupportsModel(account, model)
         && (serviceTier !== "ultrafast" || accountModelSupportsUltrafast(account.codexHome, model)))
@@ -2101,6 +2117,34 @@ export class AccountPoolBridge extends EventEmitter {
       mode: source?.id === target.id ? "native" : "cross-account-native",
       sourceAccount,
       targetAccount
+    };
+  }
+
+  /** Pick an untried account for a capacity continuation, never the account
+   * that just failed. The same native model and account authorization rules apply. */
+  getCapacityFailoverRoutingDecision(threadId: string, model: string, triedAccountIds: ReadonlySet<string>): {
+    sourceAccount: { id: string; label: string; codexHome: string };
+    targetAccount: { id: string; label: string; codexHome: string };
+  } | null {
+    const source = this.accountsById.get(this.threadAccounts.get(threadId) ?? "");
+    if (!source) return null;
+    let target: AccountRuntime;
+    try {
+      target = this.chooseAccount(model, undefined, "branch", new Set([...triedAccountIds, source.id]));
+    } catch {
+      return null;
+    }
+    if (target.id === source.id) return null;
+    try {
+      assertAccountRoutingEnabled(target);
+      assertAccountServesTurns(target);
+      if (!accountSupportsModel(target, model)) return null;
+    } catch {
+      return null;
+    }
+    return {
+      sourceAccount: { id: source.id, label: source.label, codexHome: source.codexHome },
+      targetAccount: { id: target.id, label: target.label, codexHome: target.codexHome }
     };
   }
 

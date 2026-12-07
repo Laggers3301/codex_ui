@@ -1427,4 +1427,38 @@ describe("account-pool routing policy", () => {
       fs.rmSync(temporary, { recursive: true, force: true });
     }
   });
+
+  it("resumes the same thread on an untried capacity target and rebinds only after success", async () => {
+    const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "codex-capacity-resume-route-"));
+    const homes = ["account-a", "account-b", "account-c"].map(id => path.join(temporary, id));
+    homes.forEach(home => fs.mkdirSync(home));
+    const bridges: FakeCodexBridge[] = [];
+    try {
+      const pool = new AccountPoolBridge({
+        accounts: homes.map((codexHome, index) => ({ id: `account-${String.fromCharCode(97 + index)}`, label: `Account ${index + 1}`, codexHome })),
+        stateFile: "state.json"
+      }, temporary, () => {
+        const fake = new FakeCodexBridge();
+        bridges.push(fake);
+        return fake as unknown as CodexBridge;
+      });
+      pool.assignThreadsToAccount(["source-thread"], "account-a");
+      expect(pool.getCapacityFailoverRoutingDecision("source-thread", "gpt-6.2-sol", new Set(["account-a"]))?.targetAccount.id).toBe("account-b");
+      expect(pool.getCapacityFailoverRoutingDecision("source-thread", "gpt-6.2-sol", new Set(["account-a", "account-b"]))?.targetAccount.id).toBe("account-c");
+      expect(pool.getCapacityFailoverRoutingDecision("source-thread", "gpt-6.2-sol", new Set(["account-a", "account-b", "account-c"]))).toBeNull();
+
+      await pool.resumeThreadOnAccount("account-c", { threadId: "source-thread", path: "/private/source.jsonl", model: "gpt-6.2-sol" });
+      await pool.request("turn/start", { threadId: "source-thread" });
+      expect(bridges[0].requests).toHaveLength(0);
+      expect(bridges[2].requests).toContainEqual({
+        method: "thread/resume",
+        params: { threadId: "source-thread", path: "/private/source.jsonl", model: "gpt-6.2-sol", config: guardConfig }
+      });
+      expect(bridges[2].requests).toContainEqual({ method: "turn/start", params: { threadId: "source-thread" } });
+      expect(pool.getKnownThreadAccount("source-thread")?.id).toBe("account-c");
+      pool.stop();
+    } finally {
+      fs.rmSync(temporary, { recursive: true, force: true });
+    }
+  });
 });
