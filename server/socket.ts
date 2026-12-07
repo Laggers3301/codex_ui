@@ -66,6 +66,11 @@ import { compactFailureMessage, parseCompactFailures } from "./compactErrors.js"
 import { UpstreamRetryMonitor, upstreamRetryMessage, type RetryMonitorLike, type UpstreamRetry } from "./upstreamRetries.js";
 import { CapacityFastRetry, capacityFastRetryEnabled, type CapacityFastRetryOptions } from "./capacityFastRetry.js";
 import { migrateThreadForCapacity } from "./capacityFailover.js";
+import { capacityCopyCleanupDryRun, capacityCopyCleanupEnabled, scheduleCapacityCopyCleanup } from "./capacityCopyCleanup.js";
+import { readPoolAccounts } from "./upstreamHealth.js";
+import { CAPACITY_RETRY_LOG_NAME, CapacityRetryLog } from "./capacityRetryLog.js";
+import { serverConfig } from "./config.js";
+import { clientAccountSwitch } from "./threadAccountView.js";
 import { reportAutoInterrupt, reportTurnFailure } from "./turnFailureAlerts.js";
 import { LatestTaskQueue } from "./streamBatch.js";
 import { requestedServiceTier, requestedTurnServiceTier } from "./serviceTier.js";
@@ -832,7 +837,8 @@ export function attachSocketServer(httpServer: HttpServer, bridge: CodexBridge, 
   };
 
   // "Model at capacity" fast retry (capacityFastRetry.ts): interrupts a turn Codex parked for
-  // minutes and continues it on the same thread. Repeated failures move that native history to an untried account.
+  // minutes and continues it on the same thread, on the same account until the 4th attempt or
+  // until the account evidence says another account does clearly better.
   const fastRetry = new CapacityFastRetry({
     bridge, store, guards, retries,
     findTurn: turnId => turnWatchdog.all().find(candidate => candidate.turnId === turnId) ?? null,
@@ -840,6 +846,25 @@ export function attachSocketServer(httpServer: HttpServer, bridge: CodexBridge, 
       && !store.isThreadArchivedLocal(threadId, userId),
     otherRecovery: (threadId, turnId) => retries.pending(threadId) || contextRecoveryByTurn.has(turnId) || planContinuationByTurn.has(turnId),
     beforeStart: (userId, threadId) => assertTrackedUserQuotaAvailable(bridge, store, userId, threadId),
+    capacityFailoverCandidates: input => {
+      if (!isAccountPoolBridge(bridge)) return [];
+      const allowed = allowedAccountForUser(input.userId);
+      return bridge.getCapacityFailoverCandidates(input.threadId, input.model, input.excludedAccountIds)
+        .filter(accountId => !allowed || accountId === allowed);
+    },
+    accountSwitches: {
+      leftSince: (threadId, since) => store.accountsLeftSince(threadId, since),
+      record: entry => {
+        const label = (accountId: string) => isAccountPoolBridge(bridge) ? bridge.getAccountLabel(accountId) : null;
+        const record = { threadId: entry.threadId, userId: entry.userId, at: entry.at, turnId: entry.turnId,
+          fromAccountId: entry.fromAccountId, fromLabel: label(entry.fromAccountId), toAccountId: entry.toAccountId, toLabel: label(entry.toAccountId),
+          reason: entry.reason, detail: { model: entry.model, attempt: entry.attempt, failures: entry.attempt, ...(entry.evidence ? { evidence: entry.evidence } : {}) } };
+        const id = store.recordThreadAccountSwitch(record);
+        // Open pages update the account tag and add the timeline notice without a reload.
+        const change = clientAccountSwitch({ id, ...record });
+        sendToUser(wss, entry.userId, { type: "thread.account", data: { threadId: entry.threadId, account: change.to, switch: change } });
+      }
+    },
     capacityFailover: async input => {
       if (!isAccountPoolBridge(bridge)) return null;
       const owner = store.getThreadOwner(input.threadId);
@@ -847,7 +872,7 @@ export function attachSocketServer(httpServer: HttpServer, bridge: CodexBridge, 
       const template = asRecord(store.getTurnRecoveryState(input.threadId)?.template);
       const execution = store.getThreadExecutionSettings(input.threadId, input.userId);
       return migrateThreadForCapacity({
-        bridge, threadId: input.threadId, model: input.model, triedAccountIds: input.triedAccountIds,
+        bridge, threadId: input.threadId, model: input.model, targetAccountId: input.targetAccountId, excludedAccountIds: input.excludedAccountIds,
         allowedAccountId: allowedAccountForUser(input.userId),
         resumeParams: {
           cwd: owner.rootPath,
@@ -874,8 +899,16 @@ export function attachSocketServer(httpServer: HttpServer, bridge: CodexBridge, 
       const turn = turnWatchdog.all().find(candidate => candidate.turnId === turnId);
       if (turn) sendTurnProgress(turn, fastRetry.notice(turnId) || pendingUpstreamRetry(turn) ? "upstream_retry" : turn.diagnosed ? watchdogState(turn) : "active");
     }
-  }, { enabled: capacityFastRetryEnabled(), ...hooks?.fastRetry });
+  }, { enabled: capacityFastRetryEnabled(), retryLog: new CapacityRetryLog(path.join(serverConfig.dataDir, CAPACITY_RETRY_LOG_NAME)), ...hooks?.fastRetry });
   guards.fastRetry = fastRetry;
+  // Failover rollout copies that a later switch superseded (capacityCopyCleanup.ts): shortly after start, then daily.
+  const stopCopyCleanup = isAccountPoolBridge(bridge) && capacityCopyCleanupEnabled()
+    ? scheduleCapacityCopyCleanup({
+      accounts: () => readPoolAccounts(process.env.CODEX_WEB_ACCOUNT_POOL_FILE),
+      currentAccountOf: threadId => bridge.getKnownThreadAccount(threadId)?.id ?? null,
+      dryRun: capacityCopyCleanupDryRun()
+    })
+    : () => undefined;
 
   const ownerForEnvelope = (envelope: RpcEnvelope): string | null => {
     const threadId = notificationThreadId(envelope);
@@ -1000,6 +1033,7 @@ export function attachSocketServer(httpServer: HttpServer, bridge: CodexBridge, 
         if (previous !== phase) sendTurnProgress(tracked, phase === "running" ? (tracked.diagnosed ? "no_progress" : "active") : watchdogState(tracked));
       }
     }
+    if (message.method === "thread/tokenUsage/updated" && turnId) fastRetry.tokenUsage(turnId, asRecord(message.params));
     if (message.method === "turn/diff/updated" && turnId) {
       const threadId = notificationThreadId(message)
         ?? [...guards.activeTurnsByThread].find(([, activeTurnId]) => activeTurnId === turnId)?.[0];
@@ -1427,7 +1461,7 @@ export function attachSocketServer(httpServer: HttpServer, bridge: CodexBridge, 
     for (const claim of turnWatchdog.claimDueProbes()) void runWatchdogProbe(claim);
   }, 15_000);
   watchdogInterval.unref?.();
-  wss.on("close", () => { clearInterval(watchdogInterval); retryMonitor.stop(); fastRetry.close(); });
+  wss.on("close", () => { clearInterval(watchdogInterval); retryMonitor.stop(); fastRetry.close(); stopCopyCleanup(); });
 
   bridge.on("serverRequest", (request) => {
     const owner = ownerForEnvelope(request as RpcEnvelope);

@@ -19,6 +19,8 @@ import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import type { CodexBridge } from "./codexBridge.js";
 import { isAccountPoolBridge } from "./accountPoolBridge.js";
+import { clientAccountSwitch, withThreadAccount, type ThreadAccountLookup } from "./threadAccountView.js";
+import { PROVIDER_ACCOUNT_LABELS, accountShortLabel, threadAccountTag } from "../shared/threadAccount.js";
 import { ComposerPredictions } from "./composerPredictions.js";
 import { LegacyRollbackConflictError } from "./legacyRollback.js";
 import { rolloutLogicalStat, rolloutReadStream, MAX_FULL_HISTORY_BYTES, HistoryMemoryLimitError } from './rolloutStorage.js';
@@ -335,23 +337,21 @@ function searchTerms(query: string): string[] {
   return normalizeSearchTerm(query).split(/\s+/).filter(Boolean);
 }
 
+/** A branch keeps its source's name. It no longer gets " - <account>" appended: the sidebar and
+ * header show each conversation's current account, and a suffix would go stale once the
+ * conversation moves. A suffix naming the source or target account (left by older branches) or
+ * " · 分支" is dropped. */
 export function branchTitle(sourceName: string, targetAccountLabel: string | null, sourceAccountLabel: string | null): string {
-  const shortLabel = (label: string) => /^\d{6}$/.test(label) ? label.slice(-4) : label;
   let base = sourceName.trim() || "会话";
-  const previousLabel = sourceAccountLabel?.trim();
-  const previousSuffixes = previousLabel
-    ? [` - ${shortLabel(previousLabel)}`, ` - ${previousLabel}`, " · 分支"]
-    : [" · 分支"];
-  for (const suffix of previousSuffixes) {
+  const labels = [sourceAccountLabel, targetAccountLabel, ...PROVIDER_ACCOUNT_LABELS].map(label => label?.trim()).filter((label): label is string => Boolean(label));
+  const suffixes = [...new Set(labels.flatMap(label => [` - ${accountShortLabel(label)}`, ` - ${label}`])), " · 分支"];
+  for (const suffix of suffixes) {
     if (base.endsWith(suffix)) {
       base = base.slice(0, -suffix.length).trimEnd() || "会话";
       break;
     }
   }
-  const label = targetAccountLabel?.trim();
-  if (!label) return Array.from(base).slice(0, 160).join("");
-  const suffix = ` - ${shortLabel(label)}`;
-  return `${Array.from(base).slice(0, Math.max(0, 160 - Array.from(suffix).length)).join("")}${suffix}`;
+  return Array.from(base).slice(0, 160).join("");
 }
 
 function itemMatchesSearch(item: unknown, query: string): boolean {
@@ -414,8 +414,10 @@ function listPreview(preview: string): string {
   return preview;
 }
 
-function sortThreadsForUser(store: ProjectStore, userId: string, items: unknown[]): unknown[] {
-  const preferences = store.getThreadPresentation(userId, items.map(threadIdFromListItem).filter((threadId): threadId is string => Boolean(threadId)));
+function sortThreadsForUser(store: ProjectStore, userId: string, items: unknown[], accounts?: ThreadAccountLookup): unknown[] {
+  const listedIds = items.map(threadIdFromListItem).filter((threadId): threadId is string => Boolean(threadId));
+  const preferences = store.getThreadPresentation(userId, listedIds);
+  const switches = accounts?.switches(listedIds, 5);
   return items
     .map((item, index) => {
       const threadId = threadIdFromListItem(item);
@@ -431,7 +433,9 @@ function sortThreadsForUser(store: ProjectStore, userId: string, items: unknown[
               pinned: presentation?.pinned === true,
               configuredModel: modelPresentation?.model ?? null,
               configuredReasoningEffort: modelPresentation?.reasoningEffort ?? null,
-              configuredServiceTier: presentation?.serviceTier ?? null
+              configuredServiceTier: presentation?.serviceTier ?? null,
+              ...(accounts ? { account: accounts.account(threadId) } : {}),
+              ...(switches?.get(threadId) ? { accountSwitches: switches.get(threadId) } : {})
             }
           : item,
         pinned: presentation?.pinned === true,
@@ -809,6 +813,16 @@ export function registerRoutes(app: FastifyInstance, bridge: CodexBridge, store:
   const backgroundIndexing = options.backgroundIndexing !== false && process.env.CODEX_WEB_BACKGROUND_INDEXING !== "0";
   const availableModelProfiles = () => listModelProfiles(isAccountPoolBridge(bridge) ? bridge.uiModelCatalogTargets() : []);
   const claudeService = getClaudeService(bridge);
+  // Current account and automatic switches of each conversation, for the sidebar, header and timeline.
+  const threadAccounts: ThreadAccountLookup = {
+    account: threadId => {
+      if (getClaudeService(bridge)?.owns(threadId)) return threadAccountTag("reclaude", "ReClaude");
+      const account = isAccountPoolBridge(bridge) ? bridge.getKnownThreadAccount(threadId) : null;
+      return account ? threadAccountTag(account.id, account.label) : null;
+    },
+    switches: (threadIds, perThread) => new Map([...store.threadAccountSwitchesFor(threadIds, perThread)]
+      .map(([threadId, records]) => [threadId, records.map(clientAccountSwitch)]))
+  };
   const backgroundTasks = new CodexBackgroundTasks(bridge, store);
   app.addHook('onClose', async () => { backgroundTasks.close(); });
   const historyTransfers = getRuntimeHistoryTransfer(bridge,store);
@@ -1887,7 +1901,7 @@ export function registerRoutes(app: FastifyInstance, bridge: CodexBridge, store:
           return {
             ...result,
             hiddenThreadIds,
-            data: sortThreadsForUser(store, userId, result.data),
+            data: sortThreadsForUser(store, userId, result.data, threadAccounts),
             nextCursor: null,
             backwardsCursor: null
           };
@@ -1921,7 +1935,7 @@ export function registerRoutes(app: FastifyInstance, bridge: CodexBridge, store:
               id,name:owner.displayName||"未命名会话",cwd:owner.rootPath,createdAt:owner.createdAt,updatedAt:owner.updatedAt
             });
           }
-          return {data:sortThreadsForUser(store,userId,[...data.values()]),nextCursor:null,backwardsCursor:null,
+          return {data:sortThreadsForUser(store,userId,[...data.values()],threadAccounts),nextCursor:null,backwardsCursor:null,
             archiveIndexIncomplete:index.incomplete||(!index.available&&locallyArchivedIds.size>0)};
         }
         const fast = request.query.fast !== "false" && !archived;
@@ -1938,7 +1952,7 @@ export function registerRoutes(app: FastifyInstance, bridge: CodexBridge, store:
             : await readOwnedThreadSummariesFromJsonl(visibleOwnedThreadIds);
           if (summaries) {
             return {
-              data: sortThreadsForUser(store, userId, [...summaries, ...(getClaudeService(bridge)?.list(userId, project.id) ?? []).filter(row => visibleOwnedThreadIds.has(row.id))]),
+              data: sortThreadsForUser(store, userId, [...summaries, ...(getClaudeService(bridge)?.list(userId, project.id) ?? []).filter(row => visibleOwnedThreadIds.has(row.id))], threadAccounts),
               hiddenThreadIds,
               nextCursor: null,
               backwardsCursor: null
@@ -1988,7 +2002,7 @@ export function registerRoutes(app: FastifyInstance, bridge: CodexBridge, store:
         return {
           ...result,
           hiddenThreadIds,
-          data: sortThreadsForUser(store, userId, data),
+          data: sortThreadsForUser(store, userId, data, threadAccounts),
           nextCursor: null,
           backwardsCursor: null
         };
@@ -2903,9 +2917,9 @@ export function registerRoutes(app: FastifyInstance, bridge: CodexBridge, store:
       if (claude?.owns(request.params.threadId)) {
         const page=await claude.readHistory(request.params.threadId,input.before,input.limit,input.cursor);
         deferLargeToolOutputs(page.thread);
-        return {...page,thread:{...page.thread,
+        return {...page,thread:withThreadAccount({...page.thread,
           answeredQuestionItemIds:store.answeredQuestionItemIds(request.params.threadId,userId),
-          questionAnswers:questionAnswersForPage(store,request.params.threadId,userId,page.thread)}};
+          questionAnswers:questionAnswersForPage(store,request.params.threadId,userId,page.thread)},request.params.threadId,threadAccounts)};
       }
 
       const presentation = store.getThreadPresentation(userId, [request.params.threadId]).get(request.params.threadId);
@@ -2929,9 +2943,9 @@ export function registerRoutes(app: FastifyInstance, bridge: CodexBridge, store:
         const clientThread = asRecord(result).thread;
         deferLargeToolOutputs(clientThread);
         return {
-          thread: { ...asRecord(applyThreadPresentation(clientThread, presentation, modelPresentation)),
+          thread: withThreadAccount({ ...asRecord(applyThreadPresentation(clientThread, presentation, modelPresentation)),
             answeredQuestionItemIds: store.answeredQuestionItemIds(request.params.threadId, userId),
-            questionAnswers: questionAnswersForPage(store, request.params.threadId, userId, clientThread) },
+            questionAnswers: questionAnswersForPage(store, request.params.threadId, userId, clientThread) }, request.params.threadId, threadAccounts),
           history: indexedPage.history
         };
       } else {

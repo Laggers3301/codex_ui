@@ -23,6 +23,9 @@ export interface FastRetryEvent {
   at: number; accountId: string; userId: string; threadId: string; turnId: string;
   attempt: number; maxAttempts: number; waitMs: number; serverDelayMs: number | null;
   outcome: FastRetryOutcome; newTurnId?: string; resolvedAt?: number;
+  model?: string; stage?: "sampling" | "compact";
+  /** Whether the continuation ran on the same account or was moved (capacityFastRetry.ts maybeSwitchAccount). */
+  switch?: "same" | "switched"; targetAccountId?: string; switchReason?: string; failover?: "unavailable" | "failed";
 }
 export interface FastRetrySummary { attempts: number; connected: number; capacityAgain: number; failed: number; other: number; pending: number; successRate: number | null }
 

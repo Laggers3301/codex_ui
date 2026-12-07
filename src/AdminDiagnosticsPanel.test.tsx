@@ -79,6 +79,29 @@ it("shows the capacity fast-retry success rate and lists each fast retry with it
   }
 });
 
+it("compares same-account and switched fast retries for 24 hours and 7 days", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const summary = { attempts: 0, connected: 0, capacityAgain: 0, failed: 0, other: 0, pending: 0, successRate: null };
+  const usage = { requests: 1, inputTokens: 1000, cachedInputTokens: 900, cacheHitRate: 0.9 };
+  const window = (sameConnected: number) => ({ same: { attempts: 4, connected: sameConnected, capacityAgain: 4 - sameConnected, failed: 0, other: 0, successRate: sameConnected / 4 },
+    switched: { attempts: 2, connected: 1, capacityAgain: 1, failed: 0, other: 0, successRate: 0.5 }, switches: 2, unavailable: 1,
+    firstUsage: { same: usage, switched: { ...usage, cachedInputTokens: 0, cacheHitRate: 0 } } });
+  const data: AdminDiagnostics = { ...fixture, fastRetries: { enabled: true, last1h: summary, last24h: summary, failoverEnabled: true,
+    recent: [{ at: NOW - 5_000, accountId: "260831", userId: "gyj", threadId: "t", turnId: "u", attempt: 4, maxAttempts: 4, waitMs: 40_000, serverDelayMs: 300_000, outcome: "connected", switch: "switched", targetAccountId: "261125" }],
+    byAccountSwitch: { last24h: window(1), last7d: window(3) } } };
+  expect(recentEvents(data)[0].label).toBe("快速重试 4/4（换到 261125）：已接上");
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => ({ data }) }));
+  const node = document.createElement("div"); document.body.append(node);
+  const root = createRoot(node);
+  try {
+    await act(async () => root.render(<AdminDiagnosticsPanel />));
+    const rows = [...node.querySelectorAll(".adminDiagCard.retrySwitch tbody tr")].map(row => row.textContent);
+    expect(rows).toEqual(["近 24 小时25%（1/4）50%（1/2）2190% / 0%", "近 7 天75%（3/4）50%（1/2）2190% / 0%"]);
+  } finally {
+    await act(async () => root.unmount()); node.remove();
+  }
+});
+
 it("shows the server's refusal and hides the menu entry for non-administrators", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: false, status: 403, json: async () => ({ error: "仅管理员可以查看系统诊断。" }) }));

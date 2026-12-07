@@ -164,6 +164,23 @@ describe("admin diagnostics route", () => {
     expect(data.process.pid).toBe(process.pid);
   });
 
+  it("compares same-account and switched fast retries over 24 hours and 7 days from the durable log", async () => {
+    const now = Date.now();
+    const line = (hoursAgo: number, swap: "same" | "switched", outcome: string, extra: Record<string, unknown> = {}) => JSON.stringify({ type: "fast_retry", at: now - hoursAgo * 3_600_000,
+      resolvedAt: now, threadId: "t", turnId: "u", userId: "gyj", accountId: "a", attempt: 4, maxAttempts: 4, switch: swap, outcome, waitMs: 40_000, serverDelayMs: 300_000, ...extra });
+    fs.writeFileSync(path.join(root, "capacity-retries.jsonl"), [
+      line(1, "same", "connected"), line(2, "same", "capacity_again"), line(3, "switched", "connected", { targetAccountId: "b", switchReason: "consecutive_failures" }),
+      line(4, "same", "capacity_again", { failover: "unavailable" }), line(50, "switched", "capacity_again"), line(24 * 9, "same", "connected"),
+      JSON.stringify({ type: "first_usage", at: now - 3_600_000, threadId: "t", turnId: "v", accountId: "b", attempt: 4, switch: "switched", inputTokens: 1000, cachedInputTokens: 0, outputTokens: 5 })
+    ].join("\n") + "\n");
+    const { data } = (await app.inject({ method: "GET", url: "/api/admin/diagnostics", headers: { cookie: cookie("wxr") } })).json();
+    expect(data.fastRetries.failoverEnabled).toBe(true);
+    expect(data.fastRetries.byAccountSwitch.last24h).toMatchObject({ switches: 1, unavailable: 1,
+      same: { attempts: 3, connected: 1, capacityAgain: 2, successRate: 0.333 }, switched: { attempts: 1, connected: 1, successRate: 1 },
+      firstUsage: { switched: { requests: 1, inputTokens: 1000, cacheHitRate: 0 } } });
+    expect(data.fastRetries.byAccountSwitch.last7d).toMatchObject({ switches: 2, same: { attempts: 3 }, switched: { attempts: 2, successRate: 0.5 } });
+  });
+
   it("answers within the scan wait while a long upstream scan continues in the background", async () => {
     const slow = Fastify();
     let release!: () => void;

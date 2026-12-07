@@ -1,11 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AppError } from "./appErrors.js";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { CapacityEvidence } from "./capacityEvidence.js";
+import type { CapacityRetryLogRecord } from "./capacityRetryLog.js";
 import {
   CapacityFastRetry, FAST_RETRY_COMPACT_CONTINUATION, FAST_RETRY_CONTINUATION, FAST_RETRY_DELAYS_MS, STALL_CONTINUE_MAX_ATTEMPTS, capacityFastRetryEnabled, fastRetryContinuationParams, isModelProgress,
-  stallAutoContinueEnabled, stallContinuationText,
+  stallAutoContinueEnabled, stallContinuationText, capacityFailoverEnabled,
   type CapacityFastRetryDeps, type CapacityFastRetryOptions
 } from "./capacityFastRetry.js";
 import { DiagnosticsRecorder } from "./diagnosticsRecorder.js";
+import { ProjectStore } from "./db.js";
 import { isInternalUserMessageText } from "./internalUserMessage.js";
 import type { WatchdogTurn } from "./turnWatchdog.js";
 import type { UpstreamRetry } from "./upstreamRetries.js";
@@ -538,36 +544,228 @@ describe("stall continuation", () => {
 });
 
 describe("capacity account failover", () => {
-  it("retries locally once, then resumes on untried accounts without replaying the original prompt", async () => {
-    const failover = vi.fn()
-      .mockResolvedValueOnce({ sourceAccountId: "acct-1", targetAccountId: "acct-2" })
-      .mockResolvedValueOnce(null);
-    const h = harness({ capacityFailover: failover });
-    h.startTurn("turn-1", "acct-1");
-    h.fast.onUpstreamRetry(h.retry("turn-1"));
-    await vi.advanceTimersByTimeAsync(3_000);
-    h.endTurn("turn-1", "interrupted");
+  type FailoverInput = Parameters<NonNullable<CapacityFastRetryDeps["capacityFailover"]>>[0];
+  /** One fast-retry cycle: `turnId` hits "at capacity" on `accountId`, the pool interrupts it after
+   *  `stepMs` and the continuation is started (or not). */
+  const failOnce = async (h: ReturnType<typeof harness>, turnId: string, accountId: string, stepMs: number) => {
+    h.startTurn(turnId, accountId);
+    h.fast.onUpstreamRetry(h.retry(turnId, { accountId }));
+    await vi.advanceTimersByTimeAsync(stepMs);
+    h.endTurn(turnId, "interrupted");
     await vi.advanceTimersByTimeAsync(0);
+  };
+  const setup = (options: CapacityFastRetryOptions = {}, candidates: string[] = ["acct-2", "acct-3"]) => {
+    const logs: Array<Record<string, unknown>> = [];
+    const failover = vi.fn(async (input: FailoverInput) => ({ sourceAccountId: "acct-1", targetAccountId: input.targetAccountId }));
+    const candidateCalls: Array<ReadonlySet<string>> = [];
+    const h = harness({
+      capacityFailover: failover,
+      capacityFailoverCandidates: input => { candidateCalls.push(input.excludedAccountIds); return candidates.filter(id => !input.excludedAccountIds.has(id)); }
+    }, { log: (event, detail) => logs.push({ event, ...detail }), ...options });
+    return { h, failover, logs, candidateCalls };
+  };
+
+  it("keeps the first three retries on the account and switches on the fourth, without replaying the prompt", async () => {
+    const { h, failover, logs } = setup();
+    await failOnce(h, "turn-1", "acct-1", 3_000);
+    await failOnce(h, "turn-2", "acct-1", 10_000);
+    await failOnce(h, "turn-3", "acct-1", 20_000);
     expect(failover).not.toHaveBeenCalled();
-
-    h.startTurn("turn-2", "acct-1");
-    h.fast.onUpstreamRetry(h.retry("turn-2"));
-    await vi.advanceTimersByTimeAsync(10_000);
-    h.endTurn("turn-2", "interrupted");
-    await vi.advanceTimersByTimeAsync(0);
-    expect(failover).toHaveBeenCalledTimes(1);
-    expect([...failover.mock.calls[0][0].triedAccountIds]).toEqual(["acct-1"]);
-    expect(h.starts()).toHaveLength(2);
-    expect(JSON.stringify(h.starts()[1])).not.toContain(ORIGINAL);
-
-    h.startTurn("turn-3", "acct-2");
-    h.fast.onUpstreamRetry(h.retry("turn-3", { accountId: "acct-2" }));
-    await vi.advanceTimersByTimeAsync(20_000);
-    h.endTurn("turn-3", "interrupted");
-    await vi.advanceTimersByTimeAsync(0);
-    expect(failover).toHaveBeenCalledTimes(2);
-    expect([...failover.mock.calls[1][0].triedAccountIds].sort()).toEqual(["acct-1", "acct-2"]);
     expect(h.starts()).toHaveLength(3);
+
+    await failOnce(h, "turn-4", "acct-1", 40_000);
+    expect(failover).toHaveBeenCalledTimes(1);
+    expect(failover.mock.calls[0][0]).toMatchObject({ threadId: THREAD, turnId: "turn-4", model: "gpt-6.1-sol", targetAccountId: "acct-2", reason: "consecutive_failures" });
+    expect([...failover.mock.calls[0][0].excludedAccountIds]).toContain("acct-1");
+    expect(h.starts()).toHaveLength(4);
+    expect(JSON.stringify(h.starts()[3])).not.toContain(ORIGINAL);
+    expect(logs).toContainEqual(expect.objectContaining({ event: "account_switched", reason: "consecutive_failures", sourceAccountId: "acct-1", targetAccountId: "acct-2", attempt: 4 }));
+  });
+
+  it("switches early only when this account keeps failing the model and another clearly does better", async () => {
+    const evidence = new CapacityEvidence();
+    // acct-1: 5 of 6 recent attempts at capacity (the retry below makes 6 of 7); acct-3: 1 of 5.
+    for (let index = 0; index < 5; index += 1) evidence.failure("acct-1", "gpt-6.1-sol");
+    evidence.success("acct-1", "gpt-6.1-sol");
+    evidence.failure("acct-3", "gpt-6.1-sol");
+    for (let index = 0; index < 4; index += 1) evidence.success("acct-3", "gpt-6.1-sol");
+    const { h, failover, logs } = setup({ evidence });
+    await failOnce(h, "turn-1", "acct-1", 3_000);
+    expect(failover).not.toHaveBeenCalled(); // never on the first retry
+    await failOnce(h, "turn-2", "acct-1", 10_000);
+    expect(failover).toHaveBeenCalledTimes(1);
+    expect(failover.mock.calls[0][0]).toMatchObject({ targetAccountId: "acct-3", reason: "account_evidence" });
+    expect(logs).toContainEqual(expect.objectContaining({ event: "account_switched", reason: "account_evidence", attempt: 2,
+      evidence: expect.objectContaining({ targetSamples: 5, targetFailureRate: 0.2 }) }));
+  });
+
+  it("does not switch early on a failing account when no candidate has enough evidence of doing better", async () => {
+    const evidence = new CapacityEvidence();
+    for (let index = 0; index < 6; index += 1) evidence.failure("acct-1", "gpt-6.1-sol");
+    for (let index = 0; index < 3; index += 1) evidence.success("acct-3", "gpt-6.1-sol"); // 3 samples: too few
+    const { h, failover } = setup({ evidence });
+    await failOnce(h, "turn-1", "acct-1", 3_000);
+    await failOnce(h, "turn-2", "acct-1", 10_000);
+    await failOnce(h, "turn-3", "acct-1", 20_000);
+    expect(failover).not.toHaveBeenCalled();
+    await failOnce(h, "turn-4", "acct-1", 40_000);
+    expect(failover.mock.calls[0][0]).toMatchObject({ targetAccountId: "acct-2", reason: "consecutive_failures" });
+  });
+
+  it("counts a turn's first model response as a success and every capacity record as a failure", async () => {
+    const { h } = setup();
+    h.startTurn("turn-1", "acct-1");
+    h.fast.progress(THREAD, "turn-1", { method: "item/agentMessage/delta", params: { delta: "a" } });
+    h.fast.progress(THREAD, "turn-1", { method: "item/agentMessage/delta", params: { delta: "b" } });
+    expect(h.fast.evidence.stats("acct-1", "gpt-6.1-sol")).toEqual({ samples: 1, failures: 0, failureRate: 0 });
+    h.fast.onUpstreamRetry(h.retry("turn-1", { delayMs: 30_000 })); // a short wait is left to Codex but still counts
+    h.fast.progress(THREAD, "turn-1", { method: "item/agentMessage/delta", params: { delta: "c" } });
+    expect(h.fast.evidence.stats("acct-1", "gpt-6.1-sol")).toEqual({ samples: 3, failures: 1, failureRate: 1 / 3 });
+  });
+
+  it("never switches with CODEX_WEB_CAPACITY_FAILOVER=0", async () => {
+    expect(capacityFailoverEnabled({})).toBe(true);
+    expect(capacityFailoverEnabled({ CODEX_WEB_CAPACITY_FAILOVER: "0" })).toBe(false);
+    const { h, failover, candidateCalls } = setup({ failover: false });
+    for (const [turnId, step] of [["turn-1", 3_000], ["turn-2", 10_000], ["turn-3", 20_000], ["turn-4", 40_000]] as const) await failOnce(h, turnId, "acct-1", step);
+    expect(failover).not.toHaveBeenCalled();
+    expect(candidateCalls).toEqual([]);
+    expect(h.starts()).toHaveLength(4);
+  });
+
+  it("stays on the account and logs it when the fourth retry finds no other account", async () => {
+    const { h, failover, logs } = setup({}, []);
+    for (const [turnId, step] of [["turn-1", 3_000], ["turn-2", 10_000], ["turn-3", 20_000], ["turn-4", 40_000]] as const) await failOnce(h, turnId, "acct-1", step);
+    expect(failover).not.toHaveBeenCalled();
+    expect(h.starts()).toHaveLength(4);
+    expect(logs).toContainEqual(expect.objectContaining({ event: "account_failover_unavailable", attempt: 4, reason: "consecutive_failures" }));
+  });
+
+  it("goes on retrying on the same account when the move itself fails", async () => {
+    const { h, failover, logs } = setup();
+    failover.mockRejectedValueOnce(new Error("resume refused"));
+    for (const [turnId, step] of [["turn-1", 3_000], ["turn-2", 10_000], ["turn-3", 20_000], ["turn-4", 40_000]] as const) await failOnce(h, turnId, "acct-1", step);
+    expect(failover).toHaveBeenCalledTimes(1);
+    expect(h.starts()).toHaveLength(4);
+    expect(h.interrupted).toEqual([]);
+    expect(logs).toContainEqual(expect.objectContaining({ event: "account_switch_failed", error: "resume refused" }));
+  });
+});
+
+describe("capacity account switch limits", () => {
+  type FailoverInput = Parameters<NonNullable<CapacityFastRetryDeps["capacityFailover"]>>[0];
+  const steps = [3_000, 10_000, 20_000, 40_000];
+  let directory: string;
+  let store: ProjectStore;
+  beforeEach(() => {
+    directory = fs.mkdtempSync(path.join(os.tmpdir(), "capacity-switches-"));
+    store = new ProjectStore(path.join(directory, "store.sqlite"));
+  });
+  afterEach(() => { store.close(); fs.rmSync(directory, { recursive: true, force: true }); });
+
+  /** A controller wired to the real switch table; `account.current` follows completed moves. */
+  const controller = (candidates: string[], account = { current: "acct-1" }, options: CapacityFastRetryOptions = {}) => {
+    const logs: Array<Record<string, unknown>> = [];
+    const failover = vi.fn(async (input: FailoverInput) => {
+      const sourceAccountId = account.current;
+      account.current = input.targetAccountId;
+      return { sourceAccountId, targetAccountId: input.targetAccountId };
+    });
+    const h = harness({
+      capacityFailover: failover,
+      capacityFailoverCandidates: input => candidates.filter(id => !input.excludedAccountIds.has(id)),
+      accountSwitches: {
+        leftSince: (threadId, since) => store.accountsLeftSince(threadId, since),
+        record: entry => store.recordThreadAccountSwitch({ threadId: entry.threadId, userId: entry.userId, at: entry.at, turnId: entry.turnId,
+          fromAccountId: entry.fromAccountId, fromLabel: null, toAccountId: entry.toAccountId, toLabel: null, reason: entry.reason,
+          detail: { attempt: entry.attempt, failures: entry.attempt } })
+      }
+    }, { log: (event, detail) => logs.push({ event, ...detail }), ...options });
+    /** A user turn that hits "at capacity" four times in a row (the original request and three continuations). */
+    const failingUserTurn = async (prefix: string) => {
+      for (let index = 0; index < steps.length; index += 1) {
+        const turnId = index === 0 ? `${prefix}-0` : h.active.get(THREAD) ?? `${prefix}-${index}`;
+        h.startTurn(turnId, account.current);
+        h.fast.onUpstreamRetry(h.retry(turnId, { accountId: account.current }));
+        await vi.advanceTimersByTimeAsync(steps[index]);
+        h.endTurn(turnId, "interrupted");
+        await vi.advanceTimersByTimeAsync(0);
+      }
+    };
+    return { h, failover, logs, account, failingUserTurn };
+  };
+
+  it("moves a user turn at most once, even when the new account fails too", async () => {
+    const evidence = new CapacityEvidence();
+    for (let index = 0; index < 6; index += 1) evidence.failure("acct-1", "gpt-6.1-sol");
+    for (let index = 0; index < 4; index += 1) evidence.success("acct-3", "gpt-6.1-sol");
+    for (let index = 0; index < 4; index += 1) evidence.success("acct-2", "gpt-6.1-sol");
+    const { failover, failingUserTurn, account } = controller(["acct-3", "acct-2"], undefined, { evidence });
+    await failingUserTurn("user-a");
+    expect(failover).toHaveBeenCalledTimes(1); // attempt 2 on evidence; attempts 3 and 4 stay on the new account
+    expect(failover.mock.calls[0][0]).toMatchObject({ reason: "account_evidence", turnId: expect.any(String) });
+    expect(account.current).toBe("acct-3");
+    expect(store.threadAccountSwitches(THREAD)).toEqual([expect.objectContaining({ fromAccountId: "acct-1", toAccountId: "acct-3", reason: "account_evidence" })]);
+  });
+
+  it("never moves straight back within 6 hours, also after a restart, and stays put without another account", async () => {
+    const first = controller(["acct-2", "acct-1"]);
+    await first.failingUserTurn("user-a");
+    expect(first.account.current).toBe("acct-2");
+    first.h.fast.close();
+
+    // A new process: the only other account is the one this thread just left.
+    const restarted = controller(["acct-2", "acct-1"], first.account);
+    await restarted.failingUserTurn("user-b");
+    expect(restarted.failover).not.toHaveBeenCalled();
+    expect(restarted.account.current).toBe("acct-2");
+    expect(restarted.h.starts()).toHaveLength(4); // still retried on acct-2
+    expect(restarted.logs).toContainEqual(expect.objectContaining({ event: "account_failover_unavailable", reason: "consecutive_failures", accountId: "acct-2" }));
+    restarted.h.fast.close();
+
+    // A third account is fine; the one left an hour ago still is not.
+    vi.setSystemTime(Date.now() + 60 * 60_000);
+    const third = controller(["acct-1", "acct-3"], first.account);
+    await third.failingUserTurn("user-c");
+    expect(third.failover.mock.calls[0][0].targetAccountId).toBe("acct-3");
+    expect([...third.failover.mock.calls[0][0].excludedAccountIds].sort()).toEqual(["acct-1", "acct-2"]);
+    third.h.fast.close();
+
+    // Six hours after leaving acct-1 it is a candidate again.
+    vi.setSystemTime(Date.now() + 6 * 60 * 60_000);
+    const later = controller(["acct-1"], first.account);
+    await later.failingUserTurn("user-d");
+    expect(later.failover.mock.calls[0][0].targetAccountId).toBe("acct-1");
+    expect(store.threadAccountSwitches(THREAD).map(entry => `${entry.fromAccountId}>${entry.toAccountId}`)).toEqual(["acct-1>acct-2", "acct-2>acct-3", "acct-3>acct-1"]);
+  });
+});
+
+describe("capacity retry log", () => {
+  it("records every fast retry with same/switched, target and outcome, and the continuation's first request usage", async () => {
+    const records: CapacityRetryLogRecord[] = [];
+    const h = harness({
+      capacityFailoverCandidates: () => ["acct-2"],
+      capacityFailover: async input => ({ sourceAccountId: "acct-1", targetAccountId: input.targetAccountId })
+    }, { retryLog: { append: record => records.push(record) } });
+    let turnId = "turn-1";
+    for (const step of FAST_RETRY_DELAYS_MS) {
+      h.startTurn(turnId, "acct-1");
+      h.fast.onUpstreamRetry(h.retry(turnId));
+      await vi.advanceTimersByTimeAsync(step);
+      h.endTurn(turnId, "interrupted");
+      await vi.advanceTimersByTimeAsync(0);
+      turnId = h.active.get(THREAD)!;
+    }
+    h.startTurn(turnId, "acct-2");
+    h.fast.progress(THREAD, turnId, { method: "item/agentMessage/delta", params: { delta: "继续" } });
+    h.fast.tokenUsage(turnId, { threadId: THREAD, turnId, tokenUsage: { last: { inputTokens: 147_000, cachedInputTokens: 0, outputTokens: 30 } } });
+    h.fast.tokenUsage(turnId, { threadId: THREAD, turnId, tokenUsage: { last: { inputTokens: 148_000, cachedInputTokens: 147_000, outputTokens: 30 } } });
+    const retries = records.filter(record => record.type === "fast_retry");
+    expect(retries.map(record => [record.attempt, record.switch, record.outcome])).toEqual([[1, "same", "capacity_again"], [2, "same", "capacity_again"], [3, "same", "capacity_again"], [4, "switched", "connected"]]);
+    expect(retries[3]).toMatchObject({ accountId: "acct-1", targetAccountId: "acct-2", switchReason: "consecutive_failures", model: "gpt-6.1-sol", stage: "sampling", newTurnId: turnId, waitMs: 40_000 });
+    expect(records.filter(record => record.type === "first_usage")).toEqual([
+      expect.objectContaining({ turnId, accountId: "acct-2", attempt: 4, switch: "switched", inputTokens: 147_000, cachedInputTokens: 0 })
+    ]);
   });
 });
 

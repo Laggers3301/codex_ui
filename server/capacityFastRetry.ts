@@ -9,8 +9,12 @@
  * database. For an "at capacity" retry with a long wait on a thread's running turn it
  * interrupts that turn after a short delay (3 s, 10 s, 20 s, 40 s for attempts 1–4, plus a
  * little jitter) and, once Codex reports the turn ended, starts a new turn on the same thread
- * with the same model, effort, permissions and working directory. A repeated failure can migrate
- * that same thread to an untried account. Its only input is a hidden <codex_internal_retry> note asking the model to pick
+ * with the same model, effort, permissions and working directory. The retries stay on the
+ * conversation's account (a move costs the whole prompt cache and a rollout copy); only the
+ * CAPACITY_FAILOVER_AFTER_ATTEMPT-th one moves the thread to another account, or an earlier one
+ * when capacityEvidence.ts shows that this account keeps failing the model while another gets
+ * through. CODEX_WEB_CAPACITY_FAILOVER=0 keeps every retry on the same account.
+ * Its only input is a hidden <codex_internal_retry> note asking the model to pick
  * up where it stopped: the user's original input is already in the thread history and is
  * never sent again.
  *
@@ -35,6 +39,8 @@
  * own presses); CODEX_WEB_STALL_AUTO_CONTINUE=0 turns the automatic one off and the watchdog
  * falls back to stopping the turn and asking for “继续”. */
 import { AppError } from "./appErrors.js";
+import { CapacityEvidence } from "./capacityEvidence.js";
+import { lastRequestUsage, type CapacityRetryLogRecord } from "./capacityRetryLog.js";
 import type { ProjectStore } from "./db.js";
 import { diagnostics, type DiagnosticsRecorder, type FastRetryEvent, type FastRetryOutcome } from "./diagnosticsRecorder.js";
 import type { TurnRecoveryState } from "./turnRetry.js";
@@ -54,6 +60,31 @@ const WAITING_PHASES = new Set(["waiting_approval", "waiting_user_input", "waiti
 
 export function capacityFastRetryEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return env.CODEX_WEB_CAPACITY_FAST_RETRY?.trim() !== "0";
+}
+
+/** The fast retry that moves the thread to another account when every earlier one failed on its
+ *  own account: attempts 1–3 stay (same back-off as before), the 4th switches. Earlier switches
+ *  need account evidence (capacityEvidence.ts) and are considered from the 2nd attempt on. */
+export const CAPACITY_FAILOVER_AFTER_ATTEMPT = 4;
+export const CAPACITY_EVIDENCE_FROM_ATTEMPT = 2;
+/** A conversation never moves back to an account it left within this window (persisted, so a restart keeps it). */
+export const CAPACITY_FAILOVER_NO_RETURN_MS = 6 * 60 * 60_000;
+export type CapacityFailoverReason = "consecutive_failures" | "account_evidence";
+
+/** One completed move, as handed to the switch store (db.ts thread_account_switches). */
+export interface CapacityAccountSwitch {
+  threadId: string; userId: string; at: number;
+  /** The turn interrupted on the old account. */
+  turnId: string;
+  fromAccountId: string; toAccountId: string; reason: CapacityFailoverReason; model: string;
+  /** The fast retry that moved it; every earlier one of this stage hit "at capacity" on the old account. */
+  attempt: number;
+  evidence?: { sourceFailureRate: number; sourceSamples: number; targetFailureRate: number; targetSamples: number };
+}
+
+/** CODEX_WEB_CAPACITY_FAILOVER=0: fast retries never leave the conversation's account. */
+export function capacityFailoverEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.CODEX_WEB_CAPACITY_FAILOVER?.trim() !== "0";
 }
 
 /** Hidden continuation input (internalUserMessage.ts / runtimeUserMessages.ts hide this prefix).
@@ -166,8 +197,13 @@ export interface CapacityFastRetryDeps {
   otherRecovery(threadId: string, turnId: string): boolean;
   /** The quota/policy gate every pool-started turn passes. */
   beforeStart(userId: string, threadId: string): Promise<void>;
-  /** On a repeated capacity failure, resume the same thread on an untried account. */
-  capacityFailover?(input: { threadId: string; userId: string; turnId: string; model: string; triedAccountIds: ReadonlySet<string> }): Promise<{ sourceAccountId: string; targetAccountId: string } | null>;
+  /** Accounts the thread could move to now (routable, serve the model, allowed for the user), in
+   *  the pool's order of preference; never one of `excludedAccountIds`. */
+  capacityFailoverCandidates?(input: { threadId: string; userId: string; model: string; excludedAccountIds: ReadonlySet<string> }): string[];
+  /** Persisted account switches: the no-return window reads them, every completed move is added. */
+  accountSwitches?: { leftSince(threadId: string, since: number): Iterable<string>; record(entry: CapacityAccountSwitch): void };
+  /** Resume the same thread on `targetAccountId`; null when that account can no longer take it. */
+  capacityFailover?(input: { threadId: string; userId: string; turnId: string; model: string; targetAccountId: string; excludedAccountIds: ReadonlySet<string>; reason: CapacityFailoverReason }): Promise<{ sourceAccountId: string; targetAccountId: string } | null>;
   /** Makes sure the thread is loaded with its saved permissions. */
   prepare(threadId: string, userId: string, template: Record<string, unknown> | null): Promise<void>;
   /** Registers an accepted turn/start like every other start; returns its turn id when the reply has one. */
@@ -180,6 +216,11 @@ export interface CapacityFastRetryDeps {
 
 export interface CapacityFastRetryOptions {
   enabled?: boolean;
+  /** Account switching on top of the fast retry (default: CODEX_WEB_CAPACITY_FAILOVER != 0). */
+  failover?: boolean;
+  failoverAfterAttempt?: number;
+  noReturnMs?: number;
+  evidence?: CapacityEvidence;
   /** Automatic stall continuation (watchdog); the user's own “中断并继续” works either way. */
   stallAutoContinue?: boolean;
   stallMaxAttempts?: number;
@@ -193,6 +234,8 @@ export interface CapacityFastRetryOptions {
   /** How long to wait for the thread to turn idle after the interrupt. */
   idleWaitMs?: number;
   recorder?: DiagnosticsRecorder;
+  /** Durable per-retry records (capacityRetryLog.ts); none when absent. */
+  retryLog?: { append(record: CapacityRetryLogRecord): void };
   now?: () => number;
   log?: (event: string, detail: Record<string, unknown>) => void;
 }
@@ -222,11 +265,11 @@ interface Action {
   event: FastRetryEvent | null;
   newTurnId?: string;
 }
-/** One user turn and the continuations derived from it share one attempt budget (one per kind). */
-interface Chain { userId: string; attempts: number; compactAttempts: number; stallAttempts: number; turnIds: Set<string>; accountIds: Set<string>; stopped: boolean; exhaustedLogged: boolean }
+/** One user turn and the continuations derived from it share one attempt budget (one per kind) and at most one account switch. */
+interface Chain { userId: string; attempts: number; compactAttempts: number; stallAttempts: number; turnIds: Set<string>; switched: boolean; stopped: boolean; exhaustedLogged: boolean }
 interface Continuation { threadId: string; attempt: number; event: FastRetryEvent | null; kind: ActionKind; source?: StallSource; stage?: CapacityStage }
-const newChain = (userId: string, turnId: string, accountId: string): Chain =>
-  ({ userId, attempts: 0, compactAttempts: 0, stallAttempts: 0, turnIds: new Set([turnId]), accountIds: new Set([accountId]), stopped: false, exhaustedLogged: false });
+const newChain = (userId: string, turnId: string): Chain =>
+  ({ userId, attempts: 0, compactAttempts: 0, stallAttempts: 0, turnIds: new Set([turnId]), switched: false, stopped: false, exhaustedLogged: false });
 const stageOf = (retry: UpstreamRetry): CapacityStage => retry.kind === "compact" ? "compact" : "sampling";
 const serverDelayOf = (retry: UpstreamRetry): number => retry.delayMs ?? COMPACT_SERVER_DELAY_MS;
 
@@ -238,6 +281,10 @@ function remember<K, V>(map: Map<K, V>, key: K, value: V): void {
 
 export class CapacityFastRetry {
   readonly enabled: boolean;
+  readonly failover: boolean;
+  readonly failoverAfterAttempt: number;
+  readonly noReturnMs: number;
+  readonly evidence: CapacityEvidence;
   readonly stallAutoContinue: boolean;
   readonly stallMaxAttempts: number;
   readonly maxAttempts: number;
@@ -247,6 +294,7 @@ export class CapacityFastRetry {
   private readonly interruptConfirmMs: number;
   private readonly idleWaitMs: number;
   private readonly recorder: DiagnosticsRecorder;
+  private readonly retryLog: { append(record: CapacityRetryLogRecord): void } | null;
   private readonly now: () => number;
   private readonly logEvent: (event: string, detail: Record<string, unknown>) => void;
   /** At most one action per thread. */
@@ -260,10 +308,17 @@ export class CapacityFastRetry {
   private readonly steered = new Map<string, true>();
   /** Continuations the user stopped through an earlier turn of their chain. */
   private readonly userStopped = new Map<string, string>();
+  /** Capacity continuations whose first finished request's token usage is still to be logged. */
+  private readonly firstUsage = new Map<string, { threadId: string; accountId: string; attempt: number; switch: "same" | "switched" }>();
+  /** Turns whose next model response counts as a success in the account evidence (turn id -> account). */
+  private readonly awaitingResponse = new Map<string, string>();
   private closed = false;
 
   constructor(private readonly deps: CapacityFastRetryDeps, options: CapacityFastRetryOptions = {}) {
     this.enabled = options.enabled ?? capacityFastRetryEnabled();
+    this.failover = options.failover ?? capacityFailoverEnabled();
+    this.failoverAfterAttempt = Math.max(CAPACITY_EVIDENCE_FROM_ATTEMPT, options.failoverAfterAttempt ?? CAPACITY_FAILOVER_AFTER_ATTEMPT);
+    this.noReturnMs = options.noReturnMs ?? CAPACITY_FAILOVER_NO_RETURN_MS;
     this.stallAutoContinue = options.stallAutoContinue ?? stallAutoContinueEnabled();
     this.stallMaxAttempts = options.stallMaxAttempts ?? STALL_CONTINUE_MAX_ATTEMPTS;
     this.maxAttempts = options.maxAttempts ?? FAST_RETRY_MAX_ATTEMPTS;
@@ -273,7 +328,9 @@ export class CapacityFastRetry {
     this.interruptConfirmMs = options.interruptConfirmMs ?? 30_000;
     this.idleWaitMs = options.idleWaitMs ?? 5_000;
     this.recorder = options.recorder ?? diagnostics;
+    this.retryLog = options.retryLog ?? null;
     this.now = options.now ?? Date.now;
+    this.evidence = options.evidence ?? new CapacityEvidence(this.now);
     this.logEvent = options.log ?? ((event, detail) => console.warn("[turn.capacity_fast_retry]", JSON.stringify({ event, ...detail })));
   }
 
@@ -315,7 +372,7 @@ export class CapacityFastRetry {
     if (source === "watchdog" && chain?.turnIds.has(turnId) && chain.stallAttempts >= this.stallMaxAttempts) return "exhausted";
     if (existing) this.cancel(existing, "stall_continue", false);
     if (!chain || !chain.turnIds.has(turnId)) {
-      chain = newChain(userId, turnId, turn.accountId);
+      chain = newChain(userId, turnId);
       remember(this.chains, threadId, chain);
     }
     chain.stallAttempts += 1;
@@ -341,6 +398,7 @@ export class CapacityFastRetry {
     if (this.continuations.has(retry.turnId) && CAPACITY.test(retry.reason)) this.settle(retry.turnId, "capacity_again");
     if (!this.enabled) return;
     const turn = this.deps.findTurn(retry.turnId);
+    this.noteCapacity(retry, turn);
     const skip = this.skipReason(retry, turn);
     if (skip) {
       if (skip === "exhausted") {
@@ -354,7 +412,7 @@ export class CapacityFastRetry {
     const { threadId, userId, turnId } = turn!;
     let chain = this.chains.get(threadId);
     if (!chain || !chain.turnIds.has(turnId)) {
-      chain = newChain(userId, turnId, retry.accountId);
+      chain = newChain(userId, turnId);
       remember(this.chains, threadId, chain);
     }
     const stage = stageOf(retry);
@@ -371,6 +429,10 @@ export class CapacityFastRetry {
 
   /** Every turn/started. A turn the pool did not start is a new user turn: the attempt count starts over. */
   turnStarted(threadId: string, turnId: string): void {
+    if (this.enabled && this.failover) {
+      const turn = this.deps.findTurn(turnId);
+      if (turn) remember(this.awaitingResponse, turnId, turn.accountId);
+    }
     const action = this.actions.get(threadId);
     const chain = this.chains.get(threadId);
     if (action?.phase === "starting") {
@@ -394,6 +456,12 @@ export class CapacityFastRetry {
       this.steered.delete(turnId); // Codex took the steered input into the history.
     }
     if (!isModelProgress(message)) return false;
+    const answeredAccount = this.awaitingResponse.get(turnId);
+    if (answeredAccount !== undefined) {
+      this.awaitingResponse.delete(turnId);
+      const model = this.modelOf(threadId);
+      if (model) this.evidence.success(answeredAccount, model);
+    }
     const action = this.actions.get(threadId);
     if (action?.turnId === turnId) {
       // Codex got through on its own before the pool acted, or the interrupt did not take.
@@ -420,6 +488,7 @@ export class CapacityFastRetry {
     const ours = this.poolInterrupts.get(turnId) === threadId;
     this.poolInterrupts.delete(turnId);
     this.steered.delete(turnId);
+    this.awaitingResponse.delete(turnId);
     const stoppedBy = this.userStopped.get(turnId);
     this.userStopped.delete(turnId);
     if (stoppedBy && status === "interrupted") this.deps.retries.requestStop(stoppedBy, threadId, turnId);
@@ -521,8 +590,10 @@ export class CapacityFastRetry {
     if (blocked) { this.cancel(action, blocked, true); return; }
     if (action.stage === "compact") chain!.compactAttempts = action.attempt; else chain!.attempts = action.attempt;
     action.phase = "interrupting";
+    const model = this.modelOf(threadId);
     action.event = this.recorder.recordFastRetry({ at: this.now(), accountId: action.accountId, userId: action.userId, threadId, turnId,
-      attempt: action.attempt, maxAttempts: this.maxAttempts, waitMs: action.waitMs, serverDelayMs: retry.delayMs, outcome: "pending" });
+      attempt: action.attempt, maxAttempts: this.maxAttempts, waitMs: action.waitMs, serverDelayMs: retry.delayMs, outcome: "pending",
+      ...(model ? { model } : {}), stage: action.stage ?? "sampling", switch: "same" });
     remember(this.poolInterrupts, turnId, threadId);
     this.log("interrupt", this.ids(action));
     await this.interrupt(action);
@@ -564,19 +635,7 @@ export class CapacityFastRetry {
       await this.waitIdle(threadId);
       const template = this.deps.store.getTurnRecoveryState(threadId)?.template ?? null;
       const chain = this.chains.get(threadId);
-      if (action.kind === "capacity" && action.attempt > 1 && this.deps.capacityFailover && chain) {
-        const model = this.deps.store.getThreadOwner(threadId)?.modelOverride ?? template?.model;
-        if (typeof model === "string" && model) {
-          const migrated = await this.deps.capacityFailover({ threadId, userId, turnId, model, triedAccountIds: new Set(chain.accountIds) });
-          if (migrated) {
-            action.accountId = migrated.targetAccountId;
-            chain.accountIds.add(migrated.targetAccountId);
-            this.log("account_switched", { ...this.ids(action), sourceAccountId: migrated.sourceAccountId, targetAccountId: migrated.targetAccountId });
-          } else {
-            this.log("account_failover_unavailable", this.ids(action));
-          }
-        }
-      }
+      if (action.kind === "capacity" && chain) await this.maybeSwitchAccount(action, chain, template);
       await this.deps.prepare(threadId, userId, template);
       outcome = this.launchBlocked(action);
       if (outcome) return;
@@ -594,6 +653,81 @@ export class CapacityFastRetry {
       this.deps.guards.startingThreads.delete(threadId);
       if (this.actions.get(threadId) === action) this.actions.delete(threadId);
       if (outcome) this.abandon(action, outcome, failure);
+    }
+  }
+
+  /** Account evidence: every "at capacity" record is a failed attempt of that account with the turn's model,
+   *  and the turn's next model response counts as a success again. */
+  private noteCapacity(retry: UpstreamRetry, turn: WatchdogTurn | null): void {
+    if (!this.failover || !turn || !CAPACITY.test(retry.reason) || retry.accountKind === "api-provider") return;
+    const model = this.modelOf(turn.threadId);
+    if (!model) return;
+    this.evidence.failure(retry.accountId, model, retry.at);
+    remember(this.awaitingResponse, retry.turnId, retry.accountId);
+  }
+
+  private modelOf(threadId: string, template?: Record<string, unknown> | null): string | null {
+    const value = this.deps.store.getThreadOwner(threadId)?.modelOverride
+      ?? (template === undefined ? this.deps.store.getTurnRecoveryState(threadId)?.template : template)?.model;
+    return typeof value === "string" && value ? value : null;
+  }
+
+  /** Before a capacity continuation: stay on the account, unless this is the attempt that switches
+   *  (CAPACITY_FAILOVER_AFTER_ATTEMPT) or, from the 2nd attempt, the evidence blames this account and
+   *  names a clearly better one. At most one move per user turn, never back to an account the thread
+   *  left within CAPACITY_FAILOVER_NO_RETURN_MS. A failed move leaves the thread where it was; the
+   *  retry goes on there. */
+  private async maybeSwitchAccount(action: Action, chain: Chain, template: Record<string, unknown> | null): Promise<void> {
+    const { threadId, userId, turnId } = action;
+    if (!this.failover || !this.deps.capacityFailover || !this.deps.capacityFailoverCandidates || chain.switched
+      || action.attempt < CAPACITY_EVIDENCE_FROM_ATTEMPT) return;
+    const model = this.modelOf(threadId, template);
+    if (!model) return;
+    const forced = action.attempt >= this.failoverAfterAttempt;
+    if (!forced && !this.evidence.sourceIsFailing(action.accountId, model)) return;
+    const reason: CapacityFailoverReason = forced ? "consecutive_failures" : "account_evidence";
+    let candidates: string[];
+    let excluded: Set<string>;
+    try {
+      excluded = new Set([...this.deps.accountSwitches?.leftSince(threadId, this.now() - this.noReturnMs) ?? [], action.accountId]);
+      candidates = this.deps.capacityFailoverCandidates({ threadId, userId, model, excludedAccountIds: excluded }).filter(id => !excluded.has(id));
+    } catch (error) {
+      if (forced && action.event) Object.assign(action.event, { failover: "unavailable", switchReason: reason });
+      this.log("account_failover_unavailable", { ...this.ids(action), reason, error: errorText(error) });
+      return;
+    }
+    // Evidence alone moves only to an account that is clearly doing better; the scheduled switch takes
+    // such an account too, and otherwise the pool's own first choice.
+    const better = this.evidence.betterCandidate(action.accountId, model, candidates);
+    if (!forced && !better) return;
+    const targetAccountId = better?.accountId ?? candidates[0];
+    if (!targetAccountId) {
+      if (action.event) Object.assign(action.event, { failover: "unavailable", switchReason: reason });
+      this.log("account_failover_unavailable", { ...this.ids(action), reason, model });
+      return;
+    }
+    const evidence = better ? { sourceFailureRate: better.source.failureRate ?? 0, sourceSamples: better.source.samples,
+      targetFailureRate: better.target.failureRate ?? 0, targetSamples: better.target.samples } : undefined;
+    try {
+      const migrated = await this.deps.capacityFailover({ threadId, userId, turnId, model, targetAccountId, excludedAccountIds: excluded, reason });
+      if (!migrated) {
+        if (action.event) Object.assign(action.event, { failover: "unavailable", switchReason: reason });
+        this.log("account_failover_unavailable", { ...this.ids(action), reason, model, targetAccountId });
+        return;
+      }
+      chain.switched = true;
+      if (action.event) Object.assign(action.event, { switch: "switched", targetAccountId: migrated.targetAccountId, switchReason: reason });
+      action.accountId = migrated.targetAccountId;
+      this.log("account_switched", { ...this.ids(action), reason, model, sourceAccountId: migrated.sourceAccountId, targetAccountId: migrated.targetAccountId, ...(evidence ? { evidence } : {}) });
+      try {
+        this.deps.accountSwitches?.record({ threadId, userId, at: this.now(), turnId, fromAccountId: migrated.sourceAccountId, toAccountId: migrated.targetAccountId,
+          reason, model, attempt: action.attempt, ...(evidence ? { evidence } : {}) });
+      } catch (error) {
+        this.log("account_switch_record_failed", { ...this.ids(action), error: errorText(error) });
+      }
+    } catch (error) {
+      if (action.event) Object.assign(action.event, { failover: "failed", switchReason: reason });
+      this.log("account_switch_failed", { ...this.ids(action), reason, model, targetAccountId, error: errorText(error) });
     }
   }
 
@@ -644,6 +778,9 @@ export class CapacityFastRetry {
     chain?.turnIds.add(newTurnId);
     if (action.event) action.event.newTurnId = newTurnId;
     remember(this.continuations, newTurnId, { threadId: action.threadId, attempt: action.attempt, event: action.event, kind: action.kind, source: action.source, stage: action.stage });
+    if (action.kind === "capacity" && this.retryLog) {
+      remember(this.firstUsage, newTurnId, { threadId: action.threadId, accountId: action.accountId, attempt: action.attempt, switch: action.event?.switch ?? "same" });
+    }
     this.log("continued", { ...this.ids(action), newTurnId });
     this.deps.progressChanged(newTurnId);
     if (chain?.stopped) this.stopContinuation(action.threadId, action.userId, newTurnId);
@@ -685,6 +822,23 @@ export class CapacityFastRetry {
     if (!event || event.outcome !== "pending") return;
     event.outcome = outcome;
     event.resolvedAt = this.now();
+    this.retryLog?.append({ type: "fast_retry", at: event.at, resolvedAt: event.resolvedAt, threadId: event.threadId, turnId: event.turnId,
+      ...(event.newTurnId ? { newTurnId: event.newTurnId } : {}), userId: event.userId, accountId: event.accountId,
+      ...(event.model ? { model: event.model } : {}), ...(event.stage ? { stage: event.stage } : {}), attempt: event.attempt, maxAttempts: event.maxAttempts,
+      switch: event.switch ?? "same", ...(event.targetAccountId ? { targetAccountId: event.targetAccountId } : {}),
+      ...(event.switchReason ? { switchReason: event.switchReason } : {}), ...(event.failover ? { failover: event.failover } : {}),
+      outcome, waitMs: event.waitMs, serverDelayMs: event.serverDelayMs });
+  }
+
+  /** Every thread/tokenUsage/updated: the first finished request of a capacity continuation is logged
+   *  with its input and cached tokens (the prompt-cache cost of staying vs switching). */
+  tokenUsage(turnId: string, params: Record<string, unknown>): void {
+    const pending = this.firstUsage.get(turnId);
+    if (!pending || !this.retryLog) return;
+    const usage = lastRequestUsage(params);
+    if (!usage) return;
+    this.firstUsage.delete(turnId);
+    this.retryLog.append({ type: "first_usage", at: this.now(), threadId: pending.threadId, turnId, accountId: pending.accountId, attempt: pending.attempt, switch: pending.switch, ...usage });
   }
 
   private ids(action: Action) {

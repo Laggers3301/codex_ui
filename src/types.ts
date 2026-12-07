@@ -1,4 +1,5 @@
 import type { RuntimeModelMetadata } from "../shared/agentRuntime";
+import type { ThreadAccountSwitch, ThreadAccountTag } from "../shared/threadAccount";
 import type { ApprovalPolicy, LiveReasoningMessage, ReasoningEffort, SandboxMode, ThreadContextConfig, ThreadContextPin, ThreadContextProfile, ThreadContextScope } from "../shared/apiTypes";
 export type { ApprovalPolicy, DirectoryEntry, DirectoryListResponse, LiveReasoningMessage, LocalSendSettings, Project, ReasoningEffort, SandboxMode, ThreadContextConfig, ThreadContextPin, ThreadContextProfile, ThreadContextScope, UserProfile } from "../shared/apiTypes";
 
@@ -252,6 +253,10 @@ export interface ThreadSummary {
   searchMatches?: ThreadSearchMatch[];
   searchHitCount?: number;
   projectId?: string;
+  /** The account the conversation runs on now (absent from older servers, null when unknown). */
+  account?: ThreadAccountTag | null;
+  /** Automatic capacity switches, oldest first (absent when there were none). */
+  accountSwitches?: ThreadAccountSwitch[];
 }
 
 export interface ThreadSearchMatch {
@@ -266,6 +271,7 @@ export interface ThreadSearchMatch {
 }
 
 export type { SideChat, SideChatChange, SideChatStatus } from "../shared/sideChat";
+export type { ThreadAccountSwitch, ThreadAccountTag } from "../shared/threadAccount";
 
 export interface ThreadPresentation {
   threadId: string;

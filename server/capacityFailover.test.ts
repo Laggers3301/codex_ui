@@ -21,6 +21,13 @@ it("resumes an immutable source under the same thread id and retains the target'
     await fs.mkdir(directory, { recursive: true });
     await fs.writeFile(sourcePath, source, { mode: 0o600 });
     const beforeHash = sha(source);
+    // The target already holds a copy from an earlier switch, and a native rollout of its own.
+    const targetDirectory = path.join(root, "account-b", "sessions", "2026", "12", "01");
+    await fs.mkdir(targetDirectory, { recursive: true });
+    const staleCopy = path.join(targetDirectory, `rollout-2026-12-01T00-00-00-000Z-17-${threadId}.jsonl`);
+    const targetNative = path.join(targetDirectory, `rollout-2026-11-30T10-00-00-${threadId}.jsonl`);
+    await fs.writeFile(staleCopy, source);
+    await fs.writeFile(targetNative, source);
     let resumeParams: Record<string, unknown> | null = null;
     const bridge = {
       getCapacityFailoverRoutingDecision: vi.fn(() => ({
@@ -36,13 +43,24 @@ it("resumes an immutable source under the same thread id and retains the target'
       })
     } as unknown as AccountPoolBridge;
 
-    await expect(migrateThreadForCapacity({ bridge, threadId, model: "gpt-6.2-sol", triedAccountIds: new Set(["account-a"]), resumeParams: { cwd: "/work" } }))
+    await expect(migrateThreadForCapacity({ bridge, threadId, model: "gpt-6.2-sol", targetAccountId: "account-b", excludedAccountIds: new Set(["account-a"]), resumeParams: { cwd: "/work" }, openFiles: async () => new Set() }))
       .resolves.toEqual({ sourceAccountId: "account-a", targetAccountId: "account-b" });
     expect(resumeParams).toMatchObject({ threadId, cwd: "/work", excludeTurns: true });
     expect(String(resumeParams!.path)).toContain(path.join("account-b", "sessions"));
     expect((await fs.stat(String(resumeParams!.path))).isFile()).toBe(true);
     expect(sha(await fs.readFile(sourcePath, "utf8"))).toBe(beforeHash);
+    await expect(fs.stat(staleCopy)).rejects.toThrow(); // one copy per thread and account
+    expect((await fs.stat(targetNative)).isFile()).toBe(true);
+    expect((bridge.getCapacityFailoverRoutingDecision as ReturnType<typeof vi.fn>).mock.calls[0]).toEqual([threadId, "gpt-6.2-sol", new Set(["account-a"]), "account-b"]);
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }
+});
+
+it("refuses a target outside the user's allowed account without touching any rollout", async () => {
+  const bridge = { getCapacityFailoverRoutingDecision: vi.fn(), resumeThreadOnAccount: vi.fn() } as unknown as AccountPoolBridge;
+  await expect(migrateThreadForCapacity({ bridge, threadId, model: "gpt-6.2-sol", targetAccountId: "account-b", excludedAccountIds: new Set(),
+    allowedAccountId: "account-c", resumeParams: {} })).resolves.toBeNull();
+  expect(bridge.getCapacityFailoverRoutingDecision).not.toHaveBeenCalled();
+  expect(bridge.resumeThreadOnAccount).not.toHaveBeenCalled();
 });

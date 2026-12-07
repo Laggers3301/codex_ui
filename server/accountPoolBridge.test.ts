@@ -1443,9 +1443,14 @@ describe("account-pool routing policy", () => {
         return fake as unknown as CodexBridge;
       });
       pool.assignThreadsToAccount(["source-thread"], "account-a");
+      expect(pool.getCapacityFailoverCandidates("source-thread", "gpt-6.2-sol", new Set())).toEqual(["account-b", "account-c"]);
+      expect(pool.getCapacityFailoverCandidates("source-thread", "gpt-6.2-sol", new Set(["account-b"]))).toEqual(["account-c"]);
       expect(pool.getCapacityFailoverRoutingDecision("source-thread", "gpt-6.2-sol", new Set(["account-a"]))?.targetAccount.id).toBe("account-b");
-      expect(pool.getCapacityFailoverRoutingDecision("source-thread", "gpt-6.2-sol", new Set(["account-a", "account-b"]))?.targetAccount.id).toBe("account-c");
-      expect(pool.getCapacityFailoverRoutingDecision("source-thread", "gpt-6.2-sol", new Set(["account-a", "account-b", "account-c"]))).toBeNull();
+      expect(pool.getCapacityFailoverRoutingDecision("source-thread", "gpt-6.2-sol", new Set(), "account-c")?.targetAccount.id).toBe("account-c");
+      expect(pool.getCapacityFailoverRoutingDecision("source-thread", "gpt-6.2-sol", new Set(["account-c"]), "account-c")).toBeNull();
+      expect(pool.getCapacityFailoverRoutingDecision("source-thread", "gpt-6.2-sol", new Set(), "account-a")).toBeNull(); // never the current account
+      expect(pool.getCapacityFailoverRoutingDecision("source-thread", "gpt-6.2-sol", new Set(["account-b", "account-c"]))).toBeNull();
+      expect(pool.getAccountLabel("account-c")).toBe("Account 3");
 
       await pool.resumeThreadOnAccount("account-c", { threadId: "source-thread", path: "/private/source.jsonl", model: "gpt-6.2-sol" });
       await pool.request("turn/start", { threadId: "source-thread" });
@@ -1456,6 +1461,37 @@ describe("account-pool routing policy", () => {
       });
       expect(bridges[2].requests).toContainEqual({ method: "turn/start", params: { threadId: "source-thread" } });
       expect(pool.getKnownThreadAccount("source-thread")?.id).toBe("account-c");
+      pool.stop();
+    } finally {
+      fs.rmSync(temporary, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps a moved thread on its new account when the old account still lists it", async () => {
+    class ListingBridge extends FakeCodexBridge {
+      constructor(private readonly ids: string[]) { super(); }
+      override async request(method: string, params?: unknown): Promise<unknown> {
+        if (method === "thread/list") { this.requests.push({ method, params }); return { data: this.ids.map(id => ({ id })), nextCursor: null }; }
+        return super.request(method, params);
+      }
+    }
+    const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "codex-moved-thread-list-"));
+    const homes = ["account-a", "account-b"].map(id => path.join(temporary, id));
+    homes.forEach(home => fs.mkdirSync(home));
+    try {
+      let index = 0;
+      const pool = new AccountPoolBridge({
+        accounts: homes.map((codexHome, position) => ({ id: `account-${String.fromCharCode(97 + position)}`, label: `Account ${position + 1}`, codexHome })),
+        stateFile: "state.json"
+      }, temporary, () => new ListingBridge(index++ === 0 ? ["moved-thread", "old-only"] : ["moved-thread", "new-only"]) as unknown as CodexBridge);
+      pool.assignThreadsToAccount(["moved-thread"], "account-b");
+      await pool.request("thread/list", { limit: 10 });
+      expect(pool.getKnownThreadAccount("moved-thread")?.id).toBe("account-b");
+      expect(pool.getKnownThreadAccount("old-only")?.id).toBe("account-a");
+      expect(pool.getKnownThreadAccount("new-only")?.id).toBe("account-b");
+      pool.assignThreadsToAccount(["moved-thread"], "account-a");
+      await pool.request("thread/list", { limit: 10 });
+      expect(pool.getKnownThreadAccount("moved-thread")?.id).toBe("account-a");
       pool.stop();
     } finally {
       fs.rmSync(temporary, { recursive: true, force: true });

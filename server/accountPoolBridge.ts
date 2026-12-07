@@ -6,6 +6,7 @@ import { EventEmitter } from "node:events";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { setBoundSessionsRootResolver } from "./threadFallback.js";
 import { fileURLToPath } from "node:url";
 import { CodexBridge } from "./codexBridge.js";
 import { serverConfig } from "./config.js";
@@ -1093,6 +1094,11 @@ export class AccountPoolBridge extends EventEmitter {
 
   async start(): Promise<void> {
     this.authRenewalStopped = false;
+    // Unscoped rollout lookups look in the bound account first (see threadFallback.ts).
+    setBoundSessionsRootResolver((threadId) => {
+      const account = this.accountsById.get(this.threadAccounts.get(threadId) ?? "");
+      return account ? path.join(account.codexHome, "sessions") : null;
+    });
     const results = await Promise.allSettled(this.accounts.map(async (account) => {
       const file=runtimeSelectionPath(account.codexHome);
       const previous=fs.existsSync(file)?fs.readFileSync(file,"utf8"):null;
@@ -1802,6 +1808,7 @@ export class AccountPoolBridge extends EventEmitter {
   private async listThreads(params: unknown, timeoutMs: number): Promise<unknown> {
     const root = asRecord(params);
     const requestedLimit = typeof root.limit === "number" && root.limit > 0 ? Math.min(500, Math.floor(root.limit)) : 100;
+    const listedBy = new Map<string, string[]>();
     const pages = await Promise.allSettled(this.accounts.map(async (account) => {
       const data: unknown[] = [];
       let cursor: string | null = null;
@@ -1811,7 +1818,7 @@ export class AccountPoolBridge extends EventEmitter {
         const threads = Array.isArray(value.data) ? value.data : [];
         for (const thread of threads) {
           const threadId = asRecord(thread).id;
-          if (typeof threadId === "string" && threadId) this.threadAccounts.set(threadId, account.id);
+          if (typeof threadId === "string" && threadId) listedBy.set(threadId, [...listedBy.get(threadId) ?? [], account.id]);
           data.push(thread);
         }
         cursor = typeof value.nextCursor === "string" && value.nextCursor ? value.nextCursor : null;
@@ -1823,6 +1830,13 @@ export class AccountPoolBridge extends EventEmitter {
     const fulfilled = pages.flatMap((result) => result.status === "fulfilled" ? result.value : []);
     if (!fulfilled.length && pages.every((result) => result.status === "rejected")) {
       throw new Error("No account could list Codex threads.");
+    }
+    // A thread moved by a capacity switch is still listed by the account it left (the old
+    // rollout stays there): keep the binding while the bound account lists it, so a thread
+    // list never silently moves a conversation back.
+    for (const [threadId, accountIds] of listedBy) {
+      const current = this.threadAccounts.get(threadId);
+      if (!current || !accountIds.includes(current)) this.threadAccounts.set(threadId, accountIds[accountIds.length - 1]);
     }
     this.persistState();
     fulfilled.sort((left, right) => {
@@ -2120,32 +2134,54 @@ export class AccountPoolBridge extends EventEmitter {
     };
   }
 
-  /** Pick an untried account for a capacity continuation, never the account
-   * that just failed. The same native model and account authorization rules apply. */
-  getCapacityFailoverRoutingDecision(threadId: string, model: string, triedAccountIds: ReadonlySet<string>): {
+  /** Accounts a capacity continuation of `threadId` could move to, best first by the pool's usual
+   * ranking (chooseAccount): never the thread's current account or an excluded one, only
+   * subscription accounts that route, serve turns and support the model. */
+  getCapacityFailoverCandidates(threadId: string, model: string, excludedAccountIds: ReadonlySet<string>): string[] {
+    const source = this.accountsById.get(this.threadAccounts.get(threadId) ?? "");
+    if (!source) return [];
+    const seen = new Set([...excludedAccountIds, source.id]);
+    const candidates: string[] = [];
+    for (let round = 0; round < this.accounts.length; round += 1) {
+      let target: AccountRuntime;
+      try {
+        target = this.chooseAccount(model, undefined, "branch", seen);
+      } catch {
+        break;
+      }
+      if (seen.has(target.id)) break;
+      seen.add(target.id);
+      try {
+        assertAccountRoutingEnabled(target);
+        assertAccountServesTurns(target);
+      } catch {
+        continue;
+      }
+      if (target.kind === "codex-account" && accountSupportsModel(target, model)) candidates.push(target.id);
+    }
+    return candidates;
+  }
+
+  /** Source and target for a capacity continuation: `targetAccountId` when it is still a
+   * candidate (see getCapacityFailoverCandidates), else the best candidate; null when none. */
+  getCapacityFailoverRoutingDecision(threadId: string, model: string, excludedAccountIds: ReadonlySet<string>, targetAccountId?: string): {
     sourceAccount: { id: string; label: string; codexHome: string };
     targetAccount: { id: string; label: string; codexHome: string };
   } | null {
     const source = this.accountsById.get(this.threadAccounts.get(threadId) ?? "");
     if (!source) return null;
-    let target: AccountRuntime;
-    try {
-      target = this.chooseAccount(model, undefined, "branch", new Set([...triedAccountIds, source.id]));
-    } catch {
-      return null;
-    }
-    if (target.id === source.id) return null;
-    try {
-      assertAccountRoutingEnabled(target);
-      assertAccountServesTurns(target);
-      if (!accountSupportsModel(target, model)) return null;
-    } catch {
-      return null;
-    }
+    const candidates = this.getCapacityFailoverCandidates(threadId, model, excludedAccountIds);
+    const target = this.accountsById.get(targetAccountId ?? candidates[0] ?? "");
+    if (!target || !candidates.includes(target.id)) return null;
     return {
       sourceAccount: { id: source.id, label: source.label, codexHome: source.codexHome },
       targetAccount: { id: target.id, label: target.label, codexHome: target.codexHome }
     };
+  }
+
+  /** Display label of a configured account (pool or API provider); null when unknown. */
+  getAccountLabel(accountId: string): string | null {
+    return this.accountsById.get(accountId)?.label ?? null;
   }
 
   /** Pin imported conversations to the account whose CODEX_HOME received them. */

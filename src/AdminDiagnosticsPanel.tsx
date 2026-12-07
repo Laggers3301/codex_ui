@@ -8,6 +8,12 @@ export interface HealthCounts { capacity: number; otherRetry: number; success: n
 export interface RouteRow { route: string; n: number; err5xx: number; totalS: number; avgMs: number; p50LeMs: number; p95LeMs: number; maxMs: number }
 export interface SlowSqlGroup { op: string; sql: string; count: number; maxMs: number; avgMs: number; lastAt: number }
 export interface FastRetrySummary { attempts: number; connected: number; capacityAgain: number; failed: number; other: number; pending: number; successRate: number | null }
+export interface RetryPathSummary { attempts: number; connected: number; capacityAgain: number; failed: number; other: number; successRate: number | null }
+/** Same-account vs switched fast retries from the durable log (backend capacityRetryLog.ts). */
+export interface RetrySwitchWindow {
+  same: RetryPathSummary; switched: RetryPathSummary; switches: number; unavailable: number;
+  firstUsage: Record<"same" | "switched", { requests: number; inputTokens: number; cachedInputTokens: number; cacheHitRate: number | null }>;
+}
 export interface AdminDiagnostics {
   generatedAt: number;
   process: { pid: number; startedAt: number; uptimeS: number; rssBytes: number; heapUsedBytes: number; nodeVersion: string };
@@ -38,7 +44,11 @@ export interface AdminDiagnostics {
   fastRetries?: {
     enabled: boolean;
     last1h: FastRetrySummary; last24h: FastRetrySummary;
-    recent: Array<{ at: number; accountId: string; userId: string; threadId: string; turnId: string; attempt: number; maxAttempts: number; waitMs: number; serverDelayMs: number | null; outcome: string; newTurnId?: string; resolvedAt?: number }>;
+    recent: Array<{ at: number; accountId: string; userId: string; threadId: string; turnId: string; attempt: number; maxAttempts: number; waitMs: number; serverDelayMs: number | null; outcome: string; newTurnId?: string; resolvedAt?: number;
+      switch?: "same" | "switched"; targetAccountId?: string; failover?: "unavailable" | "failed" }>;
+    /** Absent from servers before account-switch accounting. */
+    failoverEnabled?: boolean;
+    byAccountSwitch?: { last24h: RetrySwitchWindow; last7d: RetrySwitchWindow };
   };
   files: {
     sampledAt: number;
@@ -73,6 +83,10 @@ function ago(at: number | null, now: number): string {
 const clock = (at: number) => new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 const shortId = (value: string) => value.length > 12 ? `${value.slice(0, 8)}…` : value;
 const INTERRUPT_LABELS: Record<string, string> = { upstream_capacity: "上游容量不足", compact_failed: "压缩失败", stalled_turn: "长时间无进展" };
+const retryPathText = (summary: RetryPathSummary) => {
+  const decided = summary.connected + summary.capacityAgain + summary.failed;
+  return decided ? `${percent(summary.successRate)}（${summary.connected}/${decided}）` : summary.attempts ? `— （${summary.attempts} 次未有结论）` : "—";
+};
 const tone = (ratio: number | null) => ratio === null ? "" : ratio >= 0.4 ? " bad" : ratio >= 0.15 ? " warn" : " ok";
 const FAST_RETRY_OUTCOMES: Record<string, string> = {
   pending: "进行中", connected: "已接上", capacity_again: "再次容量不足", failed: "续跑出错", start_failed: "未能接上", interrupt_failed: "中断未生效",
@@ -100,7 +114,7 @@ export function recentEvents(data: AdminDiagnostics, limit = 40): EventRow[] {
       detail: `${item.retries ?? "?"}/${item.maxRetries ?? "?"}${item.delayMs === null ? "" : ` · 等待 ${ms(item.delayMs)}`}`, session: `turn ${item.turnId}`
     })),
     ...(data.fastRetries?.recent ?? []).map(item => ({
-      key: `q:${item.turnId}:${item.attempt}`, at: item.at, label: `快速重试 ${item.attempt}/${item.maxAttempts}：${FAST_RETRY_OUTCOMES[item.outcome] ?? item.outcome}`,
+      key: `q:${item.turnId}:${item.attempt}`, at: item.at, label: `快速重试 ${item.attempt}/${item.maxAttempts}${item.switch === "switched" ? `（换到 ${item.targetAccountId ?? "其他账号"}）` : item.failover === "unavailable" ? "（无可换账号）" : ""}：${FAST_RETRY_OUTCOMES[item.outcome] ?? item.outcome}`,
       tone: fastRetryTone(item.outcome), accountId: item.accountId, userId: item.userId,
       detail: `${ms(item.waitMs)} 后中断${item.serverDelayMs === null ? "" : ` · 原需等待 ${ms(item.serverDelayMs)}`}`,
       session: `${item.threadId} / ${item.turnId}${item.newTurnId ? ` → ${item.newTurnId}` : ""}`
@@ -195,6 +209,20 @@ export function AdminDiagnosticsPanel({ onClose }: { onClose?: () => void }) {
             </tr>)}</tbody>
           </table></div>
         </article>
+        {data.fastRetries?.byAccountSwitch ? <article className="adminDiagCard retrySwitch">
+          <h3>快速重试：同账号 vs 换号<small>{data.fastRetries.failoverEnabled === false ? "自动换号已关闭（CODEX_WEB_CAPACITY_FAILOVER=0）" : "接通 / 有结论（接通、再次容量不足或失败）· 持久记录"}</small></h3>
+          <div className="adminDiagTable"><table>
+            <thead><tr><th>范围</th><th>同账号重试</th><th>换号重试</th><th>换号次数</th><th>无可换账号</th><th>首请求缓存命中 同 / 换</th></tr></thead>
+            <tbody>{([["近 24 小时", data.fastRetries.byAccountSwitch.last24h], ["近 7 天", data.fastRetries.byAccountSwitch.last7d]] as const).map(([label, window]) => <tr key={label}>
+              <td>{label}</td>
+              <td>{retryPathText(window.same)}</td>
+              <td>{retryPathText(window.switched)}</td>
+              <td>{window.switches}</td>
+              <td className={window.unavailable ? "num warn" : "num"}>{window.unavailable}</td>
+              <td>{percent(window.firstUsage.same.cacheHitRate)} / {percent(window.firstUsage.switched.cacheHitRate)}</td>
+            </tr>)}</tbody>
+          </table></div>
+        </article> : null}
         <article className="adminDiagCard routes">
           <h3>接口耗时 · {rangeLabel}<small>自 {new Date(routes.since).toLocaleTimeString()} 起，按总耗时排序</small></h3>
           <div className="adminDiagTable"><table>

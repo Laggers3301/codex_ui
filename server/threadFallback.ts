@@ -77,6 +77,10 @@ export function threadHistoryRuntimeHomes(): string[] {
 }
 const cachedSessionPathIndexes = new Map<string, { expiresAt: number; paths: Map<string, string[]> }>();
 const buildingSessionPathIndexes = new Map<string, Promise<Map<string, string[]>>>();
+/** Forget the cached rollout locations after files were deleted (capacity copy cleanup). */
+export function invalidateSessionPathIndex(): void {
+  cachedSessionPathIndexes.clear();
+}
 
 function secondsFromIso(value: unknown): number | null {
   if (typeof value !== "string") {
@@ -479,6 +483,22 @@ export function threadJsonlPathFromError(error: unknown, sessionsRoot?: string):
   return isSafeCodexSessionPath(filePath, sessionsRoot) ? filePath : null;
 }
 
+/** Sessions root of the account a thread is currently bound to, registered by the account
+ * pool. A capacity failover leaves copies of one thread id under several accounts; an
+ * unscoped lookup used to return the first configured account holding any copy, which could
+ * be stale history on an account the thread had already left. */
+let boundSessionsRootResolver: ((threadId: string) => string | null) | null = null;
+export function setBoundSessionsRootResolver(resolver: ((threadId: string) => string | null) | null): void {
+  boundSessionsRootResolver = resolver;
+}
+function lookupRoots(threadId: string, sessionsRoot?: string): string[] {
+  if (sessionsRoot) return sessionRoots(sessionsRoot);
+  const bound = boundSessionsRootResolver?.(threadId);
+  if (!bound) return configuredCodexSessionRoots;
+  const preferred = configuredCodexSessionRoots.find((root) => path.resolve(root) === path.resolve(bound));
+  return preferred ? [preferred, ...configuredCodexSessionRoots.filter((root) => root !== preferred)] : configuredCodexSessionRoots;
+}
+
 export async function findThreadJsonlPathById(threadId: string, sessionsRoot?: string, options: { beforeFile?: string; historySegmentId?: string } = {}): Promise<string | null> {
   const cleanThreadId = threadId.trim();
   if (!cleanThreadId || !/^[a-zA-Z0-9_-]+$/.test(cleanThreadId)) {
@@ -488,7 +508,7 @@ export async function findThreadJsonlPathById(threadId: string, sessionsRoot?: s
   if (segmentId !== undefined && (options.beforeFile || !/^[0-9a-f-]{36}$/i.test(segmentId))) return null;
   const suffix = segmentId === undefined ? `${cleanThreadId}.jsonl` : `-${cleanThreadId}_${segmentId}.jsonl`;
 
-  const roots = sessionRoots(sessionsRoot);
+  const roots = lookupRoots(cleanThreadId, sessionsRoot);
   for (const root of roots) {
     const candidates = (await getSessionPathIndex(root)).get(cleanThreadId) ?? [];
     const position = options.beforeFile ? candidates.indexOf(path.resolve(options.beforeFile)) : -1;

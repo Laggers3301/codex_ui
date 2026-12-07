@@ -224,6 +224,38 @@ function toUnusedThread(row: UnusedThreadRow): UnusedThread {
   };
 }
 
+export interface ThreadAccountSwitchRecord {
+  id: number;
+  threadId: string;
+  userId: string;
+  at: number;
+  fromAccountId: string;
+  fromLabel: string | null;
+  toAccountId: string;
+  toLabel: string | null;
+  /** consecutive_failures | account_evidence */
+  reason: string;
+  /** The turn interrupted on the old account. */
+  turnId: string | null;
+  /** model, attempt, failures, evidence rates. */
+  detail: Record<string, unknown>;
+}
+
+interface ThreadAccountSwitchRow {
+  id: number; thread_id: string; user_id: string; at: number; from_account: string; from_label: string | null;
+  to_account: string; to_label: string | null; reason: string; turn_id: string | null; detail_json: string;
+}
+
+function toThreadAccountSwitch(row: ThreadAccountSwitchRow): ThreadAccountSwitchRecord {
+  let detail: Record<string, unknown> = {};
+  try {
+    const parsed = JSON.parse(row.detail_json) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) detail = parsed as Record<string, unknown>;
+  } catch { /* keep the row without its detail */ }
+  return { id: Number(row.id), threadId: row.thread_id, userId: row.user_id, at: Number(row.at), fromAccountId: row.from_account, fromLabel: row.from_label,
+    toAccountId: row.to_account, toLabel: row.to_label, reason: row.reason, turnId: row.turn_id, detail };
+}
+
 export class ProjectStore {
   private readonly db: DatabaseSync;
   readonly sideChats: SideChatStore;
@@ -262,6 +294,13 @@ export class ProjectStore {
       target_thread_id TEXT NOT NULL, target_account TEXT NOT NULL, dismissed_at TEXT,
       PRIMARY KEY (source_thread_id, user_id)
     )`);
+    // Capacity fast-retry account switches: the no-return window and the timeline notices read it.
+    this.db.exec(`CREATE TABLE IF NOT EXISTS thread_account_switches (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, user_id TEXT NOT NULL, at INTEGER NOT NULL,
+      from_account TEXT NOT NULL, from_label TEXT, to_account TEXT NOT NULL, to_label TEXT,
+      reason TEXT NOT NULL, turn_id TEXT, detail_json TEXT NOT NULL DEFAULT '{}'
+    )`);
+    this.db.exec("CREATE INDEX IF NOT EXISTS thread_account_switches_thread ON thread_account_switches(thread_id, at)");
     this.db.exec(`CREATE TABLE IF NOT EXISTS thread_execution_settings (
       thread_id TEXT PRIMARY KEY, user_id TEXT NOT NULL,
       sandbox_mode TEXT NOT NULL, approval_policy TEXT NOT NULL, updated_at TEXT NOT NULL
@@ -322,6 +361,43 @@ export class ProjectStore {
       UPDATE thread_branch_notices SET dismissed_at=?
       WHERE user_id=? AND project_id=? AND source_thread_id=? AND dismissed_at IS NULL
     `).run(new Date().toISOString(), userId, projectId, threadId);
+  }
+
+  recordThreadAccountSwitch(entry: Omit<ThreadAccountSwitchRecord, "id">): number {
+    const result = this.db.prepare(`INSERT INTO thread_account_switches
+      (thread_id, user_id, at, from_account, from_label, to_account, to_label, reason, turn_id, detail_json)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(entry.threadId, entry.userId, Math.round(entry.at), entry.fromAccountId, entry.fromLabel,
+      entry.toAccountId, entry.toLabel, entry.reason, entry.turnId, JSON.stringify(entry.detail ?? {}));
+    return Number(result.lastInsertRowid);
+  }
+
+  /** The thread's latest `limit` account switches, oldest first. */
+  threadAccountSwitches(threadId: string, limit = 50): ThreadAccountSwitchRecord[] {
+    return (this.db.prepare("SELECT * FROM thread_account_switches WHERE thread_id = ? ORDER BY at DESC, id DESC LIMIT ?")
+      .all(threadId, Math.max(1, limit)) as unknown as ThreadAccountSwitchRow[]).map(toThreadAccountSwitch).reverse();
+  }
+
+  /** The latest `perThread` switches of each listed thread (threads without any are left out). */
+  threadAccountSwitchesFor(threadIds: readonly string[], perThread = 5): Map<string, ThreadAccountSwitchRecord[]> {
+    const result = new Map<string, ThreadAccountSwitchRecord[]>();
+    const unique = [...new Set(threadIds)];
+    for (let offset = 0; offset < unique.length; offset += 400) {
+      const chunk = unique.slice(offset, offset + 400);
+      const rows = this.db.prepare(`SELECT * FROM thread_account_switches WHERE thread_id IN (${chunk.map(() => "?").join(",")}) ORDER BY at DESC, id DESC`)
+        .all(...chunk) as unknown as ThreadAccountSwitchRow[];
+      for (const row of rows) {
+        const list = result.get(row.thread_id) ?? [];
+        if (list.length < perThread) list.unshift(toThreadAccountSwitch(row));
+        result.set(row.thread_id, list);
+      }
+    }
+    return result;
+  }
+
+  /** Accounts the thread was moved away from at or after `since` (ms). */
+  accountsLeftSince(threadId: string, since: number): Set<string> {
+    return new Set((this.db.prepare("SELECT DISTINCT from_account FROM thread_account_switches WHERE thread_id = ? AND at >= ?")
+      .all(threadId, Math.round(since)) as Array<{ from_account: string }>).map(row => row.from_account));
   }
 
   getThreadExecutionSettings(threadId: string, userId: string): { sandbox: Project["defaultSandbox"]; approvalPolicy: Project["defaultApprovalPolicy"] } | null {

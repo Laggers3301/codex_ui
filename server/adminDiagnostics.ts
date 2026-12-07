@@ -14,7 +14,8 @@ import { canCreateWebMember } from "../shared/memberManagement.js";
 import { diagnostics as processRecorder, type DiagnosticsRecorder } from "./diagnosticsRecorder.js";
 import { snapshotRouteStats } from "./requestLogging.js";
 import { readPoolAccounts, UpstreamHealthScanner, type PoolAccount } from "./upstreamHealth.js";
-import { capacityFastRetryEnabled } from "./capacityFastRetry.js";
+import { capacityFailoverEnabled, capacityFastRetryEnabled } from "./capacityFastRetry.js";
+import { CAPACITY_RETRY_LOG_NAME, readCapacityRetryLog, summarizeCapacityRetries, type CapacityRetryWindowSummary } from "./capacityRetryLog.js";
 
 const HOUR_MS = 60 * 60_000;
 const DAY_MS = 24 * HOUR_MS;
@@ -91,6 +92,15 @@ export function registerAdminDiagnosticsRoutes(app: FastifyInstance, options: Ad
   const scanWaitMs = options.scanWaitMs ?? 3_000;
   const fileCacheMs = options.fileCacheMs ?? 60_000;
   let files: { at: number; report: Promise<FileSizeReport> } | null = null;
+  // Same-account vs switched fast retries from the durable log (capacityRetryLog.ts), re-read at most once a minute.
+  let retryLog: { at: number; last24h: CapacityRetryWindowSummary; last7d: CapacityRetryWindowSummary } | null = null;
+  const retryLogSummary = (at: number) => {
+    if (!retryLog || at - retryLog.at > fileCacheMs) {
+      const records = readCapacityRetryLog(path.join(options.dataDir, CAPACITY_RETRY_LOG_NAME), at - 7 * DAY_MS);
+      retryLog = { at, last24h: summarizeCapacityRetries(records, at - DAY_MS), last7d: summarizeCapacityRetries(records, at - 7 * DAY_MS) };
+    }
+    return { last24h: retryLog.last24h, last7d: retryLog.last7d };
+  };
   app.addHook("onClose", async () => { scanner.close(); });
 
   const admin = (request: FastifyRequest, reply: FastifyReply): string | null => {
@@ -162,7 +172,9 @@ export function registerAdminDiagnosticsRoutes(app: FastifyInstance, options: Ad
           enabled: capacityFastRetryEnabled(),
           last1h: recorder.fastRetrySummary(HOUR_MS, at),
           last24h: recorder.fastRetrySummary(DAY_MS, at),
-          recent: recorder.recentFastRetries(30)
+          recent: recorder.recentFastRetries(30),
+          failoverEnabled: capacityFailoverEnabled(),
+          byAccountSwitch: retryLogSummary(at)
         },
         files: fileReport
       }

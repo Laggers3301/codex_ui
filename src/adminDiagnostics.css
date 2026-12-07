@@ -38,13 +38,14 @@
 :root[data-theme="light"] .adminDiagTiles > .adminDiagTile.bad > strong { color: #c24141; }
 .adminDiagTile > span, .adminDiagTile > small { color: var(--ui-content-muted, #aaa); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .adminDiagTile > strong { font-size: 18px; font-weight: 650; font-variant-numeric: tabular-nums; }
-.adminDiagGrid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); grid-template-rows: repeat(2, minmax(0, 1fr)); grid-template-areas: "up up ev" "rt sql files"; gap: 8px; flex: 1; min-height: 0; }
+.adminDiagGrid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); grid-template-rows: minmax(0, 1fr) auto minmax(0, 1fr); grid-template-areas: "up up ev" "sw sw ev" "rt sql files"; gap: 8px; flex: 1; min-height: 0; }
 .adminDiagCard { display: flex; flex-direction: column; min-width: 0; min-height: 0; padding: 9px 11px; border: 1px solid var(--line, #444); border-radius: 10px; }
 .adminDiagCard.upstream { grid-area: up; }
 .adminDiagCard.events { grid-area: ev; }
 .adminDiagCard.routes { grid-area: rt; }
 .adminDiagCard.sql { grid-area: sql; }
 .adminDiagCard.files { grid-area: files; }
+.adminDiagCard.retrySwitch { grid-area: sw; }
 .adminDiagCard h3 { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin: 0 0 6px; font-size: 13px; font-weight: 650; }
 .adminDiagCard h3 small { color: var(--ui-content-muted, #aaa); font-size: 11px; font-weight: 400; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .adminDiagTable { flex: 1; min-height: 0; overflow: auto; }
@@ -59,13 +60,13 @@
 .adminDiagTable .bad { color: #e06c6c; }
 .adminDiagTable .ok { color: #5fae7d; }
 @media (max-width: 1100px) {
-  .adminDiagGrid { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: repeat(3, minmax(0, 1fr)); grid-template-areas: "up up" "rt sql" "ev files"; }
+  .adminDiagGrid { grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: minmax(0, 1fr) auto minmax(0, 1fr) minmax(0, 1fr); grid-template-areas: "up up" "sw sw" "rt sql" "ev files"; }
 }
 @media (max-width: 860px), (max-height: 640px) {
   .modalBackdrop > .settingsDialog.adminDiagnosticsDialog { height: calc(100dvh - 24px); }
   .adminDiagnosticsPanel { overflow: auto; }
   .adminDiagTiles { grid-auto-flow: row; grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .adminDiagTiles > .adminDiagTile:last-child:nth-child(odd) { grid-column: 1 / -1; }
-  .adminDiagGrid { grid-template-columns: minmax(0, 1fr); grid-template-rows: none; grid-template-areas: "up" "ev" "rt" "sql" "files"; flex: none; }
+  .adminDiagGrid { grid-template-columns: minmax(0, 1fr); grid-template-rows: none; grid-template-areas: "up" "sw" "ev" "rt" "sql" "files"; flex: none; }
   .adminDiagTable { max-height: 260px; }
 }

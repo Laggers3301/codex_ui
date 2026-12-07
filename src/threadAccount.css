@@ -1,0 +1,71 @@
+/* Which account a conversation runs on: a quiet tag in the sidebar rows and the header,
+   a divider in the timeline where the capacity fast retry moved it, rows in the status popover. */
+.threadAccountTag {
+  display: inline-block;
+  flex: none;
+  max-width: 7.5em;
+  padding: 0 5px;
+  overflow: hidden;
+  border: 1px solid var(--ui-divider, rgba(127, 127, 127, 0.22));
+  border-radius: 5px;
+  color: var(--ui-content-muted, var(--muted));
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  line-height: 16px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Sidebar: the title keeps every pixel it can and ellipsizes before the tag. */
+.threadList .v2WorkspaceThreads .threadSelectButton > span:first-of-type:has(> .threadAccountTag) {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.threadList .v2WorkspaceThreads .threadSelectButton > span:first-of-type:has(> .threadAccountTag) > strong {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.threadList .v2WorkspaceThreads .threadRow.selected .threadAccountTag { color: var(--ui-content, var(--text)); }
+
+/* Desktop header: next to the conversation title. */
+.projectTitle h1:has(> .topbarAccountTag) {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.projectTitle h1:has(> .topbarAccountTag) > .desktopHeaderTitle {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Phone header: between the title and its chevron. */
+.mobileUiTitle > .threadAccountTag { margin-left: 6px; }
+
+/* Timeline divider after the turn the old account could not answer. */
+.accountSwitchNotice {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 14px 0 6px;
+  color: var(--ui-content-muted, var(--muted));
+  font-size: 12px;
+  line-height: 18px;
+}
+.accountSwitchNotice::before,
+.accountSwitchNotice::after {
+  flex: 1 1 24px;
+  height: 1px;
+  background: var(--ui-divider, rgba(127, 127, 127, 0.22));
+  content: "";
+}
+.accountSwitchNotice > span { flex: 0 1 auto; min-width: 0; text-align: center; overflow-wrap: anywhere; }
+.accountSwitchNotice time { margin-left: 8px; font-variant-numeric: tabular-nums; opacity: 0.75; white-space: nowrap; }
+
+/* Status popover: one line per switch, the reason underneath. */
+.accountSwitchHistory { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.accountSwitchHistory time { color: var(--ui-content-muted, var(--muted)); font-variant-numeric: tabular-nums; }
+.accountSwitchHistory small { display: block; color: var(--ui-content-muted, var(--muted)); font-size: 12px; }
