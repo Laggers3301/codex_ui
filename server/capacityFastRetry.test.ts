@@ -6,7 +6,7 @@ import path from "node:path";
 import { CapacityEvidence } from "./capacityEvidence.js";
 import type { CapacityRetryLogRecord } from "./capacityRetryLog.js";
 import {
-  CapacityFastRetry, FAST_RETRY_COMPACT_CONTINUATION, FAST_RETRY_CONTINUATION, FAST_RETRY_DELAYS_MS, STALL_CONTINUE_MAX_ATTEMPTS, capacityFastRetryEnabled, fastRetryContinuationParams, isModelProgress,
+  CapacityFastRetry, FAST_RETRY_COMPACT_CONTINUATION, FAST_RETRY_CONTINUATION, FAST_RETRY_DELAYS_MS, FAST_RETRY_MAX_ATTEMPTS, STALL_CONTINUE_MAX_ATTEMPTS, capacityFastRetryEnabled, fastRetryContinuationParams, isModelProgress,
   stallAutoContinueEnabled, stallContinuationText, capacityFailoverEnabled,
   type CapacityFastRetryDeps, type CapacityFastRetryOptions
 } from "./capacityFastRetry.js";
@@ -19,6 +19,10 @@ import { isInternalAgentMessageText } from "../shared/internalAgentMessage.js";
 import { isInternalRuntimeUserText } from "../src/runtimeUserMessages.js";
 
 const CAPACITY = "Selected model is at capacity. Please try a different model.";
+const N = FAST_RETRY_MAX_ATTEMPTS;
+/** The opt-in account switch (CODEX_WEB_CAPACITY_FAILOVER=1) with the 4-attempt back-off its tests were written for. */
+const LEGACY_STEPS = [3_000, 10_000, 20_000, 40_000];
+const SWITCHING: CapacityFastRetryOptions = { failover: true, maxAttempts: 4, delaysMs: LEGACY_STEPS };
 const THREAD = "thread-1";
 const ORIGINAL = "original secret task: refactor the billing module";
 
@@ -105,8 +109,8 @@ describe("capacity fast retry", () => {
     const h = harness();
     h.startTurn("turn-1");
     h.fast.onUpstreamRetry(h.retry("turn-1"));
-    expect(h.fast.notice("turn-1")).toMatchObject({ attempt: 1, maxAttempts: 4 });
-    expect(h.fast.notice("turn-1")!.message).toContain("上游容量不足，正在快速重试（第 1/4 次）");
+    expect(h.fast.notice("turn-1")).toMatchObject({ attempt: 1, maxAttempts: N });
+    expect(h.fast.notice("turn-1")!.message).toContain(`上游容量不足，正在快速重试（第 1/${N} 次）`);
     expect(h.fast.notice("turn-1")!.message).not.toMatch(/分钟后自动重试/);
 
     await vi.advanceTimersByTimeAsync(2_999);
@@ -227,11 +231,13 @@ describe("capacity fast retry", () => {
     }
   });
 
-  it("tries at most four times per user turn, 3/10/20/40 s after each record, then leaves Codex to wait", async () => {
+  it("tries at most eight times per user turn, 3–5 s after each record, on the same account, then leaves Codex to wait", async () => {
+    expect(FAST_RETRY_DELAYS_MS).toHaveLength(N);
+    expect(FAST_RETRY_DELAYS_MS.every(step => step >= 3_000 && step <= 5_000)).toBe(true);
     const h = harness();
     h.startTurn("turn-1");
     let current = "turn-1";
-    for (let attempt = 1; attempt <= 4; attempt += 1) {
+    for (let attempt = 1; attempt <= N; attempt += 1) {
       h.fast.onUpstreamRetry(h.retry(current));
       expect(h.fast.notice(current)?.attempt).toBe(attempt);
       await vi.advanceTimersByTimeAsync(FAST_RETRY_DELAYS_MS[attempt - 1] - 1);
@@ -246,10 +252,10 @@ describe("capacity fast retry", () => {
     h.fast.onUpstreamRetry(h.retry(current));
     expect(h.fast.notice(current)).toBeNull(); // the original "约 N 分钟后自动重试" text and 换号继续 come back
     await vi.advanceTimersByTimeAsync(120_000);
-    expect(h.count("turn/interrupt")).toBe(4);
-    expect(h.count("turn/start")).toBe(4);
-    expect(h.recorder.recentFastRetries().map(event => event.outcome)).toEqual(["capacity_again", "capacity_again", "capacity_again", "capacity_again"]);
-    expect(h.recorder.fastRetrySummary(60 * 60_000)).toMatchObject({ attempts: 4, capacityAgain: 4, successRate: 0 });
+    expect(h.count("turn/interrupt")).toBe(N);
+    expect(h.count("turn/start")).toBe(N);
+    expect(h.recorder.recentFastRetries().map(event => event.outcome)).toEqual(Array(N).fill("capacity_again"));
+    expect(h.recorder.fastRetrySummary(60 * 60_000)).toMatchObject({ attempts: N, capacityAgain: N, successRate: 0 });
   });
 
   it("starts counting again after a normal finish or a new user message", async () => {
@@ -360,7 +366,7 @@ describe("capacity fast retry", () => {
     const h = harness();
     h.startTurn("turn-1");
     let current = "turn-1";
-    for (let attempt = 1; attempt <= 4; attempt += 1) {
+    for (let attempt = 1; attempt <= N; attempt += 1) {
       h.fast.onUpstreamRetry(h.retry(current));
       expect(h.fast.notice(current)?.attempt).toBe(attempt);
       await vi.advanceTimersByTimeAsync(FAST_RETRY_DELAYS_MS[attempt - 1]);
@@ -374,7 +380,7 @@ describe("capacity fast retry", () => {
     h.fast.onUpstreamRetry(h.retry(current));
     expect(h.fast.notice(current)).toBeNull();
     await vi.advanceTimersByTimeAsync(60_000);
-    expect(h.count("turn/interrupt")).toBe(4);
+    expect(h.count("turn/interrupt")).toBe(N);
   });
 
   it("treats an interrupt it did not send as somebody else's", async () => {
@@ -561,7 +567,7 @@ describe("capacity account failover", () => {
     const h = harness({
       capacityFailover: failover,
       capacityFailoverCandidates: input => { candidateCalls.push(input.excludedAccountIds); return candidates.filter(id => !input.excludedAccountIds.has(id)); }
-    }, { log: (event, detail) => logs.push({ event, ...detail }), ...options });
+    }, { ...SWITCHING, log: (event, detail) => logs.push({ event, ...detail }), ...options });
     return { h, failover, logs, candidateCalls };
   };
 
@@ -623,14 +629,34 @@ describe("capacity account failover", () => {
     expect(h.fast.evidence.stats("acct-1", "gpt-6.1-sol")).toEqual({ samples: 3, failures: 1, failureRate: 1 / 3 });
   });
 
-  it("never switches with CODEX_WEB_CAPACITY_FAILOVER=0", async () => {
-    expect(capacityFailoverEnabled({})).toBe(true);
+  it("never switches unless CODEX_WEB_CAPACITY_FAILOVER=1", async () => {
+    expect(capacityFailoverEnabled({})).toBe(false);
     expect(capacityFailoverEnabled({ CODEX_WEB_CAPACITY_FAILOVER: "0" })).toBe(false);
+    expect(capacityFailoverEnabled({ CODEX_WEB_CAPACITY_FAILOVER: "1" })).toBe(true);
     const { h, failover, candidateCalls } = setup({ failover: false });
     for (const [turnId, step] of [["turn-1", 3_000], ["turn-2", 10_000], ["turn-3", 20_000], ["turn-4", 40_000]] as const) await failOnce(h, turnId, "acct-1", step);
     expect(failover).not.toHaveBeenCalled();
     expect(candidateCalls).toEqual([]);
     expect(h.starts()).toHaveLength(4);
+  });
+
+  it("stays on the conversation's account through all eight attempts by default", async () => {
+    const failover = vi.fn(async (input: FailoverInput) => ({ sourceAccountId: "acct-1", targetAccountId: input.targetAccountId }));
+    const candidates = vi.fn((_input: { excludedAccountIds: ReadonlySet<string> }) => ["acct-2", "acct-3"]);
+    const h = harness({ capacityFailover: failover, capacityFailoverCandidates: candidates }, { failover: capacityFailoverEnabled({}) });
+    let turnId = "turn-1";
+    for (let attempt = 1; attempt <= N; attempt += 1) {
+      h.startTurn(turnId, "acct-1");
+      h.fast.onUpstreamRetry(h.retry(turnId));
+      expect(h.fast.notice(turnId)?.attempt).toBe(attempt);
+      await vi.advanceTimersByTimeAsync(FAST_RETRY_DELAYS_MS[attempt - 1]);
+      h.endTurn(turnId, "interrupted");
+      await vi.advanceTimersByTimeAsync(0);
+      turnId = h.active.get(THREAD)!;
+    }
+    expect(h.starts()).toHaveLength(N);
+    expect(failover).not.toHaveBeenCalled();
+    expect(candidates).not.toHaveBeenCalled();
   });
 
   it("stays on the account and logs it when the fourth retry finds no other account", async () => {
@@ -654,7 +680,7 @@ describe("capacity account failover", () => {
 
 describe("capacity account switch limits", () => {
   type FailoverInput = Parameters<NonNullable<CapacityFastRetryDeps["capacityFailover"]>>[0];
-  const steps = [3_000, 10_000, 20_000, 40_000];
+  const steps = LEGACY_STEPS;
   let directory: string;
   let store: ProjectStore;
   beforeEach(() => {
@@ -680,7 +706,7 @@ describe("capacity account switch limits", () => {
           fromAccountId: entry.fromAccountId, fromLabel: null, toAccountId: entry.toAccountId, toLabel: null, reason: entry.reason,
           detail: { attempt: entry.attempt, failures: entry.attempt } })
       }
-    }, { log: (event, detail) => logs.push({ event, ...detail }), ...options });
+    }, { ...SWITCHING, log: (event, detail) => logs.push({ event, ...detail }), ...options });
     /** A user turn that hits "at capacity" four times in a row (the original request and three continuations). */
     const failingUserTurn = async (prefix: string) => {
       for (let index = 0; index < steps.length; index += 1) {
@@ -746,9 +772,9 @@ describe("capacity retry log", () => {
     const h = harness({
       capacityFailoverCandidates: () => ["acct-2"],
       capacityFailover: async input => ({ sourceAccountId: "acct-1", targetAccountId: input.targetAccountId })
-    }, { retryLog: { append: record => records.push(record) } });
+    }, { ...SWITCHING, retryLog: { append: record => records.push(record) } });
     let turnId = "turn-1";
-    for (const step of FAST_RETRY_DELAYS_MS) {
+    for (const step of LEGACY_STEPS) {
       h.startTurn(turnId, "acct-1");
       h.fast.onUpstreamRetry(h.retry(turnId));
       await vi.advanceTimersByTimeAsync(step);
@@ -777,8 +803,8 @@ describe("capacity fast retry for context compaction", () => {
     const h = harness();
     h.startTurn("turn-1");
     h.fast.onUpstreamRetry(compact(h, "turn-1"));
-    expect(h.fast.notice("turn-1")).toMatchObject({ kind: "capacity", attempt: 1, maxAttempts: 4 });
-    expect(h.fast.notice("turn-1")!.message).toContain("上下文压缩遇到上游容量不足，正在快速重试（第 1/4 次）");
+    expect(h.fast.notice("turn-1")).toMatchObject({ kind: "capacity", attempt: 1, maxAttempts: N });
+    expect(h.fast.notice("turn-1")!.message).toContain(`上下文压缩遇到上游容量不足，正在快速重试（第 1/${N} 次）`);
 
     await vi.advanceTimersByTimeAsync(3_000);
     expect(h.count("turn/interrupt")).toBe(1);
@@ -804,7 +830,7 @@ describe("capacity fast retry for context compaction", () => {
     expect(FAST_RETRY_COMPACT_CONTINUATION).toContain("不是用户的中断");
   });
 
-  it("keeps its own budget: four compaction attempts even after model-request retries, then leaves Codex to wait", async () => {
+  it("keeps its own budget: all compaction attempts even after model-request retries, then leaves Codex to wait", async () => {
     const h = harness();
     let current = "turn-1";
     h.startTurn(current);
@@ -817,7 +843,7 @@ describe("capacity fast retry for context compaction", () => {
       current = `turn-${i + 2}`;
       h.startTurn(current);
     }
-    for (let i = 0; i < 4; i += 1) {
+    for (let i = 0; i < N; i += 1) {
       h.fast.onUpstreamRetry(compact(h, current));
       expect(h.fast.notice(current)).toMatchObject({ attempt: i + 1 });
       await vi.advanceTimersByTimeAsync(FAST_RETRY_DELAYS_MS[i]);
@@ -826,12 +852,12 @@ describe("capacity fast retry for context compaction", () => {
       current = `turn-${i + 4}`;
       h.startTurn(current);
     }
-    expect(h.count("turn/start")).toBe(6);
+    expect(h.count("turn/start")).toBe(N + 2);
     h.fast.onUpstreamRetry(compact(h, current));
     expect(h.fast.notice(current)).toBeNull();
     await vi.advanceTimersByTimeAsync(120_000);
-    expect(h.count("turn/interrupt")).toBe(6);
-    // Model-request retries still have their remaining two attempts.
+    expect(h.count("turn/interrupt")).toBe(N + 2);
+    // Model-request retries still have their remaining attempts.
     h.fast.onUpstreamRetry(h.retry(current));
     expect(h.fast.notice(current)).toMatchObject({ attempt: 3 });
   });

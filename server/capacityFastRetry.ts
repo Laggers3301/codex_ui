@@ -2,18 +2,22 @@
  *
  * When OpenAI answers a Codex sampling request with "Selected model is at capacity", Codex
  * waits for the server's "try again in N s" (about 5–6 minutes, up to 5 times) and the whole
- * turn hangs. On the affected accounts the next request succeeds about as often within a
- * minute as after five, so that wait buys nothing.
+ * turn hangs. On the affected accounts each request is turned away independently of the one
+ * before (2026-12-07 controlled run: about 45% on every Pro account and model, the same after a
+ * rejection as after a success, steady over hours; 0% on a free account through the same exit),
+ * so the wait buys nothing and an immediate retry gets through about half the time.
  *
  * This controller reads the retry records UpstreamRetryMonitor takes from codex's log
  * database. For an "at capacity" retry with a long wait on a thread's running turn it
- * interrupts that turn after a short delay (3 s, 10 s, 20 s, 40 s for attempts 1–4, plus a
- * little jitter) and, once Codex reports the turn ended, starts a new turn on the same thread
- * with the same model, effort, permissions and working directory. The retries stay on the
- * conversation's account (a move costs the whole prompt cache and a rollout copy); only the
- * CAPACITY_FAILOVER_AFTER_ATTEMPT-th one moves the thread to another account, or an earlier one
- * when capacityEvidence.ts shows that this account keeps failing the model while another gets
- * through. CODEX_WEB_CAPACITY_FAILOVER=0 keeps every retry on the same account.
+ * interrupts that turn after a short delay (3–5 s for attempts 1–8, plus a little jitter) and,
+ * once Codex reports the turn ended, starts a new turn on the same thread with the same model,
+ * effort, permissions and working directory. The retries stay on the conversation's account:
+ * every Pro account is turned away at the same rate, so a move gains nothing and costs the whole
+ * prompt cache and a rollout copy. CODEX_WEB_CAPACITY_FAILOVER=1 turns the old account switch
+ * back on (the CAPACITY_FAILOVER_AFTER_ATTEMPT-th retry moves the thread, or an earlier one when
+ * capacityEvidence.ts shows that this account keeps failing the model while another gets
+ * through). Accounts that cannot serve at all (banned, token revoked, quota used up) are routed
+ * around elsewhere and are not affected by this switch.
  * Its only input is a hidden <codex_internal_retry> note asking the model to pick
  * up where it stopped: the user's original input is already in the thread history and is
  * never sent again.
@@ -47,9 +51,11 @@ import type { TurnRecoveryState } from "./turnRetry.js";
 import type { WatchdogTurn } from "./turnWatchdog.js";
 import type { UpstreamRetry } from "./upstreamRetries.js";
 
-export const FAST_RETRY_MAX_ATTEMPTS = 4;
-/** Delay before the n-th fast retry, counted from the moment its retry record was seen. */
-export const FAST_RETRY_DELAYS_MS: readonly number[] = [3_000, 10_000, 20_000, 40_000];
+/** With about 45% of requests turned away independently, 8 attempts leave about 0.2% of turns to Codex's own wait. */
+export const FAST_RETRY_MAX_ATTEMPTS = 8;
+/** Delay before the n-th fast retry, counted from the moment its retry record was seen.
+ *  Short and flat: a rejection says nothing about the next request, so backing off buys nothing. */
+export const FAST_RETRY_DELAYS_MS: readonly number[] = [3_000, 3_000, 4_000, 4_000, 5_000, 5_000, 5_000, 5_000];
 /** The pool only steps in when Codex itself would wait at least this long. */
 export const FAST_RETRY_MIN_SERVER_DELAY_MS = 60_000;
 /** Codex logs no delay for a failed remote compaction; it waits about 5.5 minutes (observed 333–342 s). */
@@ -62,9 +68,9 @@ export function capacityFastRetryEnabled(env: NodeJS.ProcessEnv = process.env): 
   return env.CODEX_WEB_CAPACITY_FAST_RETRY?.trim() !== "0";
 }
 
-/** The fast retry that moves the thread to another account when every earlier one failed on its
- *  own account: attempts 1–3 stay (same back-off as before), the 4th switches. Earlier switches
- *  need account evidence (capacityEvidence.ts) and are considered from the 2nd attempt on. */
+/** Only with CODEX_WEB_CAPACITY_FAILOVER=1: the fast retry that moves the thread to another account
+ *  when every earlier one failed on its own account (attempts 1–3 stay, the 4th switches). Earlier
+ *  switches need account evidence (capacityEvidence.ts) and are considered from the 2nd attempt on. */
 export const CAPACITY_FAILOVER_AFTER_ATTEMPT = 4;
 export const CAPACITY_EVIDENCE_FROM_ATTEMPT = 2;
 /** A conversation never moves back to an account it left within this window (persisted, so a restart keeps it). */
@@ -82,9 +88,9 @@ export interface CapacityAccountSwitch {
   evidence?: { sourceFailureRate: number; sourceSamples: number; targetFailureRate: number; targetSamples: number };
 }
 
-/** CODEX_WEB_CAPACITY_FAILOVER=0: fast retries never leave the conversation's account. */
+/** Off by default: fast retries never leave the conversation's account. CODEX_WEB_CAPACITY_FAILOVER=1 turns switching on. */
 export function capacityFailoverEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
-  return env.CODEX_WEB_CAPACITY_FAILOVER?.trim() !== "0";
+  return env.CODEX_WEB_CAPACITY_FAILOVER?.trim() === "1";
 }
 
 /** Hidden continuation input (internalUserMessage.ts / runtimeUserMessages.ts hide this prefix).

@@ -210,7 +210,7 @@ export function AdminDiagnosticsPanel({ onClose }: { onClose?: () => void }) {
           </table></div>
         </article>
         {data.fastRetries?.byAccountSwitch ? <article className="adminDiagCard retrySwitch">
-          <h3>快速重试：同账号 vs 换号<small>{data.fastRetries.failoverEnabled === false ? "自动换号已关闭（CODEX_WEB_CAPACITY_FAILOVER=0）" : "接通 / 有结论（接通、再次容量不足或失败）· 持久记录"}</small></h3>
+          <h3>快速重试：同账号 vs 换号<small>{data.fastRetries.failoverEnabled === false ? "容量不足时留在原账号重试（CODEX_WEB_CAPACITY_FAILOVER=1 可开启换号）· 接通 / 有结论 · 持久记录" : "接通 / 有结论（接通、再次容量不足或失败）· 持久记录"}</small></h3>
           <div className="adminDiagTable"><table>
             <thead><tr><th>范围</th><th>同账号重试</th><th>换号重试</th><th>换号次数</th><th>无可换账号</th><th>首请求缓存命中 同 / 换</th></tr></thead>
             <tbody>{([["近 24 小时", data.fastRetries.byAccountSwitch.last24h], ["近 7 天", data.fastRetries.byAccountSwitch.last7d]] as const).map(([label, window]) => <tr key={label}>

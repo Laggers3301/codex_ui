@@ -97,9 +97,9 @@ describe("socket capacity fast retry", () => {
       expect([...activeAccounts()]).toEqual([ACCOUNT]);
 
       h.emitRetry(h.capacity("turn-1"));
-      await vi.waitFor(() => expect(progressFor(h.page.messages, "turn-1")).toContainEqual(expect.objectContaining({ state: "upstream_retry", fastRetry: { attempt: 1, maxAttempts: 4 } })));
+      await vi.waitFor(() => expect(progressFor(h.page.messages, "turn-1")).toContainEqual(expect.objectContaining({ state: "upstream_retry", fastRetry: { attempt: 1, maxAttempts: 8 } })));
       const banner = progressFor(h.page.messages, "turn-1").find(data => data.fastRetry);
-      expect(banner.message).toContain("上游容量不足，正在快速重试（第 1/4 次）");
+      expect(banner.message).toContain("上游容量不足，正在快速重试（第 1/8 次）");
       expect(banner.message).not.toMatch(/分钟后自动重试/);
 
       await vi.waitFor(() => expect(h.bridge.count("turn/start")).toBe(2));
@@ -111,7 +111,7 @@ describe("socket capacity fast retry", () => {
       expect(JSON.stringify(original)).toContain(ORIGINAL);
 
       // The banner moves to the continuation and stays until the model answers.
-      await vi.waitFor(() => expect(progressFor(h.page.messages, "turn-2")).toContainEqual(expect.objectContaining({ state: "upstream_retry", fastRetry: { attempt: 1, maxAttempts: 4 } })));
+      await vi.waitFor(() => expect(progressFor(h.page.messages, "turn-2")).toContainEqual(expect.objectContaining({ state: "upstream_retry", fastRetry: { attempt: 1, maxAttempts: 8 } })));
       h.bridge.notify("item/agentMessage/delta", { threadId: "thread-a", turnId: "turn-2", itemId: "msg-1", delta: "继续处理" });
       await vi.waitFor(() => expect(progressFor(h.page.messages, "turn-2").at(-1)).toMatchObject({ state: "active" }));
 

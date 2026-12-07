@@ -174,7 +174,7 @@ describe("admin diagnostics route", () => {
       JSON.stringify({ type: "first_usage", at: now - 3_600_000, threadId: "t", turnId: "v", accountId: "b", attempt: 4, switch: "switched", inputTokens: 1000, cachedInputTokens: 0, outputTokens: 5 })
     ].join("\n") + "\n");
     const { data } = (await app.inject({ method: "GET", url: "/api/admin/diagnostics", headers: { cookie: cookie("wxr") } })).json();
-    expect(data.fastRetries.failoverEnabled).toBe(true);
+    expect(data.fastRetries.failoverEnabled).toBe(false);
     expect(data.fastRetries.byAccountSwitch.last24h).toMatchObject({ switches: 1, unavailable: 1,
       same: { attempts: 3, connected: 1, capacityAgain: 2, successRate: 0.333 }, switched: { attempts: 1, connected: 1, successRate: 1 },
       firstUsage: { switched: { requests: 1, inputTokens: 1000, cacheHitRate: 0 } } });
