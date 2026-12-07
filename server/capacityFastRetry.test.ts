@@ -20,6 +20,7 @@ import { isInternalRuntimeUserText } from "../src/runtimeUserMessages.js";
 
 const CAPACITY = "Selected model is at capacity. Please try a different model.";
 const N = FAST_RETRY_MAX_ATTEMPTS;
+const FIRST = FAST_RETRY_DELAYS_MS[0];
 /** The opt-in account switch (CODEX_WEB_CAPACITY_FAILOVER=1) with the 4-attempt back-off its tests were written for. */
 const LEGACY_STEPS = [3_000, 10_000, 20_000, 40_000];
 const SWITCHING: CapacityFastRetryOptions = { failover: true, maxAttempts: 4, delaysMs: LEGACY_STEPS };
@@ -105,7 +106,7 @@ beforeEach(() => { vi.useFakeTimers(); });
 afterEach(() => { vi.useRealTimers(); });
 
 describe("capacity fast retry", () => {
-  it("interrupts a turn parked on 'at capacity' after 3 s and continues it on the same thread with a hidden note", async () => {
+  it("interrupts a turn parked on 'at capacity' after 10 s and continues it on the same thread with a hidden note", async () => {
     const h = harness();
     h.startTurn("turn-1");
     h.fast.onUpstreamRetry(h.retry("turn-1"));
@@ -113,7 +114,7 @@ describe("capacity fast retry", () => {
     expect(h.fast.notice("turn-1")!.message).toContain(`上游容量不足，正在快速重试（第 1/${N} 次）`);
     expect(h.fast.notice("turn-1")!.message).not.toMatch(/分钟后自动重试/);
 
-    await vi.advanceTimersByTimeAsync(2_999);
+    await vi.advanceTimersByTimeAsync(FIRST - 1);
     expect(h.count("turn/interrupt")).toBe(0);
     await vi.advanceTimersByTimeAsync(1);
     expect(h.calls.find(call => call.method === "turn/interrupt")?.params).toEqual({ threadId: THREAD, turnId: "turn-1" });
@@ -141,7 +142,7 @@ describe("capacity fast retry", () => {
     expect(h.fast.progress(THREAD, "turn-2", { method: "item/started", params: { item: { type: "userMessage" } } })).toBe(false);
     expect(h.fast.progress(THREAD, "turn-2", { method: "item/agentMessage/delta", params: { delta: "继续" } })).toBe(true);
     expect(h.fast.notice("turn-2")).toBeNull();
-    expect(h.recorder.recentFastRetries()).toEqual([expect.objectContaining({ threadId: THREAD, turnId: "turn-1", newTurnId: "turn-2", attempt: 1, outcome: "connected", waitMs: 3_000 })]);
+    expect(h.recorder.recentFastRetries()).toEqual([expect.objectContaining({ threadId: THREAD, turnId: "turn-1", newTurnId: "turn-2", attempt: 1, outcome: "connected", waitMs: FIRST })]);
     expect(h.recorder.fastRetrySummary(60 * 60_000)).toMatchObject({ attempts: 1, connected: 1, successRate: 1 });
   });
 
@@ -231,9 +232,11 @@ describe("capacity fast retry", () => {
     }
   });
 
-  it("tries at most eight times per user turn, 3–5 s after each record, on the same account, then leaves Codex to wait", async () => {
+  it("tries at most eight times per user turn, 10 s to 1 min after each record, on the same account, then leaves Codex to wait", async () => {
     expect(FAST_RETRY_DELAYS_MS).toHaveLength(N);
-    expect(FAST_RETRY_DELAYS_MS.every(step => step >= 3_000 && step <= 5_000)).toBe(true);
+    expect(FAST_RETRY_DELAYS_MS[0]).toBeGreaterThanOrEqual(10_000); // a conversation's next request right after a rejection is usually turned away too
+    expect(FAST_RETRY_DELAYS_MS.every((step, i) => step <= 60_000 && (i === 0 || step >= FAST_RETRY_DELAYS_MS[i - 1]))).toBe(true);
+    expect(FAST_RETRY_DELAYS_MS.reduce((a, b) => a + b, 0)).toBeLessThan(6 * 60_000); // no longer in all than Codex's own single wait plus a little
     const h = harness();
     h.startTurn("turn-1");
     let current = "turn-1";
@@ -262,7 +265,7 @@ describe("capacity fast retry", () => {
     const h = harness();
     h.startTurn("turn-1");
     h.fast.onUpstreamRetry(h.retry("turn-1"));
-    await vi.advanceTimersByTimeAsync(3_000);
+    await vi.advanceTimersByTimeAsync(FIRST);
     h.endTurn("turn-1", "interrupted");
     await vi.advanceTimersByTimeAsync(0);
     h.startTurn("turn-2");
@@ -278,7 +281,7 @@ describe("capacity fast retry", () => {
     h.startTurn("user-turn-a"); // the user's next message
     h.fast.onUpstreamRetry(h.retry("user-turn-a"));
     expect(h.fast.notice("user-turn-a")?.attempt).toBe(1);
-    await vi.advanceTimersByTimeAsync(3_000);
+    await vi.advanceTimersByTimeAsync(FIRST);
     h.endTurn("user-turn-a", "interrupted");
     await vi.advanceTimersByTimeAsync(0);
     h.startTurn("turn-4");
@@ -294,7 +297,7 @@ describe("capacity fast retry", () => {
     const h = harness();
     h.startTurn("turn-1");
     h.fast.onUpstreamRetry(h.retry("turn-1"));
-    await vi.advanceTimersByTimeAsync(3_000);
+    await vi.advanceTimersByTimeAsync(FIRST);
     h.fast.userStop(THREAD, "turn-1");
     expect(h.endTurn("turn-1", "interrupted")).toBe(false); // socket.ts records it as the user's stop
     expect(h.recovery[THREAD].stopRequestedTurnId).toBe("turn-1");
@@ -307,7 +310,7 @@ describe("capacity fast retry", () => {
     const h = harness();
     h.startTurn("turn-1");
     h.fast.onUpstreamRetry(h.retry("turn-1"));
-    await vi.advanceTimersByTimeAsync(3_000);
+    await vi.advanceTimersByTimeAsync(FIRST);
     expect(h.endTurn("turn-1", "interrupted")).toBe(true);
     h.fast.userStop(THREAD, "turn-1"); // the page still showed turn-1
     await vi.advanceTimersByTimeAsync(0);
@@ -321,7 +324,7 @@ describe("capacity fast retry", () => {
     const h = harness();
     h.startTurn("turn-1");
     h.fast.onUpstreamRetry(h.retry("turn-1"));
-    await vi.advanceTimersByTimeAsync(3_000);
+    await vi.advanceTimersByTimeAsync(FIRST);
     h.endTurn("turn-1", "interrupted");
     await vi.advanceTimersByTimeAsync(0);
     h.startTurn("turn-2");
@@ -337,7 +340,7 @@ describe("capacity fast retry", () => {
     const h = harness({ beforeStart: async () => { throw new AppError("quota_exceeded", "今日额度已用完。"); } });
     h.startTurn("turn-1");
     h.fast.onUpstreamRetry(h.retry("turn-1"));
-    await vi.advanceTimersByTimeAsync(3_000);
+    await vi.advanceTimersByTimeAsync(FIRST);
     expect(h.endTurn("turn-1", "interrupted")).toBe(true);
     await vi.advanceTimersByTimeAsync(0);
     expect(h.count("turn/start")).toBe(0);
@@ -352,7 +355,7 @@ describe("capacity fast retry", () => {
     const h = harness({}, { interruptConfirmMs: 5_000 });
     h.startTurn("turn-1");
     h.fast.onUpstreamRetry(h.retry("turn-1"));
-    await vi.advanceTimersByTimeAsync(3_000);
+    await vi.advanceTimersByTimeAsync(FIRST);
     expect(h.fast.notice("turn-1")).not.toBeNull();
     await vi.advanceTimersByTimeAsync(5_000);
     expect(h.fast.notice("turn-1")).toBeNull();
@@ -390,7 +393,7 @@ describe("capacity fast retry", () => {
     expect(h.endTurn("turn-1", "interrupted")).toBe(false); // e.g. watchdog or runtime exit before the pool acted
     h.startTurn("turn-5");
     h.fast.onUpstreamRetry(h.retry("turn-5"));
-    await vi.advanceTimersByTimeAsync(3_000);
+    await vi.advanceTimersByTimeAsync(FIRST);
     expect(h.fast.turnCompleted(THREAD, "turn-5", "interrupted", true)).toBe(false); // external stop (resource pressure)
     await vi.advanceTimersByTimeAsync(10_000);
     expect(h.count("turn/start")).toBe(0);
@@ -806,7 +809,7 @@ describe("capacity fast retry for context compaction", () => {
     expect(h.fast.notice("turn-1")).toMatchObject({ kind: "capacity", attempt: 1, maxAttempts: N });
     expect(h.fast.notice("turn-1")!.message).toContain(`上下文压缩遇到上游容量不足，正在快速重试（第 1/${N} 次）`);
 
-    await vi.advanceTimersByTimeAsync(3_000);
+    await vi.advanceTimersByTimeAsync(FIRST);
     expect(h.count("turn/interrupt")).toBe(1);
     expect(h.endTurn("turn-1", "interrupted")).toBe(true);
     await vi.advanceTimersByTimeAsync(0);

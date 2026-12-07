@@ -2,18 +2,19 @@
  *
  * When OpenAI answers a Codex sampling request with "Selected model is at capacity", Codex
  * waits for the server's "try again in N s" (about 5–6 minutes, up to 5 times) and the whole
- * turn hangs. On the affected accounts each request is turned away independently of the one
- * before (2026-12-07 controlled run: about 45% on every Pro account and model, the same after a
- * rejection as after a success, steady over hours; 0% on a free account through the same exit),
- * so the wait buys nothing and an immediate retry gets through about half the time.
+ * turn hangs, although a retry a quarter of a minute later gets through about half the time.
+ * Within a conversation a rejection is often followed by another one for some seconds: with
+ * 3–6 s waits only 24% of the pool's retries got through (2026-12-07, 217 retries), against 37%
+ * after about 10 s and 56–60% after 20 s or more.
  *
  * This controller reads the retry records UpstreamRetryMonitor takes from codex's log
  * database. For an "at capacity" retry with a long wait on a thread's running turn it
- * interrupts that turn after a short delay (3–5 s for attempts 1–8, plus a little jitter) and,
- * once Codex reports the turn ended, starts a new turn on the same thread with the same model,
- * effort, permissions and working directory. The retries stay on the conversation's account:
- * every Pro account is turned away at the same rate, so a move gains nothing and costs the whole
- * prompt cache and a rollout copy. CODEX_WEB_CAPACITY_FAILOVER=1 turns the old account switch
+ * interrupts that turn after a delay (10, 20, 30, 40 s, then 60 s, plus a little jitter; up to
+ * 8 attempts, about 5.7 minutes in all) and, once Codex reports the turn ended, starts a new turn
+ * on the same thread with the same model, effort, permissions and working directory. The
+ * retries stay on the conversation's account: every Pro account is turned away at about the
+ * same rate (2026-12-07 controlled runs) and a move got through no more often than waiting
+ * (4 of 8), while it costs the whole prompt cache and a rollout copy. CODEX_WEB_CAPACITY_FAILOVER=1 turns the old account switch
  * back on (the CAPACITY_FAILOVER_AFTER_ATTEMPT-th retry moves the thread, or an earlier one when
  * capacityEvidence.ts shows that this account keeps failing the model while another gets
  * through). Accounts that cannot serve at all (banned, token revoked, quota used up) are routed
@@ -51,11 +52,10 @@ import type { TurnRecoveryState } from "./turnRetry.js";
 import type { WatchdogTurn } from "./turnWatchdog.js";
 import type { UpstreamRetry } from "./upstreamRetries.js";
 
-/** With about 45% of requests turned away independently, 8 attempts leave about 0.2% of turns to Codex's own wait. */
 export const FAST_RETRY_MAX_ATTEMPTS = 8;
 /** Delay before the n-th fast retry, counted from the moment its retry record was seen.
- *  Short and flat: a rejection says nothing about the next request, so backing off buys nothing. */
-export const FAST_RETRY_DELAYS_MS: readonly number[] = [3_000, 3_000, 4_000, 4_000, 5_000, 5_000, 5_000, 5_000];
+ *  Not shorter than 10 s: right after a rejection the conversation's next request is usually turned away too. */
+export const FAST_RETRY_DELAYS_MS: readonly number[] = [10_000, 20_000, 30_000, 40_000, 60_000, 60_000, 60_000, 60_000];
 /** The pool only steps in when Codex itself would wait at least this long. */
 export const FAST_RETRY_MIN_SERVER_DELAY_MS = 60_000;
 /** Codex logs no delay for a failed remote compaction; it waits about 5.5 minutes (observed 333–342 s). */
