@@ -1,7 +1,8 @@
 /** Follows each account runtime's codex log database (CODEX_HOME/logs_2.sqlite)
  * for upstream retry warnings. Codex writes "retrying sampling request" and
- * "remote compaction ... retrying" only there (not to stderr), and then waits
- * minutes before retrying. The web console uses this to (a) tell the user what
+ * "remote compaction ... retrying" (up to 0.175), or "retrying response stream"
+ * with the delay and error kind (0.177), only there (not to stderr), and then
+ * waits minutes before retrying. RetryNoticeCheck notices when that stops working. The web console uses this to (a) tell the user what
  * is happening and (b) keep the no-progress watchdog from killing a turn that
  * is merely waiting for a scheduled retry. */
 import fs from "node:fs";
@@ -22,18 +23,48 @@ export interface UpstreamRetry {
   at: number;
 }
 
+// Codex up to 0.175: "retrying sampling request (1/5 in 323.9s)... sampling_error=<message>" and
+// "remote compaction ... failed; retrying ... compact_error=<message>".
 const SAMPLING = /retrying sampling request \((\d+)\/(\d+) in ([\d.]+)(ms|s)\)/;
 const COMPACT = /remote compaction[^\n]*?(?:failed|retrying)/;
+// Codex 0.177+: one record for every request kind, no message text, only the error kind:
+// "retrying response stream turn_id=… request=Sampling retries=1 max_retries=5 delay=372.99s error_kind="server_overloaded"".
+const STREAM = /retrying response stream\b/;
+/** Codex's text for each error kind it names (CodexErr Display), so readers keep matching on the message. */
+const ERROR_KIND_TEXT: Record<string, string> = {
+  server_overloaded: "Selected model is at capacity. Please try a different model.",
+  policy_capacity_unavailable: "Policy-restricted capacity is unavailable. Please try again later.",
+};
+
+const durationMs = (value: string, unit: string): number => Math.round(Number(value) * (unit === "ms" ? 1 : 1000));
 
 export function parseRetryLog(body: string, accountId: string, at: number): UpstreamRetry | null {
   const text = body.replace(/\s+/g, " ");
   const turn = /\bturn_id=([0-9a-f-]{36})/.exec(text);
   if (!turn) return null;
+  const retries = /\bretries=(\d+)/.exec(text);
+  const max = /\bmax_retries=(\d+)/.exec(text);
+  const stream = STREAM.exec(text);
+  if (stream) {
+    const tail = text.slice(stream.index);
+    const request = /\brequest=([\w:]+)/.exec(tail)?.[1] ?? "";
+    const delay = /\bdelay=([\d.]+)(ms|s)\b/.exec(tail);
+    const kind = /^"?([\w-]+)"?/.exec(/\berror_kind=(\S+)/.exec(tail)?.[1] ?? "")?.[1] ?? "";
+    const message = /\berror="((?:[^"\\]|\\.)*)"/.exec(tail)?.[1];
+    return {
+      accountId,
+      turnId: turn[1],
+      kind: /compact/i.test(request) ? "compact" : "sampling",
+      retries: retries ? Number(retries[1]) : null,
+      maxRetries: max ? Number(max[1]) : null,
+      delayMs: delay ? durationMs(delay[1], delay[2]) : null,
+      reason: (ERROR_KIND_TEXT[kind] ?? message ?? (kind ? `error_kind=${kind}` : "")).slice(0, 300),
+      at,
+    };
+  }
   const sampling = SAMPLING.exec(text);
   const compact = !sampling && COMPACT.test(text);
   if (!sampling && !compact) return null;
-  const retries = /\bretries=(\d+)/.exec(text);
-  const max = /\bmax_retries=(\d+)/.exec(text);
   const reason = /\b(?:sampling_error|compact_error)=(.+)$/.exec(text)?.[1]?.trim() ?? "";
   return {
     accountId,
@@ -41,10 +72,72 @@ export function parseRetryLog(body: string, accountId: string, at: number): Upst
     kind: sampling ? "sampling" : "compact",
     retries: retries ? Number(retries[1]) : sampling ? Number(sampling[1]) : null,
     maxRetries: max ? Number(max[1]) : sampling ? Number(sampling[2]) : null,
-    delayMs: sampling ? Math.round(Number(sampling[3]) * (sampling[4] === "ms" ? 1 : 1000)) : null,
+    delayMs: sampling ? durationMs(sampling[3], sampling[4]) : null,
     reason: reason.slice(0, 300),
     at,
   };
+}
+
+/** Codex's own notice of a retry it scheduled: app-server `error` with willRetry, message "Reconnecting... 1/5",
+ *  codexErrorInfo "serverOverloaded" and the upstream text in additionalDetails (0.177). */
+export interface RetryNotice { accountId: string; turnId: string; retries: number | null; maxRetries: number | null; capacity: boolean; reason: string; at: number }
+
+export function parseRetryNotification(envelope: { method?: string; params?: unknown }, accountId: string | null, at: number): RetryNotice | null {
+  if (envelope.method !== "error" || !accountId) return null;
+  const params = (envelope.params && typeof envelope.params === "object" ? envelope.params : {}) as Record<string, unknown>;
+  if (params.willRetry !== true || typeof params.turnId !== "string" || !params.turnId) return null;
+  const error = (params.error && typeof params.error === "object" ? params.error : {}) as Record<string, unknown>;
+  const message = typeof error.message === "string" ? error.message : "";
+  const details = typeof error.additionalDetails === "string" ? error.additionalDetails : "";
+  const count = /(\d+)\s*\/\s*(\d+)/.exec(message);
+  const reason = details || message;
+  return {
+    accountId, turnId: params.turnId, at,
+    retries: count ? Number(count[1]) : null, maxRetries: count ? Number(count[2]) : null,
+    capacity: error.codexErrorInfo === "serverOverloaded" || /at capacity/i.test(reason),
+    reason: reason.slice(0, 300),
+  };
+}
+
+/** Assumed wait behind a capacity notice that has no log record: Codex waited 308–392 s in every 0.177 retry seen. */
+export const NOTICE_ASSUMED_DELAY_MS = 300_000;
+
+/**
+ * Watches Codex's capacity retry notices for one that the log reader never reports, which means
+ * Codex changed its log format again (0.177 did, and the fast retry silently stopped). After
+ * `graceMs` without a matching record (same turn and attempt) it calls `onMissing`, which logs
+ * the gap and hands the notice on as a stand-in record with NOTICE_ASSUMED_DELAY_MS.
+ */
+export class RetryNoticeCheck {
+  private readonly recorded = new Map<string, number>();
+  private readonly timers = new Set<ReturnType<typeof setTimeout>>();
+  constructor(private readonly onMissing: (notice: RetryNotice) => void, private readonly graceMs = 15_000) {}
+
+  private static key(turnId: string, retries: number | null): string { return `${turnId}:${retries ?? "?"}`; }
+
+  /** Every record the log reader produced. */
+  record(retry: UpstreamRetry): void {
+    const key = RetryNoticeCheck.key(retry.turnId, retry.retries);
+    this.recorded.delete(key); this.recorded.set(key, retry.at);
+    if (this.recorded.size > 2_000) this.recorded.delete(this.recorded.keys().next().value!);
+  }
+
+  /** True when the log reader already reported this attempt of this turn. */
+  has(turnId: string, retries: number | null): boolean { return this.recorded.has(RetryNoticeCheck.key(turnId, retries)); }
+
+  notice(notice: RetryNotice): void {
+    if (!notice.capacity) return;
+    const timer = setTimeout(() => {
+      this.timers.delete(timer);
+      if (!this.has(notice.turnId, notice.retries)) {
+        try { this.onMissing(notice); } catch (error) { console.warn("[turn.upstream_retry.notice_error]", error instanceof Error ? error.message : String(error)); }
+      }
+    }, this.graceMs);
+    timer.unref?.();
+    this.timers.add(timer);
+  }
+
+  stop(): void { for (const timer of this.timers) clearTimeout(timer); this.timers.clear(); }
 }
 
 export function upstreamRetryMessage(retry: UpstreamRetry, now = Date.now()): string {

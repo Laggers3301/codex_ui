@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { parseRetryLog, upstreamRetryMessage, UpstreamRetryMonitor, type UpstreamRetry } from "./upstreamRetries.js";
+import { parseRetryLog, parseRetryNotification, RetryNoticeCheck, upstreamRetryMessage, UpstreamRetryMonitor, type RetryNotice, type UpstreamRetry } from "./upstreamRetries.js";
 
 const span = 'session_loop{thread_id=923c9ddf-8aa7-4509-a29a-6ea3798a2cf8}:submission_dispatch{codex.op="turn_input"}: ';
 
@@ -89,4 +89,77 @@ test("a failing consumer does not pause the account's log reader", () => {
     db.close();
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+// Codex 0.177.3, taken from an account's logs_2.sqlite on 2026-12-12 (span shortened).
+const STREAM_177 = 'session_loop{thread_id=01a267f5-c934-7a92-bb44-70fd0f82635d}:turn{otel.name="session_task.turn" thread.id=01a267f5-c934-7a92-bb44-70fd0f82635d turn.id=01a267f5-c945-74c3-8d85-d9cc71816231 model=gpt-6.3-astra}:run_sampling_request{turn_id=01a267f5-c945-74c3-8d85-d9cc71816231 model=gpt-6.3-astra cwd=/tmp/x}:handle_response_stream_error{request=Sampling}: retrying response stream turn_id=01a267f5-c945-74c3-8d85-d9cc71816231 request=Sampling retries=1 max_retries=5 delay=372.998925659s error_kind="server_overloaded"';
+
+test("parses the 0.177 response-stream retry record as an 'at capacity' sampling retry", () => {
+  const r = parseRetryLog(STREAM_177, "260831", 1000);
+  assert.ok(r);
+  assert.equal(r.kind, "sampling");
+  assert.equal(r.turnId, "01a267f5-c945-74c3-8d85-d9cc71816231");
+  assert.equal(r.retries, 1); assert.equal(r.maxRetries, 5);
+  assert.equal(r.delayMs, 372999);
+  assert.match(r.reason, /at capacity/);
+  assert.match(upstreamRetryMessage(r, 1000), /模型容量不足.*约 7 分钟后.*第 1\/5 次/);
+});
+
+test("0.177 records: compaction requests, millisecond delays and other error kinds", () => {
+  const compact = parseRetryLog(STREAM_177.replace(/request=Sampling/g, "request=RemoteCompactionV2").replace("372.998925659s", "800ms"), "a", 0);
+  assert.ok(compact);
+  assert.equal(compact.kind, "compact"); assert.equal(compact.delayMs, 800);
+  const other = parseRetryLog(STREAM_177.replace("server_overloaded", "response_stream_disconnected"), "a", 0);
+  assert.ok(other);
+  assert.equal(other.reason, "error_kind=response_stream_disconnected");
+  assert.doesNotMatch(other.reason, /at capacity/);
+});
+
+test("the log reader reports 0.177 records", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "retry-monitor-177-"));
+  const db = new DatabaseSync(path.join(root, "logs_2.sqlite"));
+  try {
+    db.exec("CREATE TABLE logs (id INTEGER PRIMARY KEY, ts INTEGER, level TEXT, target TEXT, feedback_log_body TEXT)");
+    fs.writeFileSync(path.join(root, "pool.json"), JSON.stringify({ accounts: [{ id: "260831", codexHome: root }] }));
+    const seen: UpstreamRetry[] = [];
+    const monitor = new UpstreamRetryMonitor(path.join(root, "pool.json"), retry => seen.push(retry));
+    monitor.poll();
+    db.prepare("INSERT INTO logs (ts, level, target, feedback_log_body) VALUES (1797040501, 'WARN', 'codex_core::responses_retry', ?)").run(STREAM_177);
+    monitor.poll();
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].at, 1797040501000);
+    assert.match(seen[0].reason, /at capacity/);
+    monitor.stop();
+  } finally {
+    db.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// The app-server notice 0.177.3 sent for the same retry.
+const NOTICE = { method: "error", params: { threadId: "01a267f5-c934-7a92-bb44-70fd0f82635d", turnId: "01a267f5-c945-74c3-8d85-d9cc71816231", willRetry: true,
+  error: { message: "Reconnecting... 1/5", codexErrorInfo: "serverOverloaded", additionalDetails: "Selected model is at capacity. Please try a different model.", misalignment: null } } };
+
+test("parses Codex's capacity retry notice", () => {
+  const n = parseRetryNotification(NOTICE, "260831", 5);
+  assert.deepEqual(n, { accountId: "260831", turnId: "01a267f5-c945-74c3-8d85-d9cc71816231", at: 5, retries: 1, maxRetries: 5, capacity: true,
+    reason: "Selected model is at capacity. Please try a different model." });
+  assert.equal(parseRetryNotification({ ...NOTICE, params: { ...NOTICE.params, willRetry: false } }, "260831", 5), null);
+  assert.equal(parseRetryNotification(NOTICE, null, 5), null);
+  const disconnect = parseRetryNotification({ method: "error", params: { turnId: "t", willRetry: true, error: { message: "Reconnecting... 2/5", codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: null } } } } }, "a", 0);
+  assert.equal(disconnect?.capacity, false);
+});
+
+test("a capacity notice without a log record is handed on once the grace period passes", async () => {
+  const missing: RetryNotice[] = [];
+  const check = new RetryNoticeCheck(notice => missing.push(notice), 20);
+  const notice = parseRetryNotification(NOTICE, "260831", 5)!;
+  check.notice(notice);
+  check.notice({ ...notice, turnId: "other-turn", capacity: false }); // not a capacity retry: never handed on
+  const matched = { ...notice, turnId: "01a267f5-0000-7000-8000-000000000001" };
+  check.notice(matched);
+  check.record({ accountId: "260831", turnId: matched.turnId, kind: "sampling", retries: 1, maxRetries: 5, delayMs: 372_999, reason: "", at: 5 });
+  await new Promise(resolve => setTimeout(resolve, 60));
+  assert.deepEqual(missing.map(n => n.turnId), [notice.turnId]);
+  check.stop();
 });

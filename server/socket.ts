@@ -63,7 +63,7 @@ import { questionNotificationIdentity } from "./pushProtocol.js";
 import { parseQuestionTool, readLiveQuestionNotification } from "../shared/questionTool.js";
 import { meaningfulTurnProgressMethod, phaseFromProbe, TurnWatchdog, type WatchdogProbeClaim, type WatchdogTurn } from "./turnWatchdog.js";
 import { compactFailureMessage, parseCompactFailures } from "./compactErrors.js";
-import { UpstreamRetryMonitor, upstreamRetryMessage, type RetryMonitorLike, type UpstreamRetry } from "./upstreamRetries.js";
+import { UpstreamRetryMonitor, upstreamRetryMessage, parseRetryNotification, RetryNoticeCheck, NOTICE_ASSUMED_DELAY_MS, type RetryMonitorLike, type UpstreamRetry } from "./upstreamRetries.js";
 import { CapacityFastRetry, capacityFastRetryEnabled, type CapacityFastRetryOptions } from "./capacityFastRetry.js";
 import { migrateThreadForCapacity } from "./capacityFailover.js";
 import { capacityCopyCleanupDryRun, capacityCopyCleanupEnabled, scheduleCapacityCopyCleanup } from "./capacityCopyCleanup.js";
@@ -138,6 +138,8 @@ export interface SocketServerHooks {
   /** Replaces the codex log retry monitor. */
   retryMonitor?: (onRetry: (retry: UpstreamRetry) => void) => RetryMonitorLike;
   fastRetry?: CapacityFastRetryOptions;
+  /** How long a capacity notice waits for its log record (RetryNoticeCheck). */
+  retryNoticeGraceMs?: number;
 }
 
 function send(ws: WebSocket, message: SocketServerMessage): void {
@@ -816,6 +818,8 @@ export function attachSocketServer(httpServer: HttpServer, bridge: CodexBridge, 
 
   // Upstream retries (model at capacity, stream drops) read from codex's log db, keyed by turn id.
   const upstreamRetries = new Map<string, UpstreamRetry>();
+  // Set up next to the log reader below; notifications only arrive once the server runs.
+  let retryNoticeCheck: RetryNoticeCheck | null = null;
   // A retry is pending while nothing has progressed since codex scheduled it.
   const pendingUpstreamRetry = (turn: WatchdogTurn): UpstreamRetry | null => {
     const retry = upstreamRetries.get(turn.turnId);
@@ -963,6 +967,8 @@ export function attachSocketServer(httpServer: HttpServer, bridge: CodexBridge, 
       }
     }
     const accountId = notificationAccountId(message);
+    const retryNotice = parseRetryNotification(message, accountId, Date.now());
+    if (retryNotice) retryNoticeCheck?.notice(retryNotice);
     const questionIdentity = questionNotificationIdentity(message);
     if (questionIdentity) {
       const question = readLiveQuestionNotification(message)!;
@@ -1328,7 +1334,13 @@ export function attachSocketServer(httpServer: HttpServer, bridge: CodexBridge, 
     }
   });
   const createRetryMonitor = hooks?.retryMonitor ?? ((onRetry: (retry: UpstreamRetry) => void) => new UpstreamRetryMonitor(process.env.CODEX_WEB_ACCOUNT_POOL_FILE, onRetry));
-  const retryMonitor = createRetryMonitor((retry) => {
+  const handleUpstreamRetry = (retry: UpstreamRetry) => {
+    // The same attempt may come from the log reader and from a notice stand-in (RetryNoticeCheck).
+    const previous = upstreamRetries.get(retry.turnId);
+    if (previous && previous.retries === retry.retries && Math.abs(previous.at - retry.at) < 120_000) {
+      if (previous.delayMs === NOTICE_ASSUMED_DELAY_MS && retry.delayMs !== null) previous.delayMs = retry.delayMs;
+      return;
+    }
     if (!upstreamRetries.has(retry.turnId)) setTimeout(() => upstreamRetries.delete(retry.turnId), 2 * 60 * 60_000).unref?.();
     upstreamRetries.set(retry.turnId, retry);
     const { reason, ...rest } = retry;
@@ -1341,6 +1353,17 @@ export function attachSocketServer(httpServer: HttpServer, bridge: CodexBridge, 
     fastRetry.onUpstreamRetry(retry);
     const turn = turnWatchdog.all().find((candidate) => candidate.turnId === retry.turnId);
     if (turn) sendTurnProgress(turn, "upstream_retry");
+  };
+  // A capacity retry Codex announced but the log reader never reported: its log format changed.
+  retryNoticeCheck = new RetryNoticeCheck((notice) => {
+    console.warn("[turn.upstream_retry.log_missing]", JSON.stringify({ accountId: notice.accountId, turnId: notice.turnId, retries: notice.retries, maxRetries: notice.maxRetries }));
+    const entry = readPoolAccounts(process.env.CODEX_WEB_ACCOUNT_POOL_FILE).find(account => account.id === notice.accountId);
+    handleUpstreamRetry({ accountId: notice.accountId, accountKind: entry?.kind === "api-provider" ? "api-provider" : "codex-account", turnId: notice.turnId, kind: "sampling",
+      retries: notice.retries, maxRetries: notice.maxRetries, delayMs: NOTICE_ASSUMED_DELAY_MS, reason: notice.reason, at: notice.at });
+  }, hooks?.retryNoticeGraceMs);
+  const retryMonitor = createRetryMonitor((retry) => {
+    retryNoticeCheck!.record(retry);
+    handleUpstreamRetry(retry);
   });
   // With fast retry on, accounts with a running turn are read every ~2.5 s instead of 10 s.
   retryMonitor.start(fastRetry.enabled ? { activeAccounts: () => turnWatchdog.all().map(turn => turn.accountId) } : undefined);
@@ -1461,7 +1484,7 @@ export function attachSocketServer(httpServer: HttpServer, bridge: CodexBridge, 
     for (const claim of turnWatchdog.claimDueProbes()) void runWatchdogProbe(claim);
   }, 15_000);
   watchdogInterval.unref?.();
-  wss.on("close", () => { clearInterval(watchdogInterval); retryMonitor.stop(); fastRetry.close(); stopCopyCleanup(); });
+  wss.on("close", () => { clearInterval(watchdogInterval); retryMonitor.stop(); retryNoticeCheck?.stop(); fastRetry.close(); stopCopyCleanup(); });
 
   bridge.on("serverRequest", (request) => {
     const owner = ownerForEnvelope(request as RpcEnvelope);

@@ -553,8 +553,8 @@ export class CapacityFastRetry {
 
   private skipReason(retry: UpstreamRetry, turn: WatchdogTurn | null): string | null {
     if (!CAPACITY.test(retry.reason)) return "not_capacity";
-    // A compaction record carries no delay: Codex always waits minutes before the next compaction attempt.
-    if (retry.kind === "sampling" && (retry.delayMs === null || retry.delayMs < this.minServerDelayMs)) return "short_wait";
+    // Codex 0.175 logged no delay for a compaction retry (it always waits minutes); 0.177 logs one for every request kind.
+    if (retry.delayMs !== null ? retry.delayMs < this.minServerDelayMs : retry.kind === "sampling") return "short_wait";
     if (retry.accountKind === "api-provider") return "not_codex_account";
     if (!turn) return "turn_not_running";
     const { threadId, userId, turnId } = turn;

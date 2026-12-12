@@ -171,6 +171,7 @@ describe("capacity fast retry", () => {
     ["another upstream error", h => h.retry("turn-1", { reason: "stream disconnected before completion" })],
     ["a short server wait", h => h.retry("turn-1", { delayMs: 30_000 })],
     ["a compaction failing for another reason", h => h.retry("turn-1", { kind: "compact", delayMs: null, retries: 1, maxRetries: 2, reason: "stream disconnected before completion" })],
+    ["a compaction Codex retries within seconds (0.177 logs its delay)", h => h.retry("turn-1", { kind: "compact", delayMs: 5_000, retries: 1, maxRetries: 2 })],
     ["a compaction whose retry wait is almost over", h => { h.turns.get("turn-1")!.lastProgressAt = Date.now() - 330_000; return h.retry("turn-1", { kind: "compact", delayMs: null, retries: 1, maxRetries: 2, at: Date.now() - 325_000 }); }],
     ["an API-provider account (ark, mimo)", h => h.retry("turn-1", { accountKind: "api-provider" })],
     ["a record from another account", h => h.retry("turn-1", { accountId: "acct-2" })],
@@ -823,6 +824,15 @@ describe("capacity fast retry for context compaction", () => {
     expect(h.fast.progress(THREAD, "turn-2", { method: "item/completed", params: { item: { type: "contextCompaction" } } })).toBe(true);
     expect(h.fast.notice("turn-2")).toBeNull();
     expect(h.recorder.recentFastRetries()).toEqual([expect.objectContaining({ turnId: "turn-1", newTurnId: "turn-2", outcome: "connected", serverDelayMs: null })]);
+  });
+
+  it("acts on a 0.177 compaction record that carries Codex's minutes-long delay", async () => {
+    const h = harness();
+    h.startTurn("turn-1");
+    h.fast.onUpstreamRetry(h.retry("turn-1", { kind: "compact", delayMs: 340_000, retries: 1, maxRetries: 2 }));
+    expect(h.fast.notice("turn-1")).toMatchObject({ kind: "capacity", attempt: 1 });
+    await vi.advanceTimersByTimeAsync(FIRST);
+    expect(h.count("turn/interrupt")).toBe(1);
   });
 
   it("hides the compaction note like the other continuation notes", () => {
